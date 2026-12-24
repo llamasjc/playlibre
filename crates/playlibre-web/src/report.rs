@@ -93,3 +93,7 @@ pub fn send(sending: Sending, game: String, crash: String, quality: &GraphicsQua
 pub fn crashed(text: &str) {
     let _ = call("playlibreCrashed", body(String::new(), text.to_owned(), None));
 }
+
+pub fn graphics_lost(text: &str) {
+    let _ = call("playlibreGraphicsLost", body(String::new(), text.to_owned(), None));
+}

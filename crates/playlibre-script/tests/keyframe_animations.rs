@@ -206,3 +206,137 @@ fn the_stock_animate_scripts_animations_play_by_their_names() {
     let (pose, _) = rt.animation_pose(named(&rt, "H")).unwrap();
     assert!(pose.right_arm.out > 90.0, "{pose:?}");
 }
+
+/// The right arm's swing `time` seconds into the sequence, with its poses
+/// eased by `easing` (Lua run with `sequence` made).
+fn swing_with(easing: &str, time: f32) -> f32 {
+    let rt = ScriptRuntime::new_with_tree(Default::default()).unwrap();
+    run_with_sequence(
+        &rt,
+        &format!(
+            r##"
+            for _, p in sequence:GetDescendants() do
+                if p.Name == "Right Arm" then {easing} end
+            end
+            local humanoid = Instance.new("Humanoid")
+            humanoid.Name = "H"
+            humanoid.Parent = workspace
+            local animation = Instance.new("Animation")
+            animation.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(sequence)
+            local track = humanoid:LoadAnimation(animation)
+            track:Play(0)
+            track.TimePosition = {time}
+            track:AdjustSpeed(0)
+        "##
+        ),
+    );
+    let _ = rt.step(0.01);
+    rt.animation_pose(named(&rt, "H")).unwrap().0.right_arm.swing
+}
+
+#[test]
+fn poses_ease_to_the_next_keyframe_as_they_say() {
+    let linear = swing_with("", 0.25);
+    assert!((linear - 45.0).abs() < 3.0, "{linear}");
+    let constant = swing_with("p.EasingStyle = Enum.PoseEasingStyle.Constant", 0.4);
+    assert!(constant.abs() < 1.0, "{constant}");
+    let cubic = swing_with(
+        "p.EasingStyle = Enum.PoseEasingStyle.CubicV2; p.EasingDirection = Enum.PoseEasingDirection.In",
+        0.25,
+    );
+    assert!((cubic - 11.25).abs() < 3.0, "{cubic}");
+    // The older cubic turns the other way round.
+    let old = swing_with("p.EasingStyle = Enum.PoseEasingStyle.Cubic", 0.25);
+    assert!((old - 78.75).abs() < 3.0, "{old}");
+}
+
+#[test]
+fn a_limb_turning_past_straight_up_goes_the_short_way() {
+    let rt = ScriptRuntime::new_with_tree(Default::default()).unwrap();
+    let sequence = SEQUENCE.replace(
+        "keyframe(sequence, 0, nil, 0)\n    local up = keyframe(sequence, 0.5, \"Up\", math.pi / 2)",
+        "keyframe(sequence, 0, nil, math.rad(170))\n    local up = keyframe(sequence, 0.5, \"Up\", math.rad(190))",
+    );
+    assert_ne!(sequence, SEQUENCE);
+    run(
+        &rt,
+        &(sequence
+            + r##"
+        local humanoid = Instance.new("Humanoid")
+        humanoid.Name = "H"
+        humanoid.Parent = workspace
+        local animation = Instance.new("Animation")
+        animation.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(sequence)
+        local track = humanoid:LoadAnimation(animation)
+        track:Play(0)
+        track.TimePosition = 0.25
+        track:AdjustSpeed(0)
+    "##),
+    );
+    let _ = rt.step(0.01);
+    let swing = rt.animation_pose(named(&rt, "H")).unwrap().0.right_arm.swing;
+    assert!(swing.abs() > 170.0, "{swing}");
+}
+
+#[test]
+fn weights_fade_and_tracks_end_once_faded_out() {
+    let rt = ScriptRuntime::new_with_tree(Default::default()).unwrap();
+    run_with_sequence(
+        &rt,
+        r##"
+        sequence.Loop = true
+        local humanoid = Instance.new("Humanoid")
+        humanoid.Parent = workspace
+        local animation = Instance.new("Animation")
+        animation.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(sequence)
+        _G.track = humanoid:LoadAnimation(animation)
+        _G.track.Stopped:Connect(function() print("stopped", _G.track.IsPlaying) end)
+        _G.track.Ended:Connect(function() print("ended") end)
+        _G.track:Play(0)
+        _G.track:AdjustWeight(0.5, 1)
+    "##,
+    );
+    for _ in 0..5 {
+        let _ = rt.step(0.1);
+    }
+    run(
+        &rt,
+        "print(math.floor(_G.track.WeightCurrent * 100 + 0.5), _G.track.WeightTarget) _G.track:Stop(0.4)",
+    );
+    let _ = rt.step(0.1);
+    run(&rt, "print('fading', _G.track.WeightCurrent > 0)");
+    for _ in 0..5 {
+        let _ = rt.step(0.1);
+    }
+    let lines = printed(&rt);
+    assert_eq!(lines[0], "75 0.5");
+    assert_eq!(&lines[1..], ["stopped false", "fading true", "ended"]);
+}
+
+#[test]
+fn a_track_played_backwards_starts_at_the_end_and_stops_at_the_start() {
+    let rt = ScriptRuntime::new_with_tree(Default::default()).unwrap();
+    run_with_sequence(
+        &rt,
+        r##"
+        local humanoid = Instance.new("Humanoid")
+        humanoid.Name = "H"
+        humanoid.Parent = workspace
+        local animation = Instance.new("Animation")
+        animation.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(sequence)
+        _G.track = humanoid:LoadAnimation(animation)
+        _G.track.Stopped:Connect(function() print("stopped", _G.track.TimePosition) end)
+        _G.track:Play(0, 1, -1)
+        print(_G.track.TimePosition)
+    "##,
+    );
+    for _ in 0..3 {
+        let _ = rt.step(0.1);
+    }
+    let swing = rt.animation_pose(named(&rt, "H")).unwrap().0.right_arm.swing;
+    assert!((swing - 54.0).abs() < 10.0, "{swing}");
+    for _ in 0..10 {
+        let _ = rt.step(0.1);
+    }
+    assert_eq!(printed(&rt), ["1", "stopped 0"]);
+}

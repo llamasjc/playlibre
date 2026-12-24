@@ -65,6 +65,8 @@ pub(crate) struct Rider {
     /// From the middle of the part it goes along with.
     pub offset: Vec3,
     pub rotation: Quat,
+    /// Where it is.
+    pub placed: Vec3,
 }
 
 impl Rider {
@@ -557,8 +559,7 @@ impl Motion {
         let a = (self.behind + self.since) / TICK;
         let glides =
             self.glides.values().filter_map(move |g| Some((g.id?, g.at(along).0 - g.to.translation)));
-        let whole = |r: &Rider| to_bevy(r.blend.after.0) + r.offset;
-        glides.chain(self.riders.iter().map(move |r| (r.id, r.at(a).0 - whole(r))))
+        glides.chain(self.riders.iter().map(move |r| (r.id, r.at(a).0 - r.placed)))
     }
 
     /// How far from where it is a part scripts moved is drawn.
@@ -690,6 +691,7 @@ mod tests {
             blend: Blend { before: (v(0.0), Quat::IDENTITY), after: (v(2.0), Quat::IDENTITY) },
             offset: Vec3::Y,
             rotation: Quat::IDENTITY,
+            placed: Vec3::new(2.0, 1.0, 0.0),
         };
         assert_eq!(rider.at(0.5).0, Vec3::new(1.0, 1.0, 0.0));
     }

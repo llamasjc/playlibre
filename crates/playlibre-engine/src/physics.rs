@@ -1951,6 +1951,34 @@ impl Physics {
         &self.blends
     }
 
+    /// How to draw a walking character `id` the player steers: ahead of
+    /// its last tick by as much as that tick moved it across the ground,
+    /// while still walking that way, so the frames until the next tick show
+    /// where it is going rather than where it was. Up and down, and anything
+    /// not walking, is drawn as [`blends`](Self::blends) has it.
+    pub fn steered(&self, id: InstanceId) -> Option<Blend> {
+        let b = *self.blends.get(&id)?;
+        let moved = Vec3::new(b.after.0.x - b.before.0.x, 0.0, b.after.0.z - b.before.0.z);
+        let v = self.velocity(id);
+        let walking = Vec3::new(v.x, 0.0, v.z);
+        let ahead = if walking.length() > 0.1 && walking.dot(moved) > 0.0 { moved } else { Vec3::ZERO };
+        let at = b.after.0;
+        Some(Blend {
+            before: (Vec3::new(at.x, b.before.0.y, at.z), b.after.1),
+            after: (Vec3::new(at.x + ahead.x, at.y, at.z + ahead.z), b.after.1),
+        })
+    }
+
+    /// [`shown_offset`](Self::shown_offset) for a character the player steers (see [`steered`](Self::steered)).
+    pub fn steered_offset(&self, tree: &InstanceTree, id: InstanceId) -> Vec3 {
+        let (Some(real), Some(b)) = (self.blends.get(&id), self.steered(id)) else { return Vec3::ZERO };
+        if tree.get_vec3(id, Property::Position) != Some(real.after.0) {
+            return Vec3::ZERO;
+        }
+        let (pos, _) = b.at(self.blend_amount());
+        pos - real.after.0
+    }
+
     /// Parts welded to `root`, which go wherever it goes.
     pub fn welded_to(&self) -> impl Iterator<Item = (InstanceId, InstanceId)> + '_ {
         self.welded.iter().map(|(member, (root, _))| (*member, *root))
@@ -2394,51 +2422,97 @@ impl Physics {
             // Move one axis at a time (Y first, so standing on the floor
             // never blocks walking), pushing out of anything solid.
             for ax in [1, 0, 2] {
-                let delta = axis(v, ax) * h;
-                if delta == 0.0 {
-                    continue;
-                }
-                let mut pos = bodies[i].pos;
-                let moved = axis(pos, ax) + delta;
-                set_axis(&mut pos, ax, moved);
-                bodies[i].pos = pos;
-                if !bodies[i].can_collide {
-                    continue;
-                }
-                let under = ground_under(&bodies[i]);
-                for &j in &near[i] {
-                    if i == j || !bodies[j].can_collide || bodies[j].collider != Collider::Aabb {
+                let reach = (axis(bodies[i].half, ax) * 1.8).max(0.25);
+                let pieces = ((axis(v, ax) * h).abs() / reach).ceil().clamp(1.0, 32.0) as usize;
+                for _ in 0..pieces {
+                    let delta = axis(v, ax) * h / pieces as f32;
+                    if delta == 0.0 {
+                        break;
+                    }
+                    let mut pos = bodies[i].pos;
+                    let moved = axis(pos, ax) + delta;
+                    set_axis(&mut pos, ax, moved);
+                    bodies[i].pos = pos;
+                    if !bodies[i].can_collide {
                         continue;
                     }
-                    let Some(other) = terrain_box(bodies[j], under) else { continue };
-                    if !overlaps(&bodies[i], &other, -EPS) || self.ignores(bodies[i].id, other.id) {
-                        continue;
-                    }
-                    // Walk up small ledges (like the top of a ramp) instead of stopping.
-                    let rise = other.max().y - bodies[i].min().y;
-                    if ax != 1 && rise > 0.0 && rise <= other.climb {
-                        let mut lifted = bodies[i];
-                        lifted.pos.y += rise + EPS;
-                        if !self.blocked(bodies, &near[i], i, &lifted, ground.map(|(t, _)| t)) {
-                            bodies[i].pos = lifted.pos;
+                    let under = ground_under(&bodies[i]);
+                    for &j in &near[i] {
+                        if i == j || !bodies[j].can_collide || bodies[j].collider != Collider::Aabb {
                             continue;
                         }
-                    }
-                    let half = axis(bodies[i].half, ax);
-                    let mut pos = bodies[i].pos;
-                    if delta > 0.0 {
-                        let edge = axis(other.min(), ax) - half;
-                        set_axis(&mut pos, ax, edge);
-                    } else {
-                        let edge = axis(other.max(), ax) + half;
-                        set_axis(&mut pos, ax, edge);
-                        if ax == 1 {
-                            grounded = true;
-                            on_part |= ground.is_none_or(|(terrain, _)| other.id != terrain);
+                        let Some(other) = terrain_box(bodies[j], under) else { continue };
+                        if !overlaps(&bodies[i], &other, -EPS) || self.ignores(bodies[i].id, other.id) {
+                            continue;
                         }
+                        // Walk up small ledges (like the top of a ramp) instead of stopping.
+                        let rise = other.max().y - bodies[i].min().y;
+                        if ax != 1 && rise > 0.0 && rise <= other.climb {
+                            let mut lifted = bodies[i];
+                            lifted.pos.y += rise + EPS;
+                            if !self.blocked(bodies, &near[i], i, &lifted, ground.map(|(t, _)| t)) {
+                                bodies[i].pos = lifted.pos;
+                                continue;
+                            }
+                        }
+                        let half = axis(bodies[i].half, ax);
+                        let mut pos = bodies[i].pos;
+                        if delta > 0.0 {
+                            let edge = axis(other.min(), ax) - half;
+                            set_axis(&mut pos, ax, edge);
+                        } else {
+                            let edge = axis(other.max(), ax) + half;
+                            set_axis(&mut pos, ax, edge);
+                            if ax == 1 {
+                                grounded = true;
+                                on_part |= ground.is_none_or(|(terrain, _)| other.id != terrain);
+                            }
+                        }
+                        bodies[i].pos = pos;
+                        set_axis(&mut v, ax, 0.0);
                     }
-                    bodies[i].pos = pos;
-                    set_axis(&mut v, ax, 0.0);
+                }
+            }
+
+            if !grounded
+                && bodies[i].walks
+                && bodies[i].can_collide
+                && v.y <= 0.0
+                && was_grounded.contains(&id)
+                && !self.climbing.contains(&id)
+            {
+                let reach = Vec3::new(v.x, 0.0, v.z).length() * h * 1.5 + 0.05;
+                let mut lowered = bodies[i];
+                lowered.pos.y -= reach;
+                let mut top: Option<f32> = None;
+                let mut tilted = false;
+                for &j in &near[i] {
+                    let other = bodies[j];
+                    if i == j
+                        || !other.can_collide
+                        || !overlaps(&lowered, &other, -EPS)
+                        || self.ignores(id, other.id)
+                        || ground.is_some_and(|(terrain, _)| other.id == terrain)
+                    {
+                        continue;
+                    }
+                    if other.collider == Collider::Aabb {
+                        let y = other.max().y;
+                        if y <= bodies[i].min().y + EPS {
+                            top = Some(top.map_or(y, |t: f32| t.max(y)));
+                        }
+                    } else if penetration(&lowered, &other, 0.0).is_some_and(|(n, _)| n.y > bodies[i].slope) {
+                        tilted = true;
+                    }
+                }
+                if let Some(y) = top {
+                    bodies[i].pos.y = y + bodies[i].half.y;
+                    v.y = 0.0;
+                    grounded = true;
+                    on_part = true;
+                } else if tilted {
+                    bodies[i].pos = lowered.pos;
+                    v.y = 0.0;
                 }
             }
 
@@ -2631,6 +2705,22 @@ mod tests {
         physics.take_timing();
         physics.step(&mut tree, 1.0);
         assert_eq!(physics.take_timing().steps, MOST_TICKS / MOST_JOINED);
+    }
+
+    #[test]
+    fn a_steered_part_is_drawn_ahead_across_the_ground() {
+        let mut tree = InstanceTree::new();
+        let ball = add_part(&mut tree, "Crate", Vec3::new(0.0, 30.0, 0.0), Vec3::new(2.0, 2.0, 2.0), false);
+        let mut physics = Physics::default();
+        physics.step(&mut tree, TICK);
+        physics.set_velocity(ball, Vec3::new(16.0, 0.0, 0.0));
+        physics.step(&mut tree, TICK);
+        physics.step(&mut tree, TICK * 0.5);
+        let ahead = physics.steered_offset(&tree, ball);
+        assert!(ahead.x > 0.05 && ahead.y > 0.0, "{ahead:?}");
+        assert!(physics.shown_offset(&tree, ball).x < 0.0);
+        physics.set_velocity(ball, Vec3::ZERO);
+        assert_eq!(physics.steered_offset(&tree, ball).x, 0.0);
     }
 
     #[test]

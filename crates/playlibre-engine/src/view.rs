@@ -695,13 +695,16 @@ fn blend_moving(
         for (member, root) in physics.welded_to() {
             members.entry(root).or_default().push(member);
         }
+        let steered = engine.session.as_ref().and_then(|s| s.shown().character()).map(|c| c.root);
         for (&id, blend) in physics.blends() {
             // Moved since by something else (a script): drawn where it is.
             if tree.get_vec3(id, Property::Position) != Some(blend.after.0) {
                 continue;
             }
+            let after = to_bevy(blend.after.0);
+            let blend = &if Some(id) == steered { physics.steered(id).unwrap_or(*blend) } else { *blend };
             let (shown, turn) = blend.at(a);
-            let (shown, after) = (to_bevy(shown), to_bevy(blend.after.0));
+            let shown = to_bevy(shown);
             group.clear();
             group.push(id);
             group.extend(members.get(&id).into_iter().flatten().copied());
@@ -728,6 +731,7 @@ fn blend_moving(
                     blend: *blend,
                     offset: pos - after,
                     rotation,
+                    placed: pos,
                 });
                 let translation = shown + turn * (pos - after);
                 let rotation = turn * rotation;
@@ -2504,8 +2508,7 @@ impl GraphicsQuality {
         }
         match self.look() {
             0..=4 => (1, 1024),
-            5 | 6 => (2, 1024),
-            7 => (2, 2048),
+            5..=7 => (2, 2048),
             8 | 9 => (3, 2048),
             _ => (3, 4096),
         }
@@ -2551,6 +2554,21 @@ impl GraphicsQuality {
         }
     }
 
+    pub fn light_shadows(&self) -> usize {
+        if self.phone || WEBGL {
+            return 0;
+        }
+        match self.look() {
+            0..=7 => 0,
+            8 | 9 => 2,
+            _ => 4,
+        }
+    }
+
+    pub fn light_shadow_size(&self) -> usize {
+        if self.look() >= 10 { 1024 } else { 512 }
+    }
+
     /// Whether shiny parts reflect the sky. A phone or tablet below level 5
     /// leaves it out.
     pub fn sky_reflections(&self) -> bool {
@@ -2589,11 +2607,11 @@ impl GraphicsQuality {
     /// Whether edges are smoothed with MSAA, which draws each pixel four
     /// times; otherwise they are smoothed after drawing (SMAA or FXAA).
     pub fn msaa(&self) -> bool {
-        self.look() >= 8 && !self.ambient_occlusion() && !self.temporal()
+        self.look() >= 8 && !self.ambient_occlusion()
     }
 
     pub fn smaa(&self) -> bool {
-        self.smoothing() && !self.msaa() && !self.temporal() && !self.phone && !WEB && self.look() >= 6
+        self.smoothing() && !self.msaa() && !self.phone && !WEB && self.look() >= 6
     }
 
     pub fn upscaled(&self) -> bool {
@@ -2602,10 +2620,6 @@ impl GraphicsQuality {
 
     pub fn set_upscaled(&mut self, upscaled: bool) {
         self.upscaled = upscaled;
-    }
-
-    pub fn temporal(&self) -> bool {
-        self.upscaled && !self.auto && !self.software && !WEB && self.look() >= 3
     }
 
     pub fn sharpen(&self) -> bool {
@@ -2689,10 +2703,10 @@ impl GraphicsQuality {
         }
     }
 
-    /// Whether automatic draws every pixel: always, on a computer with a
-    /// graphics card.
+    /// Whether automatic draws every pixel: on a computer with a graphics
+    /// card that isn't slow.
     fn every_pixel(&self) -> bool {
-        self.auto && !self.phone && !self.software
+        self.auto && !self.phone && !self.software && !self.weak
     }
 
     /// On a phone or tablet, how many pixels the 3D view draws for each
@@ -2746,6 +2760,7 @@ fn auto_quality(
     monitors: Query<&bevy::window::Monitor, With<bevy::window::PrimaryMonitor>>,
     mut quality: ResMut<GraphicsQuality>,
     mut shadow_map: ResMut<bevy::light::DirectionalLightShadowMap>,
+    mut point_map: ResMut<bevy::light::PointLightShadowMap>,
     mut cameras: Query<(Entity, &mut Projection, &mut Msaa, &mut Camera3d), With<CameraRig>>,
     gpu: Option<(Res<bevy::render::renderer::RenderAdapter>, Res<bevy::render::renderer::RenderDevice>)>,
     mut sun: Query<(&mut DirectionalLight, &mut bevy::light::CascadeShadowConfig), With<Sun>>,
@@ -2783,17 +2798,15 @@ fn auto_quality(
             bevy::core_pipeline::oit::resolve::is_oit_supported(&adapter, &device, false)
         });
     let msaa = if quality.msaa() && !oit { Msaa::Sample4 } else { Msaa::Off };
-    let temporal = quality.temporal();
     let smaa = quality.smaa() || (oit && quality.msaa());
     let finish = crate::finish::Finish {
-        smooth: quality.smoothing() && !quality.msaa() && !temporal && !smaa,
-        sharpness: match (quality.sharpen(), temporal) {
-            (false, _) if quality.msaa() || !quality.smoothing() || WEBGL => 0,
-            (false, _) => 25,
-            (true, true) => 60,
-            (true, false) => 40,
+        smooth: quality.smoothing() && !quality.msaa() && !smaa,
+        sharpness: match quality.sharpen() {
+            false if quality.msaa() || !quality.smoothing() || WEBGL => 0,
+            false => 25,
+            true => 40,
         },
-        denoise: quality.sharpen() && !temporal,
+        denoise: quality.sharpen(),
     };
     for (entity, mut projection, mut samples, mut camera) in &mut cameras {
         if let Projection::Perspective(p) = &mut *projection {
@@ -2811,22 +2824,12 @@ fn auto_quality(
         } else {
             entity.remove::<(bevy::pbr::ScreenSpaceAmbientOcclusion, bevy::core_pipeline::prepass::NormalPrepass)>();
         }
-        if quality.ambient_occlusion() && !temporal && !oit {
+        if quality.ambient_occlusion() && !oit {
             entity.insert(bevy::core_pipeline::core_3d::NoDepthCopy);
         } else {
             entity.remove::<bevy::core_pipeline::core_3d::NoDepthCopy>();
         }
-        if temporal {
-            entity.insert(bevy::anti_alias::taa::TemporalAntiAliasing::default());
-        } else {
-            entity.remove::<(
-                bevy::anti_alias::taa::TemporalAntiAliasing,
-                bevy::render::camera::TemporalJitter,
-                bevy::render::camera::MipBias,
-                bevy::core_pipeline::prepass::MotionVectorPrepass,
-            )>();
-        }
-        if !temporal && !quality.ambient_occlusion() {
+        if !quality.ambient_occlusion() {
             entity.remove::<bevy::core_pipeline::prepass::DepthPrepass>();
         }
         if oit {
@@ -2852,6 +2855,9 @@ fn auto_quality(
     let (cascades, size) = quality.shadow_detail();
     if shadow_map.size != size {
         shadow_map.size = size;
+    }
+    if point_map.size != quality.light_shadow_size() {
+        point_map.size = quality.light_shadow_size();
     }
     for (mut light, mut config) in &mut sun {
         light.shadow_maps_enabled = quality.shadows();
@@ -4776,9 +4782,13 @@ fn follow_camera(
         let offset = character
             .map_or(Default::default(), |c| crate::character::camera_offset(&tree, c.humanoid, root));
         // (Where the root is drawn, between physics ticks.)
-        let between = session
-            .filter(|_| !motion.aside)
-            .map_or(Default::default(), |s| s.physics().shown_offset(&tree, root));
+        let between = session.filter(|_| !motion.aside).map_or(Default::default(), |s| {
+            if character.is_some_and(|c| c.root == root) {
+                s.physics().steered_offset(&tree, root)
+            } else {
+                s.physics().shown_offset(&tree, root)
+            }
+        });
         let position = tree.get_vec3(root, Property::Position)? + offset + between;
         let yaw = tree.get_vec3(root, Property::Orientation).unwrap_or_default().y;
         let model = character.map(|c| c.model);
@@ -5081,9 +5091,21 @@ struct LightLink(InstanceId, f32);
 /// of the lights drawn.
 const LIGHT_FADE: f32 = 0.3;
 
-type Lamp = (bool, Transform, Color, f32, f32, f32);
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Lamp {
+    spot: bool,
+    transform: Transform,
+    color: Color,
+    brightness: f32,
+    range: f32,
+    angle: f32,
+    shadows: bool,
+    near: f32,
+}
 
-fn lamp(tree: &InstanceTree, light: InstanceId, part: Option<InstanceId>, spot: bool) -> Option<Lamp> {
+const LAMP_CLASSES: [ClassKind; 3] = [ClassKind::PointLight, ClassKind::SpotLight, ClassKind::SurfaceLight];
+
+fn lamp(tree: &InstanceTree, light: InstanceId, part: Option<InstanceId>, class: ClassKind) -> Option<Lamp> {
     if tree.get_bool(light, Property::Enabled) != Some(true) {
         return None;
     }
@@ -5098,8 +5120,29 @@ fn lamp(tree: &InstanceTree, light: InstanceId, part: Option<InstanceId>, spot: 
         return None;
     }
     let angle = tree.get_number(light, Property::Angle).unwrap_or(90.0) as f32;
-    let transform = Transform::from_translation(to_bevy(pos)).with_rotation(rotation);
-    Some((spot, transform, Color::srgb(c.r, c.g, c.b), brightness, range, angle))
+    let size = tree.get_vec3(part, Property::Size).map(to_bevy).unwrap_or(Vec3::ONE).abs();
+    let face = match tree.get_enum(light, Property::Face) {
+        Some(EnumValue::NormalId(face)) => face,
+        _ => NormalId::Front,
+    };
+    let (normal, up) = match face {
+        NormalId::Right => (Vec3::X, Vec3::Y),
+        NormalId::Left => (Vec3::NEG_X, Vec3::Y),
+        NormalId::Back => (Vec3::Z, Vec3::Y),
+        NormalId::Front => (Vec3::NEG_Z, Vec3::Y),
+        NormalId::Top => (Vec3::Y, Vec3::NEG_Z),
+        NormalId::Bottom => (Vec3::NEG_Y, Vec3::Z),
+    };
+    let inside = (size.min_element() * 0.45).clamp(0.1, 4.0);
+    let (spot, at, near) = match class {
+        ClassKind::PointLight => (false, Vec3::ZERO, inside),
+        ClassKind::SpotLight => (true, Vec3::ZERO, inside),
+        _ => (true, normal * ((size * normal).abs().element_sum() / 2.0), 0.1),
+    };
+    let transform = Transform::from_translation(to_bevy(pos) + rotation * at)
+        .looking_to(rotation * normal, rotation * up);
+    let shadows = matches!(tree.get_extra(light, "Shadows"), Ok(Some(PropertyValue::Bool(true))));
+    Some(Lamp { spot, transform, color: Color::srgb(c.r, c.g, c.b), brightness, range, angle, shadows, near })
 }
 
 #[derive(Default)]
@@ -5107,36 +5150,38 @@ struct Lamps {
     tree: usize,
     epochs: (u64, u64),
     read: (usize, usize),
-    all: Vec<(InstanceId, Option<InstanceId>, Option<Lamp>)>,
+    all: Vec<(InstanceId, Option<InstanceId>, ClassKind, Option<Lamp>)>,
     at: HashMap<InstanceId, Vec<usize>>,
-    picked: Option<(Option<Vec3>, usize, f32)>,
+    picked: Option<(Option<Vec3>, usize, f32, usize)>,
     fading: bool,
 }
 
 impl Lamps {
     fn refresh(&mut self, tree: &InstanceTree) -> bool {
-        let points = tree.descendants_of_class(tree.workspace(), ClassKind::PointLight);
-        let spots = tree.descendants_of_class(tree.workspace(), ClassKind::SpotLight);
-        let first_spot = points.len();
+        let lights: Vec<(InstanceId, ClassKind)> = LAMP_CLASSES
+            .iter()
+            .flat_map(|&class| {
+                tree.descendants_of_class(tree.workspace(), class).into_iter().map(move |id| (id, class))
+            })
+            .collect();
         let at = std::ptr::from_ref(tree) as usize;
         let (touch_epoch, touched) = tree.touched_since(self.read.0);
         let (move_epoch, moved) = tree.moved_since(self.read.1);
         self.read = (tree.touched_len(), tree.moved_len());
         let epochs = (tree.touched_epoch(), tree.moved_epoch());
         let parent = |id| tree.parent(id).ok().flatten();
-        let ids = || points.iter().chain(&spots).copied();
         let same = self.tree == at
             && self.epochs == epochs
             && epochs == (touch_epoch, move_epoch)
-            && self.all.len() == first_spot + spots.len()
-            && self.all.iter().zip(ids()).all(|(l, id)| l.0 == id && l.1 == parent(id));
+            && self.all.len() == lights.len()
+            && self.all.iter().zip(&lights).all(|(l, (id, _))| l.0 == *id && l.1 == parent(*id));
         if !same {
             (self.tree, self.epochs) = (at, epochs);
             self.all.clear();
             self.at.clear();
-            for (i, id) in ids().enumerate() {
+            for (i, &(id, class)) in lights.iter().enumerate() {
                 let part = parent(id);
-                self.all.push((id, part, lamp(tree, id, part, i >= first_spot)));
+                self.all.push((id, part, class, lamp(tree, id, part, class)));
                 self.at.entry(id).or_default().push(i);
                 if let Some(part) = part {
                     self.at.entry(part).or_default().push(i);
@@ -5149,8 +5194,8 @@ impl Lamps {
         }
         let mut changed = false;
         for i in touched.iter().chain(moved).filter_map(|id| self.at.get(id)).flatten() {
-            let (id, part, was) = &mut self.all[*i];
-            let now = lamp(tree, *id, *part, *i >= first_spot);
+            let (id, part, class, was) = &mut self.all[*i];
+            let now = lamp(tree, *id, *part, *class);
             changed |= *was != now;
             *was = now;
         }
@@ -5158,7 +5203,8 @@ impl Lamps {
     }
 }
 
-/// Puts a Bevy light at every enabled point and spot light inside a part.
+/// Puts a Bevy light at every enabled point, spot and surface light inside
+/// a part.
 #[allow(clippy::too_many_arguments)]
 fn sync_lights(
     engine: NonSend<EngineState>,
@@ -5174,25 +5220,25 @@ fn sync_lights(
 ) {
     let changed = lamps.refresh(&engine.tree.borrow());
     let eye = cameras.iter().next().map(|t| t.translation());
-    let (most, reach) = (quality.lights(), quality.light_reach());
-    let picked = lamps.picked.is_some_and(|(at, m, r)| {
+    let (most, reach, shadowed) = (quality.lights(), quality.light_reach(), quality.light_shadows());
+    let picked = lamps.picked.is_some_and(|(at, m, r, s)| {
         let near = match (at, eye) {
             (Some(a), Some(b)) => a.distance_squared(b) < 1.0,
             (a, b) => a == b,
         };
-        near && m == most && r == reach
+        near && m == most && r == reach && s == shadowed
     });
     if picked && !changed && !lamps.fading {
         return;
     }
-    lamps.picked = Some((eye, most, reach));
+    lamps.picked = Some((eye, most, reach, shadowed));
     let step = time.delta_secs() / LIGHT_FADE;
     let was_dropped = std::mem::take(&mut *dropped);
     let mut wanted: HashMap<InstanceId, Lamp> =
-        lamps.all.iter().filter_map(|(id, _, look)| Some((*id, (*look)?))).collect();
+        lamps.all.iter().filter_map(|(id, _, _, look)| Some((*id, (*look)?))).collect();
     if let Some(eye) = eye {
         wanted.retain(|id, w| {
-            let keep = w.1.translation.distance(eye) < w.4 + reach;
+            let keep = w.transform.translation.distance(eye) < w.range + reach;
             if !keep {
                 dropped.insert(*id);
             }
@@ -5210,37 +5256,60 @@ fn sync_lights(
             commands.entity(camera).insert(grid);
         }
     }
+    let eye_at = eye.unwrap_or(Vec3::ZERO);
+    // Lights already shown keep their place against ones only a little
+    // nearer, so moving lights don't keep swapping in and out.
+    let order = |list: &mut Vec<(InstanceId, Lamp)>, kept: &HashSet<InstanceId>| {
+        let far = |id: &InstanceId, l: &Lamp| {
+            let d = l.transform.translation.distance(eye_at);
+            if kept.contains(id) { d * 0.8 } else { d }
+        };
+        list.sort_by(|a, b| far(&a.0, &a.1).total_cmp(&far(&b.0, &b.1)));
+    };
     if wanted.len() > most {
-        let eye = eye.unwrap_or(Vec3::ZERO);
-        // Lights already shown keep their place against ones only a little
-        // nearer, so moving lights don't keep swapping in and out.
         let shown: HashSet<InstanceId> =
             points.iter().map(|l| l.1.0).chain(spots.iter().map(|l| l.1.0)).collect();
-        let far = |id: &InstanceId, t: &Transform| {
-            let d = t.translation.distance(eye);
-            if shown.contains(id) { d * 0.8 } else { d }
-        };
         let mut near: Vec<_> = wanted.drain().collect();
-        near.sort_by(|a, b| far(&a.0, &a.1.1).total_cmp(&far(&b.0, &b.1.1)));
+        order(&mut near, &shown);
         dropped.extend(near.drain(most.min(near.len())..).map(|l| l.0));
         wanted.extend(near);
     }
+    let casting: HashSet<InstanceId> = {
+        let kept: HashSet<InstanceId> = points
+            .iter()
+            .filter(|l| l.2.shadow_maps_enabled)
+            .map(|l| l.1.0)
+            .chain(spots.iter().filter(|l| l.2.shadow_maps_enabled).map(|l| l.1.0))
+            .collect();
+        let mut asking: Vec<_> = wanted.iter().filter(|(_, l)| l.shadows).map(|(id, l)| (*id, *l)).collect();
+        order(&mut asking, &kept);
+        asking.into_iter().take(shadowed).map(|l| l.0).collect()
+    };
     let mut fading = false;
     // Brightness 1 lights the edge of the range about as much as a dim room.
     let intensity = |brightness: f32, range: f32| brightness * 4_000.0 * range.max(1.0).powi(2);
+    let layers = bevy::camera::visibility::RenderLayers::from_layers(&[0, SHADOW_LAYER]);
     for (entity, mut link, mut light, mut transform) in &mut points {
         match wanted.get(&link.0).copied() {
-            Some((false, t, color, brightness, range, _)) => {
+            Some(l @ Lamp { spot: false, .. }) => {
                 wanted.remove(&link.0);
                 link.1 = (link.1 + step).min(1.0);
                 fading |= link.1 < 1.0;
-                let i = intensity(brightness, range) * link.1;
-                if light.color != color || light.intensity != i || light.range != range {
-                    light.color = color;
+                let i = intensity(l.brightness, l.range) * link.1;
+                let shadows = casting.contains(&link.0);
+                if light.color != l.color
+                    || light.intensity != i
+                    || light.range != l.range
+                    || light.shadow_maps_enabled != shadows
+                    || light.shadow_map_near_z != l.near
+                {
+                    light.color = l.color;
                     light.intensity = i;
-                    light.range = range;
+                    light.range = l.range;
+                    light.shadow_maps_enabled = shadows;
+                    light.shadow_map_near_z = l.near;
                 }
-                transform.set_if_neq(t);
+                transform.set_if_neq(l.transform);
             }
             _ => {
                 let was = link.1;
@@ -5257,24 +5326,29 @@ fn sync_lights(
     }
     for (entity, mut link, mut light, mut transform) in &mut spots {
         match wanted.get(&link.0).copied() {
-            Some((true, t, color, brightness, range, angle)) => {
+            Some(l @ Lamp { spot: true, .. }) => {
                 wanted.remove(&link.0);
                 link.1 = (link.1 + step).min(1.0);
                 fading |= link.1 < 1.0;
-                let i = intensity(brightness, range) * link.1;
-                let outer = (angle / 2.0).to_radians().min(1.5);
-                if light.color != color
+                let i = intensity(l.brightness, l.range) * link.1;
+                let outer = (l.angle / 2.0).to_radians().min(1.5);
+                let shadows = casting.contains(&link.0);
+                if light.color != l.color
                     || light.intensity != i
-                    || light.range != range
+                    || light.range != l.range
                     || light.outer_angle != outer
+                    || light.shadow_maps_enabled != shadows
+                    || light.shadow_map_near_z != l.near
                 {
-                    light.color = color;
+                    light.color = l.color;
                     light.intensity = i;
-                    light.range = range;
+                    light.range = l.range;
                     light.outer_angle = outer;
                     light.inner_angle = outer * 0.7;
+                    light.shadow_maps_enabled = shadows;
+                    light.shadow_map_near_z = l.near;
                 }
-                transform.set_if_neq(t);
+                transform.set_if_neq(l.transform);
             }
             _ => {
                 let was = link.1;
@@ -5289,33 +5363,38 @@ fn sync_lights(
             }
         }
     }
-    for (id, (spot, transform, color, brightness, range, angle)) in wanted {
+    for (id, l) in wanted {
         let first = if was_dropped.contains(&id) { step.min(1.0) } else { 1.0 };
         fading |= first < 1.0;
-        if spot {
-            let outer = (angle / 2.0).to_radians().min(1.5);
+        let shadows = casting.contains(&id);
+        if l.spot {
+            let outer = (l.angle / 2.0).to_radians().min(1.5);
             commands.spawn((
                 LightLink(id, first),
-                transform,
+                l.transform,
+                layers.clone(),
                 SpotLight {
-                    color,
-                    intensity: intensity(brightness, range) * first,
-                    range,
+                    color: l.color,
+                    intensity: intensity(l.brightness, l.range) * first,
+                    range: l.range,
                     outer_angle: outer,
                     inner_angle: outer * 0.7,
-                    shadow_maps_enabled: false,
+                    shadow_maps_enabled: shadows,
+                    shadow_map_near_z: l.near,
                     ..default()
                 },
             ));
         } else {
             commands.spawn((
                 LightLink(id, first),
-                transform,
+                l.transform,
+                layers.clone(),
                 PointLight {
-                    color,
-                    intensity: intensity(brightness, range) * first,
-                    range,
-                    shadow_maps_enabled: false,
+                    color: l.color,
+                    intensity: intensity(l.brightness, l.range) * first,
+                    range: l.range,
+                    shadow_maps_enabled: shadows,
+                    shadow_map_near_z: l.near,
                     ..default()
                 },
             ));
@@ -6279,7 +6358,7 @@ mod tests {
         }
         let mut weak = GraphicsQuality::default();
         weak.weak_card();
-        assert_eq!(weak.render_share(), 1.0);
+        assert_eq!(weak.render_share(), 0.8);
         assert_eq!(GraphicsQuality::new(false, 1).render_share(), 0.5);
         let mut cpu = GraphicsQuality::default();
         cpu.software();
@@ -6334,7 +6413,9 @@ mod tests {
         let mut tree = InstanceTree::new();
         let ws = tree.workspace();
         let mut lights = Vec::new();
-        for class in [ClassKind::PointLight, ClassKind::SpotLight, ClassKind::PointLight] {
+        for class in
+            [ClassKind::PointLight, ClassKind::SpotLight, ClassKind::PointLight, ClassKind::SurfaceLight]
+        {
             let part = tree.create(ClassKind::Part, "Lamp").unwrap();
             tree.set_parent(part, Some(ws)).unwrap();
             let light = tree.create(class, "Light").unwrap();
@@ -6363,6 +6444,24 @@ mod tests {
         check(&tree, true);
         tree.destroy(lights[1].1).unwrap();
         check(&tree, true);
+    }
+
+    #[test]
+    fn surface_lights_shine_from_their_face() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let part = tree.create(ClassKind::Part, "Panel").unwrap();
+        tree.set_parent(part, Some(ws)).unwrap();
+        tree.set(part, Property::Size, PropertyValue::Vec3(playlibre_instance::Vec3::new(4.0, 1.0, 4.0)))
+            .unwrap();
+        let light = tree.create(ClassKind::SurfaceLight, "Light").unwrap();
+        tree.set_parent(light, Some(part)).unwrap();
+        tree.set(light, Property::Face, PropertyValue::Enum(EnumValue::NormalId(NormalId::Top))).unwrap();
+        tree.set_extra(light, "Shadows", Some(PropertyValue::Bool(true))).unwrap();
+        let l = lamp(&tree, light, Some(part), ClassKind::SurfaceLight).unwrap();
+        assert!(l.spot && l.shadows);
+        assert!(l.transform.translation.abs_diff_eq(Vec3::new(0.0, 0.5, 0.0), 1e-4));
+        assert!(l.transform.forward().abs_diff_eq(Vec3::Y, 1e-4));
     }
 
     #[test]
@@ -6547,17 +6646,14 @@ mod tests {
     }
 
     #[test]
-    fn upscaled_views_are_smoothed_over_frames_and_sharpened() {
+    fn upscaled_views_are_sharpened() {
         let mut phone = GraphicsQuality::new(false, 8).phone();
-        assert!(!phone.temporal() && !phone.sharpen() && phone.msaa());
+        assert!(!phone.sharpen() && phone.msaa());
         phone.set_upscaled(true);
-        assert!(phone.temporal() && phone.sharpen() && !phone.msaa());
+        assert!(phone.sharpen() && phone.msaa());
         let mut low = GraphicsQuality::new(false, 2);
         low.set_upscaled(true);
-        assert!(!low.temporal() && low.sharpen());
-        let mut auto = GraphicsQuality::new(true, 8);
-        auto.set_upscaled(true);
-        assert!(!auto.temporal() && auto.sharpen());
+        assert!(low.sharpen());
     }
 
     #[test]

@@ -1250,16 +1250,24 @@ add(props, "GuiObject", {
 	BottomImage = "",
 	ScrollingEnabled = true,
 })
+local function keep_face(self, f)
+	if type(f) == "table" and f.Weight and f.Style then
+		L.keep(self, "playlibre.face", f.Weight.Name .. " " .. f.Style.Name .. " " .. tostring(f.Family))
+	end
+end
 add(setters, "GuiObject", {
-	Font = function(_, v, s)
+	Font = function(self, v, s)
 		if type(v) == "string" then
 			v = Enum.Font[v]
 		end
 		s.values.Font = v
 		s.values.FontFace = nil
+		local ok, f = pcall(Font.fromEnum, v)
+		keep_face(self, ok and f or nil)
 	end,
-	FontFace = function(_, v, s)
+	FontFace = function(self, v, s)
 		s.values.FontFace = v
+		keep_face(self, v)
 		local family = type(v) == "table" and tostring(v.Family) or ""
 		local name = string.match(family, "([^/]+)$") or ""
 		name = string.gsub(name, "%.json$", "")
@@ -1527,6 +1535,11 @@ add(setters, "Sound", {
 	SoundGroup = function(self, v, s)
 		s.values.SoundGroup = v
 		L.set_sound_group(self, v)
+	end,
+	TimePosition = function(self, v)
+		local t = math.max(tonumber(v) or 0, 0)
+		L.keep(self, "TimePosition", t)
+		L.keep(self, "playlibre.seek", t)
 	end,
 })
 add(getters, "Sound", {
@@ -5731,8 +5744,22 @@ add(methods, "SoundService", {
 	GetMixerTime = function()
 		return time()
 	end,
-	SetListener = NOOP,
+	SetListener = function(self, kind, value)
+		local s = CURRENT
+		local name = if typeof(kind) == "EnumItem" then kind.Name else tostring(kind)
+		s.values.__listener = { kind, value }
+		L.keep(self, "playlibre.listener", name)
+		local cf = if typeof(value) == "CFrame" then value else nil
+		L.keep(self, "playlibre.listenerAt", cf and cf.Position)
+		L.keep(self, "playlibre.listenerLook", cf and cf.LookVector)
+		L.keep(self, "playlibre.listenerUp", cf and cf.UpVector)
+		L.keep(self, "playlibre.listenerObject", if typeof(value) == "Instance" then value else nil)
+	end,
 	GetListener = function()
+		local l = CURRENT.values.__listener
+		if l then
+			return l[1], l[2]
+		end
 		return Enum.ListenerType.Camera, nil
 	end,
 })
@@ -10159,7 +10186,40 @@ do
 		g._G = shared_table
 		g.Game = game
 		g.Workspace = workspace
-		g.ypcall = pcall
+		local error_text = L.error_text
+		local raw_pcall, raw_xpcall, raw_resume, raw_close = pcall, xpcall, coroutine.resume, coroutine.close
+		local function caught(ok, ...)
+			if ok or typeof((...)) ~= "error" then
+				return ok, ...
+			end
+			local ok_text, text = raw_pcall(error_text, (...))
+			return false, if ok_text then text else ..., select(2, ...)
+		end
+		g.pcall = function(...)
+			return caught(raw_pcall(...))
+		end
+		g.xpcall = function(f, handler, ...)
+			if type(handler) ~= "function" then
+				return raw_xpcall(f, handler, ...)
+			end
+			return raw_xpcall(f, function(err)
+				if typeof(err) == "error" then
+					local ok_text, text = raw_pcall(error_text, err)
+					if ok_text then
+						err = text
+					end
+				end
+				return handler(err)
+			end, ...)
+		end
+		local co = g.coroutine
+		co.resume = function(...)
+			return caught(raw_resume(...))
+		end
+		co.close = function(...)
+			return caught(raw_close(...))
+		end
+		g.ypcall = g.pcall
 		g.Wait = g.wait
 		g.Spawn = g.spawn
 		g.Delay = g.delay

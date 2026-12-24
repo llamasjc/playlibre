@@ -29,6 +29,13 @@ fn colour(c: vec2<u32>, brightest: f32) -> vec4<f32> {
     return vec4<f32>(vec3<f32>(unpack2x16unorm(c.x), ba.x) * brightest, ba.y);
 }
 
+fn point_colour(p: u32) -> vec4<f32> {
+    let c = unpack4x8unorm(p);
+    let low = c.rgb / 12.92;
+    let high = pow((c.rgb + 0.055) / 1.055, vec3<f32>(2.4));
+    return vec4<f32>(select(high, low, c.rgb <= vec3<f32>(0.04045)), c.a);
+}
+
 @vertex
 fn vertex(v: Corner) -> VertexOutput {
     var out: VertexOutput;
@@ -45,7 +52,7 @@ fn vertex(v: Corner) -> VertexOutput {
         out.world_position = vec4<f32>(bitcast<vec3<f32>>(side), 1.0);
         out.world_normal = v.normal;
         out.uv = vec2<f32>(bitcast<f32>(a.w), v.place.y);
-        out.color = colour(head.zw, brightest) * vec4<f32>(1.0, 1.0, 1.0, bitcast<f32>(b.w));
+        out.color = colour(head.zw, brightest) * point_colour(b.w);
     } else {
         let xy = unpack2x16snorm(b.x);
         let z = unpack2x16snorm(b.y).x;

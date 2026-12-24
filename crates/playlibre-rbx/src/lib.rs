@@ -1012,6 +1012,12 @@ impl<'a> Importer<'a> {
                 }
                 continue;
             }
+            if matches!(value, Variant::NumberSequence(_) | Variant::ColorSequence(_))
+                && let Some(text) = rich_value(self.db, value)
+            {
+                let key = playlibre_instance::sequence_key(name);
+                let _ = tree.set_extra(id, &key, Some(PropertyValue::String(text)));
+            }
             let Some(template) = class.default_value(property) else { continue };
             let done = self
                 .convert(value, &template, file_class, name)

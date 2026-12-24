@@ -43,6 +43,14 @@ if (window.AudioContext) {
   };
 }
 
+for (const type of ['pointerdown', 'keydown']) {
+  addEventListener(type, () => {
+    for (const sound of sounds) {
+      if (sound.state !== 'running' && sound.state !== 'closed') sound.resume().catch(() => {});
+    }
+  }, true);
+}
+
 const $ = (id) => document.getElementById(id);
 const utf8 = (text) => new TextEncoder().encode(text);
 const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -94,57 +102,77 @@ function browserCanPlay() {
   return typeof WebAssembly === 'object' && ('gpu' in navigator || !!canvas.getContext('webgl2')) && 'WebSocket' in window;
 }
 
-// Kept while the tab is open: whether the player stopped at the start with
-// WebGPU here, so it draws with WebGL 2 instead, and whether Play had been
-// pressed by then.
-const WEBGL = 'playlibre.webgl';
-const PRESSED = 'playlibre.pressed';
-const STARTING_MS = 20000;
-let withGpu = false;
+const NO_GPU = 'playlibre.webgl';
+const REJOIN = 'playlibre.rejoin';
+const REJOIN_REST = 60_000;
+const STARTING_MS = 20_000;
+let onGpu = false;
 let pressed = false;
+let joined = false;
 let joinedAt = Infinity;
+let leaving = false;
 
-function kept(name) {
+function useWebGL() {
   try {
-    return sessionStorage.getItem(name) === '1';
+    sessionStorage.setItem(NO_GPU, '1');
+    if (sessionStorage.getItem(NO_GPU) !== '1') return false;
+    // Play presses itself again if it had been pressed.
+    const last = JSON.parse(sessionStorage.getItem(REJOIN) || 'null');
+    sessionStorage.setItem(REJOIN, JSON.stringify({ at: last?.at || 0, join: pressed }));
   } catch {
     return false;
   }
+  leaving = true;
+  location.reload();
+  return true;
 }
 
-function keep(name, on) {
+/** Shows why the player stopped, with a way to start it again, unless it can start again with WebGL 2. */
+function stopped(why) {
+  const starting = performance.now() - joinedAt <= STARTING_MS;
+  if (leaving || (onGpu && starting && useWebGL())) return false;
+  leaving = true;
+  $('start').hidden = false;
+  $('bar').hidden = true;
+  $('go').hidden = true;
+  $('again').hidden = false;
+  say(`The game stopped working. ${why}`, true);
+  return true;
+}
+
+function rejoin() {
   try {
-    if (on) sessionStorage.setItem(name, '1');
-    else sessionStorage.removeItem(name);
+    const last = JSON.parse(sessionStorage.getItem(REJOIN) || 'null');
+    if (last && Date.now() - last.at < REJOIN_REST) return false;
+    sessionStorage.setItem(REJOIN, JSON.stringify({ at: Date.now(), join: joined }));
+    if (!sessionStorage.getItem(REJOIN)) return false;
+  } catch {
+    return false;
+  }
+  leaving = true;
+  const reload = () => document.hidden || location.reload();
+  document.addEventListener('visibilitychange', reload);
+  reload();
+  return true;
+}
+
+function rejoining() {
+  try {
+    const last = JSON.parse(sessionStorage.getItem(REJOIN) || 'null');
+    if (!last?.join) return false;
+    sessionStorage.setItem(REJOIN, JSON.stringify({ at: last.at }));
     return true;
   } catch {
     return false;
   }
 }
 
-/** Starts the page again with WebGL 2, if the player stopped while starting with WebGPU. */
-function startAgainWithWebgl() {
-  if (!withGpu || performance.now() - joinedAt > STARTING_MS || kept(WEBGL) || !keep(WEBGL, true)) return false;
-  keep(PRESSED, pressed);
-  location.reload();
-  return true;
-}
-
-/** Shows why the player stopped, with a way to start it again. */
-function stopped(why) {
-  if (startAgainWithWebgl()) return;
-  $('start').hidden = false;
-  $('bar').hidden = true;
-  $('go').hidden = true;
-  $('again').hidden = false;
-  say(`The game stopped working. ${why}`, true);
-}
-
 async function webgpu() {
-  if (kept(WEBGL)) return false;
   try {
-    // A browser whose graphics are stuck may never answer.
-    return !!(await Promise.race([navigator.gpu?.requestAdapter(), sleep(4000)]));
+    if (sessionStorage.getItem(NO_GPU)) return false;
+  } catch {}
+  try {
+    return !!(await Promise.race([navigator.gpu?.requestAdapter(), sleep(3000)]));
   } catch {
     return false;
   }
@@ -233,10 +261,21 @@ const playerVersion = (async () => {
   return String(Date.now());
 })();
 
-async function fetchPlayer(name) {
+async function fetchPlayer(name, tries = 3) {
+  for (let i = 0; ; i++) {
+    try {
+      return await fetchOnce(name, i ? `&try=${i}` : '');
+    } catch (e) {
+      if (i + 1 >= tries) throw e;
+      await sleep(1000);
+    }
+  }
+}
+
+async function fetchOnce(name, again) {
   loaded = 0;
   const v = encodeURIComponent(await playerVersion);
-  const url = `/player/${name}.js?v=${v}`;
+  const url = `/player/${name}.js?v=${v}${again}`;
   const js = import(url);
   const wasm = fetch(`/player/${name}_bg.wasm?v=${v}`).then(async (response) => {
     if (!response.ok || !response.body) throw new Error(`/player/: ${response.status}`);
@@ -261,7 +300,7 @@ async function init(gpu) {
       const [web, wasm, url] = await fetchPlayer('playlibre_web_webgpu');
       await web.default({ module_or_path: wasm });
       startWorker(url, wasm);
-      withGpu = true;
+      onGpu = true;
       return web;
     } catch {
       /* WebGL 2 below */
@@ -307,9 +346,17 @@ window.playlibreReport = (json) => {
   return hub('/stats/report', { body: report });
 };
 
+window.playlibreGraphicsLost = (json) => {
+  if (leaving || (joined && rejoin()) || (onGpu && useWebGL())) return;
+  window.playlibreCrashed(json);
+};
+
+$('game').addEventListener('webglcontextlost', () => {
+  if (!leaving && !rejoin()) window.playlibreCrashed(JSON.stringify({ crash: 'WebGL context lost' }));
+});
+
 window.playlibreCrashed = (json) => {
-  if (startAgainWithWebgl()) return;
-  stopped(JSON.parse(json).crash);
+  if (!stopped(JSON.parse(json).crash)) return;
   const send = $('send');
   send.hidden = false;
   send.onclick = async () => {
@@ -366,6 +413,7 @@ async function main() {
   started.catch(() => {});
   $('go').disabled = false;
   $('go').addEventListener('click', async () => {
+    if (leaving) return;
     $('go').disabled = true;
     pressed = true;
     for (const sound of sounds) sound.resume().catch(() => {});
@@ -380,6 +428,7 @@ async function main() {
       say('Starting…');
       $('game').focus();
       web.join(url);
+      joined = true;
       joinedAt = performance.now();
     } catch (e) {
       waiting = false;
@@ -397,10 +446,7 @@ async function main() {
         : why, true);
     }
   });
-  if (kept(PRESSED)) {
-    keep(PRESSED, false);
-    $('go').click();
-  }
+  if (rejoining()) $('go').click();
 }
 
 main();

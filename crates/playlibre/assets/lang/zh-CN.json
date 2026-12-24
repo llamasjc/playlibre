@@ -613,5 +613,7 @@
  "This game has changes that aren't saved. Opening something else loses them.": "此游戏有未保存的更改。打开其他内容会丢失这些更改。",
  "Don't save": "不保存",
  "Keep editing": "继续编辑",
- "{file} already exists. Save again to replace it.": "{file} 已存在。再次保存即可替换它。"
+ "{file} already exists. Save again to replace it.": "{file} 已存在。再次保存即可替换它。",
+ "Smooth": "平滑",
+ "Flatten": "压平"
 }

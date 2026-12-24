@@ -3,20 +3,18 @@
 //! holds their settings and nothing about each particle.
 //!
 //! Each emitter's particles are drawn together (see [`crate::sprites`]);
-//! a particle's colour and fade are picked by how far through its life it is.
+//! a particle's colour, fade and size follow its curves through its life.
 
 use std::collections::HashMap;
 
 use bevy::prelude::*;
 use playlibre_instance::{ClassKind, Color3, InstanceId, InstanceTree, Property};
 
-use crate::sprites::{Batch, Colours, Paint, Painter, Shape, pack_frame};
+use crate::sprites::{Batch, Colours, Paint, Painter, Shape, pack_colour, pack_frame};
 use crate::view::{EngineSet, EngineState};
 
 /// Most particles one emitter keeps alive at once.
 const MAX_PARTICLES: usize = 400;
-/// Colours per emitter, from the start of a particle's life to its end.
-const STAGES: usize = 4;
 
 pub struct EffectsPlugin;
 
@@ -76,14 +74,86 @@ fn rgb(c: Color3) -> Vec3 {
 }
 
 /// How an emitter's particles look from birth to death.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Look {
-    start: Vec3,
-    end: Vec3,
-    alpha: (f32, f32),
+    colour: Vec<(f32, Vec3)>,
+    opacity: Vec<(f32, f32)>,
     /// 0 is lit like a part; 1 glows.
     glow: f32,
+    unlit: bool,
+    additive: bool,
+    /// How much brighter than its colour it glows, when unlit.
+    brightness: f32,
     cube: bool,
+}
+
+/// Where in the parent's box particles start, and which way they leave.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Source {
+    Box,
+    Sphere,
+    /// Round about the way they leave in, its far end `partial` as wide.
+    Cylinder,
+    /// Flat across the way they leave in, empty out to `partial` of its width.
+    Disc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Emission {
+    pub source: Source,
+    /// 1 out, -1 in, 0 either.
+    pub way: f32,
+    pub surface: bool,
+    pub partial: f32,
+}
+
+impl Emission {
+    pub const BOX: Emission = Emission { source: Source::Box, way: 1.0, surface: false, partial: 1.0 };
+
+    /// A start inside a box of half size `half` (its own frame), and the
+    /// way out from there; `face` is the way out of a box.
+    pub fn start(&self, half: Vec3, face: Vec3, r: &mut impl FnMut() -> f32) -> (Vec3, Vec3) {
+        fn signed(r: &mut impl FnMut() -> f32) -> f32 {
+            r() * 2.0 - 1.0
+        }
+        let (at, out) = match self.source {
+            Source::Box => {
+                let mut at = Vec3::new(signed(r) * half.x, signed(r) * half.y, signed(r) * half.z);
+                if self.surface {
+                    let side = face * half;
+                    at = at - face * at.dot(face) + side;
+                }
+                (at, face)
+            }
+            Source::Sphere => {
+                let z = signed(r);
+                let turn = r() * std::f32::consts::TAU;
+                let flat = (1.0 - z * z).max(0.0).sqrt();
+                let dir = Vec3::new(flat * turn.cos(), flat * turn.sin(), z);
+                let reach = if self.surface { 1.0 } else { r().cbrt() };
+                (dir * half * reach, dir)
+            }
+            Source::Cylinder | Source::Disc => {
+                let side = face.any_orthonormal_vector();
+                let other = face.cross(side);
+                let turn = r() * std::f32::consts::TAU;
+                let dir = side * turn.cos() + other * turn.sin();
+                let (height, reach) = if self.source == Source::Cylinder {
+                    let h = signed(r);
+                    let wide = 1.0 + (self.partial - 1.0) * (h + 1.0) / 2.0;
+                    (h, if self.surface { wide } else { r().sqrt() * wide })
+                } else {
+                    let inner = self.partial.clamp(0.0, 1.0);
+                    let reach =
+                        if self.surface { 1.0 } else { (inner * inner + (1.0 - inner * inner) * r()).sqrt() };
+                    (0.0, reach)
+                };
+                (dir * half * reach + face * half * height, dir)
+            }
+        };
+        let way = if self.way == 0.0 { if r() < 0.5 { 1.0 } else { -1.0 } } else { self.way };
+        (at, out * way)
+    }
 }
 
 /// What an emitter does, read from its instance when that changes.
@@ -92,9 +162,9 @@ struct Settings {
     rate: f32,
     life: (f32, f32),
     speed: (f32, f32),
-    /// Degrees away from straight out.
-    spread: f32,
-    size: (f32, f32),
+    /// Degrees away from straight out, either way about each side.
+    spread: Vec2,
+    size: Vec<(f32, f32)>,
     accel: Vec3,
     drag: f32,
     /// The wind carries them.
@@ -104,6 +174,11 @@ struct Settings {
     area: Vec3,
     /// The way they leave in, turned with the parent, or straight up.
     face: Option<Vec3>,
+    emission: Emission,
+    /// How much of the parent's speed they set off with.
+    inherit: f32,
+    /// Studs nearer the camera they're drawn.
+    z_offset: f32,
     /// How fast it runs against real time (TimeScale, 0 to 1).
     pace: f32,
     /// Particles move along with what they came from (LockedToPart).
@@ -115,6 +190,59 @@ struct Settings {
     rotation: (f32, f32),
     rot_speed: (f32, f32),
     facing: Facing,
+}
+
+/// The value `t` (0 to 1) along a curve kept as (time, value) points.
+pub fn sample<T: Copy>(points: &[(f32, T)], t: f32, mix: impl Fn(T, T, f32) -> T) -> Option<T> {
+    let (first, last) = (points.first()?, points.last()?);
+    if t <= first.0 {
+        return Some(first.1);
+    }
+    for pair in points.windows(2) {
+        let ((t0, a), (t1, b)) = (pair[0], pair[1]);
+        if t <= t1 {
+            let f = if t1 > t0 { (t - t0) / (t1 - t0) } else { 1.0 };
+            return Some(mix(a, b, f));
+        }
+    }
+    Some(last.1)
+}
+
+pub fn sample_number(points: &[(f32, f32)], t: f32) -> f32 {
+    sample(points, t, |a, b, f| a + (b - a) * f).unwrap_or(0.0)
+}
+
+pub fn sample_colour(points: &[(f32, Vec3)], t: f32) -> Vec3 {
+    sample(points, t, Vec3::lerp).unwrap_or(Vec3::ONE)
+}
+
+fn kept_curve(tree: &InstanceTree, id: InstanceId, name: &str) -> Option<playlibre_instance::PropertyValue> {
+    tree.get_extra(id, &playlibre_instance::sequence_key(name))
+        .ok()
+        .flatten()
+        .or_else(|| tree.get_extra(id, name).ok().flatten())
+}
+
+/// A number curve an effect keeps by `name`, or `fallback` all along.
+pub fn number_curve(tree: &InstanceTree, id: InstanceId, name: &str, fallback: f32) -> Vec<(f32, f32)> {
+    kept_curve(tree, id, name)
+        .and_then(|v| playlibre_instance::number_sequence(&v))
+        .unwrap_or_else(|| vec![(0.0, fallback), (1.0, fallback)])
+}
+
+/// A colour curve an effect keeps by `name`, or `fallback` all along.
+pub fn colour_curve(tree: &InstanceTree, id: InstanceId, name: &str, fallback: Vec3) -> Vec<(f32, Vec3)> {
+    kept_curve(tree, id, name)
+        .and_then(|v| playlibre_instance::color_sequence(&v))
+        .map(|points| points.into_iter().map(|(t, c)| (t, rgb(c))).collect())
+        .unwrap_or_else(|| vec![(0.0, fallback), (1.0, fallback)])
+}
+
+/// How brightly an effect is drawn: its Brightness, as far as it isn't lit.
+pub(crate) fn brightness(tree: &InstanceTree, id: InstanceId) -> f32 {
+    let influence = kept_number(tree, id, "LightInfluence").unwrap_or(1.0).clamp(0.0, 1.0);
+    let bright = kept_number(tree, id, "Brightness").unwrap_or(1.0).max(0.0);
+    bright + (1.0 - bright) * influence
 }
 
 /// How a particle's picture turns (Orientation, numbered as the public API docs number it).
@@ -300,22 +428,75 @@ fn origin_of(tree: &InstanceTree, parent: InstanceId) -> Option<(Vec3, Vec3, Qua
     Some((pos, half, rot))
 }
 
+fn emission(tree: &InstanceTree, id: InstanceId) -> Emission {
+    let n = |name| kept_number(tree, id, name).map(|n| n as i64);
+    Emission {
+        source: match n("Shape") {
+            Some(1) => Source::Sphere,
+            Some(2) => Source::Cylinder,
+            Some(3) => Source::Disc,
+            _ => Source::Box,
+        },
+        way: match n("ShapeInOut") {
+            Some(1) => -1.0,
+            Some(2) => 0.0,
+            _ => 1.0,
+        },
+        surface: n("ShapeStyle") == Some(1),
+        partial: kept_number(tree, id, "ShapePartial").unwrap_or(1.0).clamp(0.0, 1.0),
+    }
+}
+
 fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Option<Settings> {
     let pace = kept_number(tree, id, "TimeScale").unwrap_or(1.0).clamp(0.0, 1.0);
     let locked =
         matches!(tree.get_extra(id, "LockedToPart"), Ok(Some(playlibre_instance::PropertyValue::Bool(true))));
+    let plain = |colour: Vec<(f32, Vec3)>, opacity, glow: f32, cube| Look {
+        colour,
+        opacity,
+        glow,
+        unlit: glow >= 0.5,
+        additive: glow >= 0.5,
+        brightness: 1.0,
+        cube,
+    };
+    let built_in = |rate, life, speed, spread: f32, size, accel, drag, look, area| Settings {
+        rate,
+        life,
+        speed,
+        spread: Vec2::splat(spread),
+        size,
+        accel,
+        drag,
+        windy: true,
+        look,
+        area,
+        face: None,
+        emission: Emission::BOX,
+        inherit: 0.0,
+        z_offset: 0.0,
+        pace,
+        locked: false,
+        picture: None,
+        flipbook: Flipbook::NONE,
+        rotation: (0.0, 360.0),
+        rot_speed: (-40.0, 40.0),
+        facing: Facing::Camera,
+    };
     Some(match class {
         ClassKind::ParticleEmitter => {
             let spread = tree.get_vec2(id, Property::SpreadAngle).unwrap_or_default();
             let size = num(tree, id, Property::EffectSize, 1.0);
             let c = colour(tree, id, Property::Color);
-            let alpha = 1.0 - num(tree, id, Property::Transparency, 0.0);
+            let see_through = num(tree, id, Property::Transparency, 0.0);
+            let glow = num(tree, id, Property::LightEmission, 0.0).clamp(0.0, 1.0);
+            let unlit = kept_number(tree, id, "LightInfluence").map_or(glow >= 0.5, |n| n < 0.5);
             Settings {
                 rate: num(tree, id, Property::Rate, 20.0),
                 life: range(tree, id, Property::Lifetime),
                 speed: range(tree, id, Property::Speed),
-                spread: spread.x.abs().max(spread.y.abs()),
-                size: (size, size),
+                spread: Vec2::new(spread.x.abs(), spread.y.abs()),
+                size: number_curve(tree, id, "Size", size),
                 accel: to_bevy(tree.get_vec3(id, Property::Acceleration).unwrap_or_default()),
                 drag: num(tree, id, Property::Drag, 0.0),
                 windy: matches!(
@@ -323,14 +504,22 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Option<Set
                     Ok(Some(playlibre_instance::PropertyValue::Bool(true)))
                 ),
                 look: Look {
-                    start: c,
-                    end: c,
-                    alpha: (alpha, alpha),
-                    glow: num(tree, id, Property::LightEmission, 0.0),
+                    colour: colour_curve(tree, id, "Color", c),
+                    opacity: number_curve(tree, id, "Transparency", see_through)
+                        .into_iter()
+                        .map(|(t, v)| (t, (1.0 - v).clamp(0.0, 1.0)))
+                        .collect(),
+                    glow,
+                    unlit,
+                    additive: glow >= 0.5,
+                    brightness: if unlit { brightness(tree, id) } else { 1.0 },
                     cube: false,
                 },
                 area: Vec3::ONE,
                 face: Some(face_dir(kept_number(tree, id, "EmissionDirection"))),
+                emission: emission(tree, id),
+                inherit: kept_number(tree, id, "VelocityInheritance").unwrap_or(0.0),
+                z_offset: kept_number(tree, id, "ZOffset").unwrap_or(0.0),
                 pace,
                 locked,
                 picture: match tree.get_extra(id, "Texture") {
@@ -354,81 +543,61 @@ fn settings(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Option<Set
             let size = num(tree, id, Property::EffectSize, 5.0).max(0.2);
             let heat = num(tree, id, Property::Heat, 9.0);
             let scale = (size / 5.0).sqrt();
-            Settings {
-                rate: 45.0,
-                life: (0.5 * scale, 0.9 * scale),
-                speed: (heat * 0.35, heat * 0.6),
-                spread: 12.0,
-                size: (size * 0.45, size * 0.1),
-                accel: Vec3::Y * heat * 0.4,
-                drag: 0.5,
-                windy: true,
-                look: Look {
-                    start: colour(tree, id, Property::Color),
-                    end: colour(tree, id, Property::SecondaryColor),
-                    alpha: (0.9, 0.35),
-                    glow: 1.0,
-                    cube: false,
-                },
-                area: Vec3::new(0.4, 0.0, 0.4),
-                face: None,
-                pace,
-                locked: false,
-                picture: None,
-                flipbook: Flipbook::NONE,
-                rotation: (0.0, 0.0),
-                rot_speed: (0.0, 0.0),
-                facing: Facing::Camera,
-            }
+            let (hot, cool) = (colour(tree, id, Property::Color), colour(tree, id, Property::SecondaryColor));
+            built_in(
+                45.0,
+                (0.5 * scale, 0.9 * scale),
+                (heat * 0.35, heat * 0.6),
+                12.0,
+                vec![(0.0, size * 0.5), (0.4, size * 0.4), (1.0, size * 0.1)],
+                Vec3::Y * heat * 0.4,
+                0.7,
+                plain(
+                    vec![(0.0, hot), (0.5, hot.lerp(cool, 0.6)), (1.0, cool)],
+                    vec![(0.0, 0.0), (0.12, 0.9), (0.6, 0.6), (1.0, 0.0)],
+                    1.0,
+                    false,
+                ),
+                Vec3::new(0.4, 0.0, 0.4),
+            )
         }
         ClassKind::Smoke => {
             let size = num(tree, id, Property::EffectSize, 1.0).max(0.1);
             let rise = num(tree, id, Property::RiseVelocity, 1.0);
-            let opacity = num(tree, id, Property::Opacity, 0.5);
+            let opacity = num(tree, id, Property::Opacity, 0.5).clamp(0.0, 1.0);
             let c = colour(tree, id, Property::Color);
-            Settings {
-                rate: 10.0,
-                life: (4.0, 6.0),
-                speed: (rise * 0.8 + 0.3, rise * 1.2 + 0.6),
-                spread: 18.0,
-                size: (size * 0.8, size * 2.5),
-                accel: Vec3::ZERO,
-                drag: 0.1,
-                windy: true,
-                look: Look { start: c, end: c, alpha: (opacity * 0.8, 0.0), glow: 0.0, cube: false },
-                area: Vec3::new(0.3, 0.0, 0.3),
-                face: None,
-                pace,
-                locked: false,
-                picture: None,
-                flipbook: Flipbook::NONE,
-                rotation: (0.0, 0.0),
-                rot_speed: (0.0, 0.0),
-                facing: Facing::Camera,
-            }
+            built_in(
+                10.0,
+                (4.0, 6.0),
+                (rise * 0.8 + 0.3, rise * 1.2 + 0.6),
+                18.0,
+                vec![(0.0, size * 0.8), (1.0, size * 2.5)],
+                Vec3::ZERO,
+                0.15,
+                plain(
+                    vec![(0.0, c), (1.0, c)],
+                    vec![(0.0, 0.0), (0.15, opacity * 0.8), (1.0, 0.0)],
+                    0.0,
+                    false,
+                ),
+                Vec3::new(0.3, 0.0, 0.3),
+            )
         }
         ClassKind::Sparkles => {
             let c = colour(tree, id, Property::SparkleColor);
-            Settings {
-                rate: 25.0,
-                life: (0.6, 1.2),
-                speed: (2.0, 4.0),
-                spread: 180.0,
-                size: (0.3, 0.1),
-                accel: Vec3::ZERO,
-                drag: 1.0,
-                windy: false,
-                look: Look { start: c, end: Vec3::ONE, alpha: (1.0, 0.3), glow: 1.0, cube: true },
-                area: Vec3::splat(0.8),
-                face: None,
-                pace,
-                locked: false,
-                picture: None,
-                flipbook: Flipbook::NONE,
-                rotation: (0.0, 0.0),
-                rot_speed: (0.0, 0.0),
-                facing: Facing::Camera,
-            }
+            let mut s = built_in(
+                25.0,
+                (0.6, 1.2),
+                (2.0, 4.0),
+                180.0,
+                vec![(0.0, 0.3), (1.0, 0.1)],
+                Vec3::ZERO,
+                1.4,
+                plain(vec![(0.0, c), (1.0, Vec3::ONE)], vec![(0.0, 1.0), (0.7, 0.8), (1.0, 0.0)], 1.0, true),
+                Vec3::splat(0.8),
+            );
+            s.windy = false;
+            s
         }
         _ => return None,
     })
@@ -454,7 +623,7 @@ struct Emitter {
     batch: Batch,
     /// Its settings, and the instance's revision they were read at.
     settings: Option<(u64, Settings)>,
-    colours: Colours<STAGES>,
+    colours: Colours<1>,
     carry: f32,
     rng: u64,
     /// Where it emitted from last frame, for particles locked to it.
@@ -471,7 +640,7 @@ impl Emitter {
             particles: Vec::new(),
             batch: Batch::default(),
             settings: None,
-            colours: Colours { packed: [[0; 2]; STAGES], brightest: 1.0 },
+            colours: Colours { packed: [[0; 2]], brightest: 1.0 },
             carry: 0.0,
             rng: seed | 1,
             last: None,
@@ -498,26 +667,85 @@ struct Emitters {
     frame: u32,
 }
 
+fn linear(c: Vec3) -> LinearRgba {
+    LinearRgba::from(Color::srgb(c.x, c.y, c.z))
+}
+
 impl Look {
-    fn colours(&self) -> Colours<STAGES> {
-        Colours::new(std::array::from_fn(|stage| {
-            let t = stage as f32 / (STAGES - 1) as f32;
-            let c = self.start.lerp(self.end, t);
-            let alpha = (self.alpha.0 + (self.alpha.1 - self.alpha.0) * t).clamp(0.0, 1.0);
-            Color::srgba(c.x, c.y, c.z, alpha)
-        }))
+    fn scale(&self) -> f32 {
+        if self.unlit { self.brightness } else { 1.0 }
+    }
+
+    fn colours(&self) -> Colours<1> {
+        let scale = self.scale();
+        let brightest = self
+            .colour
+            .iter()
+            .map(|(_, c)| {
+                let c = linear(*c);
+                c.red.max(c.green).max(c.blue) * scale
+            })
+            .fold(1.0, f32::max);
+        Colours { packed: [pack_colour(self.at(0.0), brightest)], brightest }
+    }
+
+    /// Its colour and opacity `t` (0 to 1) through a particle's life.
+    fn at(&self, t: f32) -> LinearRgba {
+        let c = linear(sample_colour(&self.colour, t)) * self.scale();
+        LinearRgba { alpha: sample_number(&self.opacity, t).clamp(0.0, 1.0), ..c }
     }
 
     fn paint(&self, picture: Option<Handle<Image>>) -> Paint {
         let carded = picture.is_some();
+        let first = sample_colour(&self.colour, 0.0);
+        let lit_glow = !self.unlit && !self.additive;
         Paint {
             picture,
-            emissive: LinearRgba::rgb(self.start.x, self.start.y, self.start.z) * (self.glow * 2.0),
-            unlit: self.glow >= 0.5,
-            opaque: !carded && self.alpha.0.min(self.alpha.1) >= 0.999,
+            emissive: if lit_glow {
+                LinearRgba::rgb(first.x, first.y, first.z) * (self.glow * 2.0)
+            } else {
+                LinearRgba::BLACK
+            },
+            unlit: self.unlit,
+            opaque: !carded && !self.additive && self.opacity.iter().all(|(_, a)| *a >= 0.999),
             two_sided: carded,
+            additive: self.additive,
         }
     }
+}
+
+/// A soft round spot, drawn where a particle has no picture of its own.
+pub fn puff_image(size: u32) -> Image {
+    use bevy::asset::RenderAssetUsages;
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+    let mut data = Vec::with_capacity((size * size * 4) as usize);
+    for py in 0..size {
+        for px in 0..size {
+            let x = (px as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+            let y = (py as f32 + 0.5) / size as f32 * 2.0 - 1.0;
+            let d = (x * x + y * y).sqrt();
+            let a = (1.0 - d).clamp(0.0, 1.0);
+            let a = a * a * (3.0 - 2.0 * a);
+            data.extend([255, 255, 255, (a * 255.0).round() as u8]);
+        }
+    }
+    Image::new(
+        Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+}
+
+/// A direction within `spread` degrees of `out` about each of its sides.
+fn spread_out(out: Vec3, spread: Vec2, rng: &mut u64) -> Vec3 {
+    let out = out.normalize_or(Vec3::Y);
+    let side = out.any_orthonormal_vector();
+    let other = out.cross(side);
+    let x = (random(rng) * 2.0 - 1.0) * spread.x.clamp(0.0, 180.0);
+    let y = (random(rng) * 2.0 - 1.0) * spread.y.clamp(0.0, 180.0);
+    Quat::from_axis_angle(other, y.to_radians()) * (Quat::from_axis_angle(side, x.to_radians()) * out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -530,10 +758,16 @@ fn update_particles(
     quality: Option<Res<crate::view::GraphicsQuality>>,
     mut images: Option<ResMut<Assets<Image>>>,
     mut pictures: Local<EffectPictures>,
+    mut puff: Local<Option<Handle<Image>>>,
     mut order: Local<Vec<(f32, u32)>>,
 ) {
     pictures.refresh(images.as_deref_mut());
-    let dt = time.delta_secs().min(0.1);
+    if puff.is_none()
+        && let Some(images) = images.as_deref_mut()
+    {
+        *puff = Some(images.add(puff_image(64)));
+    }
+    let raw_dt = time.delta_secs().min(0.1);
     let bursts: HashMap<InstanceId, u32> = engine.emits.drain(..).fold(HashMap::new(), |mut m, (id, n)| {
         *m.entry(id).or_default() += n;
         m
@@ -557,6 +791,7 @@ fn update_particles(
             let burst = bursts.get(&id).copied().unwrap_or(0);
             if !enabled && burst == 0 && emitter.particles.is_empty() {
                 emitter.carry = 0.0;
+                emitter.last = None;
                 continue;
             }
             let revision = tree.revision(id).unwrap_or(0);
@@ -573,10 +808,15 @@ fn update_particles(
                 batch.clear(&mut painter.commands);
                 continue;
             };
-            let dt = dt * s.pace;
-            let carried = match last.replace((centre, rot)) {
+            let dt = raw_dt * s.pace;
+            let was = last.replace((centre, rot));
+            let carried = match was {
                 Some((was, turned)) if s.locked => Some((was, rot * turned.inverse(), centre)),
                 _ => None,
+            };
+            let parent_speed = match was {
+                Some((was, _)) if raw_dt > 0.0 => (centre - was) / raw_dt,
+                _ => Vec3::ZERO,
             };
             let near = eye.is_none_or(|e| e.distance_squared(centre) < reach * reach);
             let mut count = if near { burst as usize } else { 0 };
@@ -587,7 +827,7 @@ fn update_particles(
                 count += whole as usize;
             }
             let mut count = count.min(MAX_PARTICLES.saturating_sub(particles.len()));
-            let picture = match s.picture.as_deref().filter(|_| images.is_some()).map(|p| pictures.get(p)) {
+            let own = match s.picture.as_deref().filter(|_| images.is_some()).map(|p| pictures.get(p)) {
                 Some(crate::pictures::Got::Ready(p)) => Some(p),
                 Some(crate::pictures::Got::Loading) => {
                     count = 0;
@@ -598,24 +838,20 @@ fn update_particles(
             if particles.is_empty() && count == 0 {
                 continue;
             }
-            // A picture that loads draws each particle as a card showing it.
+            let book = if own.is_some() { s.flipbook } else { Flipbook::NONE };
+            let picture = own.or_else(|| puff.clone().filter(|_| !s.look.cube));
+            // A picture draws each particle as a card showing it.
             let carded = picture.is_some();
-            let frames = if carded { s.flipbook.frames().max(1) } else { 1 };
+            let frames = book.frames().max(1);
             if count > 0 {
-                let up = s.face.map_or(Vec3::Y, |face| rot * face);
-                let side = up.any_orthonormal_vector();
+                let face = s.face.unwrap_or(Vec3::Y);
                 let half = half * s.area;
+                let inherited = parent_speed * s.inherit;
                 for _ in 0..count {
-                    let local = Vec3::new(
-                        (random(rng) * 2.0 - 1.0) * half.x,
-                        (random(rng) * 2.0 - 1.0) * half.y,
-                        (random(rng) * 2.0 - 1.0) * half.z,
-                    );
-                    // A direction within `spread` degrees of straight out.
-                    let tilt = (random(rng) * s.spread.clamp(0.0, 180.0)).to_radians();
-                    let turn = random(rng) * std::f32::consts::TAU;
-                    let dir = Quat::from_axis_angle(up, turn) * (Quat::from_axis_angle(side, tilt) * up);
-                    let vel = dir * between(rng, s.speed);
+                    let (local, out) = s.emission.start(half, face, &mut || random(rng));
+                    let out = if s.face.is_some() { rot * out } else { Vec3::Y };
+                    let dir = spread_out(out, s.spread, rng);
+                    let vel = dir * between(rng, s.speed) + inherited;
                     let life = between(rng, s.life).max(0.05);
                     let spin = Quat::from_euler(
                         EulerRot::YXZ,
@@ -623,9 +859,8 @@ fn update_particles(
                         random(rng) * 6.3,
                         random(rng) * 6.3,
                     );
-                    let rate = between(rng, s.flipbook.rate);
-                    let first =
-                        if s.flipbook.start_random { (random(rng) * frames as f32) as u32 } else { 0 };
+                    let rate = between(rng, book.rate);
+                    let first = if book.start_random { (random(rng) * frames as f32) as u32 } else { 0 };
                     particles.push(Particle {
                         pos: centre + rot * local,
                         vel,
@@ -640,7 +875,8 @@ fn update_particles(
                     });
                 }
             }
-            let (push, slow) = (s.accel * dt, (s.drag * dt).min(1.0));
+            let push = s.accel * dt;
+            let keep = 0.5f32.powf(s.drag * dt).min(4.0);
             let wind = if s.windy { wind } else { Vec3::ZERO };
             particles.retain_mut(|p| {
                 if let Some((was, turn, now)) = carried {
@@ -652,7 +888,7 @@ fn update_particles(
                     return false;
                 }
                 p.vel += push;
-                p.vel += (wind - p.vel) * slow;
+                p.vel = wind + (p.vel - wind) * keep;
                 p.pos += p.vel * dt;
                 p.turn += p.turn_speed * dt;
                 true
@@ -661,7 +897,7 @@ fn update_particles(
             // See-through ones are drawn from the farthest to the nearest.
             order.clear();
             order.extend(particles.iter().enumerate().map(|(i, p)| (p.pos.dot(ahead), i as u32)));
-            if !paint.opaque {
+            if !paint.opaque && !paint.additive {
                 order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
             }
             let shape = match (carded, s.look.cube) {
@@ -669,18 +905,14 @@ fn update_particles(
                 (_, true) => Shape::Cube,
                 _ => Shape::Puff,
             };
+            let brightest = colours.brightest;
             painter.draw(batch, shape, &paint, colours, |pieces| {
                 for (_, i) in order.iter() {
                     let p = &particles[*i as usize];
                     let t = p.age / p.life;
-                    // Grow or shrink through life, and shrink away at the very end.
-                    let mut size = s.size.0 + (s.size.1 - s.size.0) * t;
-                    if t > 0.85 {
-                        size *= 1.0 - (t - 0.85) / 0.15;
-                    }
-                    let stage = ((t * STAGES as f32) as usize).min(STAGES - 1);
+                    let size = sample_number(&s.size, t);
+                    let colour = pack_colour(s.look.at(t), brightest);
                     let (turn, frame) = if carded {
-                        let book = &s.flipbook;
                         let frame = book.frame(p.age, p.life, p.rate, p.first, p.seed);
                         (
                             card_turn(s.facing, eye_turn, p.vel, p.turn),
@@ -689,7 +921,11 @@ fn update_particles(
                     } else {
                         (p.spin, 0)
                     };
-                    pieces.piece(p.pos, size.max(0.001), turn, colours.packed[stage], frame);
+                    let at = match eye {
+                        Some(e) if s.z_offset != 0.0 => p.pos + (e - p.pos).normalize_or_zero() * s.z_offset,
+                        _ => p.pos,
+                    };
+                    pieces.piece(at, size.max(0.001), turn, colour, frame);
                 }
             });
         }

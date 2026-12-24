@@ -90,6 +90,9 @@ local function n(x) return string.format("%.9g", x) end
 local codec = {}
 function codec.encode(v)
     local kind = typeof(v)
+    if kind == "table" and typeof(v.Min) == "Vector2" and typeof(v.Max) == "Vector2" then
+        kind = "Rect"
+    end
     local out = { kind }
     if kind == "NumberRange" then
         table.insert(out, n(v.Min)); table.insert(out, n(v.Max))

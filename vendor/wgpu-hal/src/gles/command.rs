@@ -232,12 +232,13 @@ impl super::CommandEncoder {
     fn set_pipeline_inner(&mut self, inner: &super::PipelineInner) {
         self.cmd_buffer.commands.push(C::SetProgram(inner.program));
 
+        let uniforms = inner.uniforms();
         self.state
             .first_instance_location
-            .clone_from(&inner.first_instance_location);
+            .clone_from(&uniforms.first_instance_location);
         self.state
             .immediates_descs
-            .clone_from(&inner.immediates_descs);
+            .clone_from(&uniforms.immediates_descs);
 
         // rebind textures, if needed
         let mut dirty_textures = 0u32;

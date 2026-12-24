@@ -645,6 +645,8 @@ pub mod animation {
     pub const LOOPED: &str = "Looped";
     pub const SPEED: &str = "Speed";
     pub const WEIGHT: &str = "WeightCurrent";
+    pub const WEIGHT_TARGET: &str = "WeightTarget";
+    pub const ENDED: &str = "Ended";
     pub const TIME_POSITION: &str = "TimePosition";
     pub const NAME: &str = "Name";
     pub const ANIMATION: &str = "Animation";
@@ -720,6 +722,8 @@ pub mod keyframes {
     pub const LOOP: &str = "Loop";
     pub const PRIORITY: &str = "Priority";
     pub const VALUE: &str = "Value";
+    pub const EASING_STYLE: &str = "EasingStyle";
+    pub const EASING_DIRECTION: &str = "EasingDirection";
     /// A keyframe still called this doesn't fire `KeyframeReached`.
     pub const UNNAMED: &str = "Keyframe";
     /// The poses playlibre's characters can show, by the part they turn:
@@ -1066,6 +1070,8 @@ pub fn enum_item_name(value: EnumValue) -> &'static str {
             ScaleType::Stretch => "Stretch",
             ScaleType::Fit => "Fit",
             ScaleType::Crop => "Crop",
+            ScaleType::Slice => "Slice",
+            ScaleType::Tile => "Tile",
         },
         EnumValue::FillDirection(d) => match d {
             FillDirection::Vertical => "Vertical",

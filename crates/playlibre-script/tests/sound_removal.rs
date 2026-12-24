@@ -104,3 +104,64 @@ fn roll_off_settings_are_kept_as_numbers_the_engine_reads() {
     assert_eq!(tree.get_extra(s, "RollOffMode").unwrap(), Some(PropertyValue::Number(1.0)));
     assert_eq!(tree.get_extra(s, "RollOffMinDistance").unwrap(), Some(PropertyValue::Number(4.0)));
 }
+
+#[test]
+fn time_position_asks_the_engine_to_seek() {
+    let rt = ScriptRuntime::new_with_tree(Default::default()).unwrap();
+    run(
+        &rt,
+        r##"
+        local s = Instance.new("Sound")
+        s.Name = "S"
+        s.SoundId = "rbxassetid://1"
+        s.Parent = workspace
+        s.DidLoop:Connect(function(id, n) print("looped", id, n) end)
+        s.TimePosition = 2.5
+        print(s.TimePosition)
+    "##,
+    );
+    assert_eq!(printed(&rt), ["2.5"]);
+    let s = {
+        let tree = rt.tree().borrow();
+        let s = tree.find_first_child(tree.workspace(), "S").unwrap().unwrap();
+        assert_eq!(tree.get_extra(s, "playlibre.seek").unwrap(), Some(PropertyValue::Number(2.5)));
+        s
+    };
+    rt.sound_looped(s, "rbxassetid://1", 3);
+    assert_eq!(printed(&rt), ["looped rbxassetid://1 3"]);
+    rt.tree().borrow_mut().set_extra(s, "TimePosition", Some(PropertyValue::Number(1.25))).unwrap();
+    run(&rt, "print(workspace.S.TimePosition) workspace.S:Stop() print(workspace.S.TimePosition)");
+    assert_eq!(printed(&rt), ["1.25", "0"]);
+}
+
+#[test]
+fn set_listener_is_kept_for_the_engine() {
+    let rt = ScriptRuntime::new_with_tree(Default::default()).unwrap();
+    run(
+        &rt,
+        r##"
+        local SoundService = game:GetService("SoundService")
+        local p = Instance.new("Part")
+        p.Name = "Ear"
+        p.Parent = workspace
+        SoundService:SetListener(Enum.ListenerType.ObjectPosition, p)
+        local kind, obj = SoundService:GetListener()
+        print(kind == Enum.ListenerType.ObjectPosition, obj == p)
+        SoundService:SetListener(Enum.ListenerType.CFrame, CFrame.new(1, 2, 3))
+        kind, obj = SoundService:GetListener()
+        print(kind == Enum.ListenerType.CFrame, obj.Position)
+    "##,
+    );
+    assert_eq!(printed(&rt), ["true true", "true 1, 2, 3"]);
+    let tree = rt.tree().borrow();
+    let service = tree.service(ClassKind::SoundService).unwrap();
+    assert_eq!(
+        tree.get_extra(service, "playlibre.listener").unwrap(),
+        Some(PropertyValue::String("CFrame".into()))
+    );
+    assert_eq!(
+        tree.get_extra(service, "playlibre.listenerAt").unwrap(),
+        Some(PropertyValue::Vec3(playlibre_instance::Vec3::new(1.0, 2.0, 3.0)))
+    );
+    assert_eq!(tree.get_extra(service, "playlibre.listenerObject").unwrap(), None);
+}

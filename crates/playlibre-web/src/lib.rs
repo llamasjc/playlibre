@@ -166,26 +166,15 @@ pub fn join(socket_url: String) {
 }
 
 fn render_failed(error: &RenderError, _: &mut World, _: &mut World) -> RenderErrorPolicy {
-    if !RENDER_FAILED.swap(true, Ordering::Relaxed) && !(cfg!(feature = "webgpu") && use_webgl()) {
+    if !RENDER_FAILED.swap(true, Ordering::Relaxed) {
         let text = format!("{:?}: {}", error.ty, error.description);
         report_crash(&text);
-        report::crashed(&text);
+        report::graphics_lost(&text);
     }
     RenderErrorPolicy::StopRendering
 }
 
 static RENDER_FAILED: AtomicBool = AtomicBool::new(false);
-
-fn use_webgl() -> bool {
-    let Some(window) = web_sys::window() else { return false };
-    let Some(storage) = window.session_storage().ok().flatten() else { return false };
-    if storage.get_item(WEBGL).ok().flatten().is_some() || storage.set_item(WEBGL, "1").is_err() {
-        return false;
-    }
-    window.location().reload().is_ok()
-}
-
-const WEBGL: &str = "playlibre.webgl";
 
 const GRAPHICS: &str = "playlibre.graphics";
 

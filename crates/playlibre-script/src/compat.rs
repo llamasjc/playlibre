@@ -753,6 +753,9 @@ pub(crate) fn index(lua: &Lua, id: InstanceId, class: ClassKind, key: &str) -> m
     if let Some(v) = crate::effects::gradient_index(lua, id, class, key)? {
         return Ok(Some(v));
     }
+    if let Some(v) = crate::effects::curve_index(lua, id, class, key)? {
+        return Ok(Some(v));
+    }
     if class == ClassKind::DataModel && key == IS_LOADED {
         return Ok(Some(Value::Function(lua.create_function(|_, _: Value| Ok(true))?)));
     }
@@ -836,6 +839,9 @@ pub(crate) fn new_index(
     value: &Value,
 ) -> mlua::Result<bool> {
     if crate::effects::gradient_new_index(lua, id, class, key, value)? {
+        return Ok(true);
+    }
+    if crate::effects::curve_new_index(lua, id, class, key, value)? {
         return Ok(true);
     }
     if class == ClassKind::Model && key == WORLD_PIVOT {

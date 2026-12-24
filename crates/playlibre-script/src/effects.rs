@@ -3,7 +3,7 @@
 //!
 //! Particle properties are stored simply: a range is a pair of numbers,
 //! and a sequence given to a colour or number property keeps its first
-//! value.
+//! value there and the whole curve beside it.
 
 use mlua::{Lua, MetaMethod, Table, UserData, UserDataFields, UserDataMethods, Value};
 use playlibre_instance::{ClassKind, Color3, InstanceId, Property, PropertyValue, Vec2};
@@ -11,11 +11,20 @@ use playlibre_instance::{ClassKind, Color3, InstanceId, Property, PropertyValue,
 use crate::bindings::{LuaColor3, as_number, host};
 use crate::names::{self, constructors, effects};
 
+pub(crate) fn same<T: UserData + PartialEq + 'static>(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::UserData(a), Value::UserData(b)) => {
+            matches!((a.borrow::<T>(), b.borrow::<T>()), (Ok(a), Ok(b)) if *a == *b)
+        }
+        _ => false,
+    }
+}
+
 fn err(message: impl Into<String>) -> mlua::Error {
     mlua::Error::runtime(message.into())
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct LuaNumberRange(pub(crate) Vec2);
 
 impl UserData for LuaNumberRange {
@@ -26,11 +35,12 @@ impl UserData for LuaNumberRange {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_function(MetaMethod::Eq, |_, (a, b): (Value, Value)| Ok(same::<LuaNumberRange>(&a, &b)));
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(format!("{} {}", this.0.x, this.0.y)));
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct NumberKeypoint(f32, f32, f32);
 
 impl UserData for NumberKeypoint {
@@ -40,9 +50,13 @@ impl UserData for NumberKeypoint {
         fields.add_field_method_get("Envelope", |_, this| Ok(this.2));
         fields.add_meta_field(MetaMethod::Type, effects::NUMBER_KEYPOINT);
     }
+
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_function(MetaMethod::Eq, |_, (a, b): (Value, Value)| Ok(same::<NumberKeypoint>(&a, &b)));
+    }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct ColorKeypoint(f32, Color3);
 
 impl UserData for ColorKeypoint {
@@ -51,9 +65,13 @@ impl UserData for ColorKeypoint {
         fields.add_field_method_get(effects::VALUE, |_, this| Ok(LuaColor3(this.1)));
         fields.add_meta_field(MetaMethod::Type, effects::COLOR_KEYPOINT);
     }
+
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_function(MetaMethod::Eq, |_, (a, b): (Value, Value)| Ok(same::<ColorKeypoint>(&a, &b)));
+    }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LuaNumberSequence(pub(crate) Vec<(f32, f32)>);
 
 impl UserData for LuaNumberSequence {
@@ -63,9 +81,18 @@ impl UserData for LuaNumberSequence {
         });
         fields.add_meta_field(MetaMethod::Type, effects::NUMBER_SEQUENCE);
     }
+
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_function(MetaMethod::Eq, |_, (a, b): (Value, Value)| {
+            Ok(same::<LuaNumberSequence>(&a, &b))
+        });
+        m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(this.0.iter().map(|(t, v)| format!("{t} {v} 0")).collect::<Vec<_>>().join(" "))
+        });
+    }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LuaColorSequence(pub(crate) Vec<(f32, Color3)>);
 
 impl UserData for LuaColorSequence {
@@ -74,6 +101,15 @@ impl UserData for LuaColorSequence {
             Ok(this.0.iter().map(|&(t, c)| ColorKeypoint(t, c)).collect::<Vec<_>>())
         });
         fields.add_meta_field(MetaMethod::Type, effects::COLOR_SEQUENCE);
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_function(MetaMethod::Eq, |_, (a, b): (Value, Value)| Ok(same::<LuaColorSequence>(&a, &b)));
+        m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            let points: Vec<String> =
+                this.0.iter().map(|(t, c)| format!("{t} {} {} {} 0", c.r, c.g, c.b)).collect();
+            Ok(points.join(" "))
+        });
     }
 }
 
@@ -199,6 +235,97 @@ pub(crate) fn gradient_new_index(
     let mut tree = host.tree.borrow_mut();
     tree.set(id, a, first).map_err(|e| err(e.to_string()))?;
     tree.set(id, b, last).map_err(|e| err(e.to_string()))?;
+    Ok(true)
+}
+
+/// An effect's curve member, and the property that holds its first value.
+fn curve_of(class: ClassKind, key: &str) -> Option<(bool, Option<Property>)> {
+    match (class, key) {
+        (ClassKind::ParticleEmitter | ClassKind::Beam | ClassKind::Trail, "Color") => {
+            Some((true, Some(Property::Color)))
+        }
+        (ClassKind::ParticleEmitter | ClassKind::Beam | ClassKind::Trail, "Transparency") => {
+            Some((false, Some(Property::Transparency)))
+        }
+        (ClassKind::ParticleEmitter, "Size") => Some((false, Some(Property::EffectSize))),
+        (ClassKind::Trail, "WidthScale") | (ClassKind::ParticleEmitter, "Squash") => Some((false, None)),
+        _ => None,
+    }
+}
+
+pub(crate) fn curve_index(
+    lua: &Lua,
+    id: InstanceId,
+    class: ClassKind,
+    key: &str,
+) -> mlua::Result<Option<Value>> {
+    let Some((colour, property)) = curve_of(class, key) else { return Ok(None) };
+    let host = host(lua);
+    let tree = host.tree.borrow();
+    let kept = tree.get_extra(id, &playlibre_instance::sequence_key(key)).ok().flatten();
+    let kept = kept.or_else(|| tree.get_extra(id, key).ok().flatten());
+    let value = if colour {
+        let points = kept.as_ref().and_then(playlibre_instance::color_sequence).unwrap_or_else(|| {
+            let c = property.and_then(|p| tree.get_color(id, p)).unwrap_or(Color3::WHITE);
+            vec![(0.0, c), (1.0, c)]
+        });
+        Value::UserData(lua.create_userdata(LuaColorSequence(points))?)
+    } else {
+        let points = kept.as_ref().and_then(playlibre_instance::number_sequence).unwrap_or_else(|| {
+            let fallback = if property.is_some() || key == "Squash" { 0.0 } else { 1.0 };
+            let n = property.and_then(|p| tree.get_number(id, p)).map_or(fallback, |n| n as f32);
+            vec![(0.0, n), (1.0, n)]
+        });
+        Value::UserData(lua.create_userdata(LuaNumberSequence(points))?)
+    };
+    Ok(Some(value))
+}
+
+pub(crate) fn curve_new_index(
+    lua: &Lua,
+    id: InstanceId,
+    class: ClassKind,
+    key: &str,
+    value: &Value,
+) -> mlua::Result<bool> {
+    let Some((colour, property)) = curve_of(class, key) else { return Ok(false) };
+    let (first, curve) = if colour {
+        let points = match value {
+            Value::UserData(ud) if ud.is::<LuaColorSequence>() => ud.borrow::<LuaColorSequence>()?.0.clone(),
+            other => as_color(other).map(|c| vec![(0.0, c)]).unwrap_or_default(),
+        };
+        let first = points.first().ok_or_else(|| err(format!("{key} expects a ColorSequence")))?.1;
+        let curve = (points.len() > 1).then(|| playlibre_instance::color_sequence_text(&points));
+        (PropertyValue::Color3(first), curve)
+    } else {
+        let points = match value {
+            Value::UserData(ud) if ud.is::<LuaNumberSequence>() => {
+                ud.borrow::<LuaNumberSequence>()?.0.clone()
+            }
+            other => as_number(other).map(|n| vec![(0.0, n)]).unwrap_or_default(),
+        };
+        let first = points.first().ok_or_else(|| err(format!("{key} expects a NumberSequence")))?.1;
+        let curve = (points.len() > 1).then(|| playlibre_instance::number_sequence_text(&points));
+        (PropertyValue::Number(first as f64), curve)
+    };
+    let host = host(lua);
+    let mut tree = host.tree.borrow_mut();
+    let kept = playlibre_instance::sequence_key(key);
+    match property {
+        Some(p) => {
+            tree.set_extra(id, &kept, curve).map_err(|e| err(e.to_string()))?;
+            tree.set(id, p, first).map_err(|e| err(e.to_string()))?;
+        }
+        None => {
+            let whole = curve.or_else(|| match first {
+                PropertyValue::Number(n) => {
+                    Some(playlibre_instance::number_sequence_text(&[(0.0, n as f32), (1.0, n as f32)]))
+                }
+                _ => None,
+            });
+            tree.set_extra(id, &kept, whole).map_err(|e| err(e.to_string()))?;
+        }
+    }
     Ok(true)
 }
 

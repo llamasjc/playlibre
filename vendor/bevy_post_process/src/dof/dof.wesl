@@ -18,53 +18,32 @@
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 import bevy_pbr::render::mesh_view_bindings::view;
 import bevy_pbr::render::view_transformations::depth_ndc_to_view_z;
-import package::gaussian_blur::gaussian_blur;
 import bevy_render::view::View;
 
 /// Parameters that control the depth of field effect. See
 /// `bevy_core_pipeline::dof::DepthOfFieldUniforms` for information on what these
 /// parameters mean.
 struct DepthOfFieldParams {
-    /// The distance in meters to the location in focus.
-    focal_distance: f32,
+    /// Everything between these distances is sharp.
+    sharp_from: f32,
+    sharp_to: f32,
 
-    /// The [focal length]. Physically speaking, this represents "the distance
-    /// from the center of the lens to the principal foci of the lens". The
-    /// default value, 50 mm, is considered representative of human eyesight.
-    /// Real-world lenses range from anywhere from 5 mm for "fisheye" lenses to
-    /// 2000 mm for "super-telephoto" lenses designed for very distant objects.
-    ///
-    /// The higher the value, the more blurry objects not in focus will be.
-    ///
-    /// [focal length]: https://en.wikipedia.org/wiki/Focal_length
-    focal_length: f32,
-
-    /// The premultiplied factor that we scale the circle of confusion by.
-    ///
-    /// This is calculated as `focal_length² / (sensor_height * aperture_f_stops)`.
-    coc_scale_factor: f32,
+    /// The widest blur in front of and behind that, in pixels of a view 1080
+    /// pixels high.
+    near_blur: f32,
+    far_blur: f32,
 
     /// The maximum diameter, in pixels, that we allow a circle of confusion to be.
-    ///
-    /// A circle of confusion essentially describes the size of a blur.
-    ///
-    /// This value is nonphysical but is useful for avoiding pathologically-slow
-    /// behavior.
     max_circle_of_confusion_diameter: f32,
 
     /// The depth value that we clamp distant objects to. See the comment in
     /// [`DepthOfField`] for more information.
     max_depth: f32,
 
-    /// 1 to blur by `zones` in place of the lens.
-    zoned: u32,
     /// Padding.
     pad_a: u32,
     /// Padding.
     pad_b: u32,
-
-    /// Where the near blur ends, how wide it gets, where the far blur starts and how wide it gets.
-    zones: vec4<f32>,
 }
 
 /// The first bokeh pass outputs to two render targets. We declare them here.
@@ -100,8 +79,6 @@ struct DualOutput {
 /// The sampler that's used to fetch texels from the source color buffer.
 @group(1) @binding(1) var color_texture_sampler: sampler;
 
-/// used to ensure `depth * (focus - f)` is always a positive number,
-const EPSILON: f32 = 1.19209290e-07;
 /// cos(-30°), used for the bokeh blur.
 const COS_NEG_FRAC_PI_6: f32 = 0.8660254037844387;
 /// sin(-30°), used for the bokeh blur.
@@ -111,40 +88,55 @@ const COS_NEG_FRAC_PI_5_6: f32 = -0.8660254037844387;
 /// sin(-150°), used for the bokeh blur.
 const SIN_NEG_FRAC_PI_5_6: f32 = -0.5;
 
-/// Calculates and returns the diameter (not the radius) of the [circle of
-/// confusion].
-///
-/// [circle of confusion]: https://en.wikipedia.org/wiki/Circle_of_confusion
-fn calculate_circle_of_confusion(in_frag_coord: vec4<f32>) -> f32 {
-    // Unpack the depth of field parameters.
-    let focus = dof_params.focal_distance;
-    let f = dof_params.focal_length;
-    let scale = dof_params.coc_scale_factor;
-    let max_coc_diameter = dof_params.max_circle_of_confusion_diameter;
-
-    // Sample the depth.
-    let frag_coord = vec2<i32>(floor(in_frag_coord.xy));
-    let raw_depth = textureLoad(depth_texture, frag_coord, 0);
+fn circle_of_confusion_at(pixel: vec2<i32>) -> f32 {
+    let raw_depth = textureLoad(depth_texture, pixel, 0);
     let depth = min(-depth_ndc_to_view_z(raw_depth), dof_params.max_depth);
+    let near = dof_params.near_blur * max(1.0 - depth / max(dof_params.sharp_from, 1.0e-4), 0.0);
+    let far = dof_params.far_blur * max(1.0 - dof_params.sharp_to / max(depth, 1.0e-4), 0.0);
+    let height = f32(textureDimensions(color_texture_a).y);
+    return min(max(near, far) * height / 1080.0, dof_params.max_circle_of_confusion_diameter);
+}
 
-    if dof_params.zoned != 0u {
-        // (The sky is endlessly far, so nothing here may multiply by the depth.)
-        let zones = dof_params.zones;
-        let near = zones.y * saturate(zones.x / max(depth, EPSILON) - 1.0);
-        let far = zones.w * saturate(1.0 - zones.z / max(depth, EPSILON));
-        let height = f32(textureDimensions(color_texture_a).y);
-        return min(max(near, far) * height / 1080.0, max_coc_diameter);
+fn calculate_circle_of_confusion(in_frag_coord: vec4<f32>) -> f32 {
+    return circle_of_confusion_at(vec2<i32>(floor(in_frag_coord.xy)));
+}
+
+fn taken(first: vec2<i32>, second: vec2<i32>, coc: f32) -> f32 {
+    let last = vec2<i32>(textureDimensions(color_texture_a)) - 1;
+    let sharpest = min(
+        circle_of_confusion_at(clamp(first, vec2(0), last)),
+        circle_of_confusion_at(clamp(second, vec2(0), last)),
+    );
+    return saturate(sharpest / coc);
+}
+
+fn blurred(frag_coord: vec4<f32>, step: vec2<i32>) -> vec4<f32> {
+    let pixel = vec2<i32>(floor(frag_coord.xy));
+    let coc = circle_of_confusion_at(pixel);
+    let centre = textureLoad(color_texture_a, pixel, 0).rgb;
+    if coc < 0.5 {
+        return vec4(centre, 1.0);
     }
-
-    // Calculate the circle of confusion.
-    //
-    // This is just the formula from Wikipedia [1].
-    //
-    // [1]: https://en.wikipedia.org/wiki/Circle_of_confusion#Determining_a_circle_of_confusion_diameter_from_the_object_field
-    let candidate_coc = scale * abs(depth - focus) / (depth * max(focus - f, EPSILON));
-
-    let framebuffer_size = vec2<f32>(textureDimensions(color_texture_a));
-    return clamp(candidate_coc * framebuffer_size.y, 0.0, max_coc_diameter);
+    let sigma = coc * 0.25;
+    let support = i32(ceil(sigma * 1.5));
+    let size = vec2<f32>(textureDimensions(color_texture_a));
+    let uv = frag_coord.xy / size;
+    let offset = vec2<f32>(step) / size;
+    let exp_factor = -1.0 / (2.0 * sigma * sigma);
+    var sum = centre;
+    var weight_sum = 1.0;
+    for (var i = 1; i <= support; i += 2) {
+        let w0 = exp(exp_factor * f32(i) * f32(i));
+        let w1 = exp(exp_factor * f32(i + 1) * f32(i + 1));
+        let weight = w0 + w1;
+        let at = offset * (f32(i) + w1 / weight);
+        let ahead = weight * taken(pixel + step * i, pixel + step * (i + 1), coc);
+        let behind = weight * taken(pixel - step * i, pixel - step * (i + 1), coc);
+        sum += textureSampleLevel(color_texture_a, color_texture_sampler, uv + at, 0.0).rgb * ahead;
+        sum += textureSampleLevel(color_texture_a, color_texture_sampler, uv - at, 0.0).rgb * behind;
+        weight_sum += ahead + behind;
+    }
+    return vec4(sum / weight_sum, 1.0);
 }
 
 /// Performs a box blur in a single direction, sampling `color_texture_a`.
@@ -201,15 +193,13 @@ fn box_blur_b(frag_coord: vec4<f32>, coc: f32, frag_offset: vec2<f32>) -> vec4<f
 /// Calculates the horizontal component of the separable Gaussian blur.
 @fragment
 fn gaussian_horizontal(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
-    let coc = calculate_circle_of_confusion(in.position);
-    return gaussian_blur(color_texture_a, color_texture_sampler, in.position, coc, vec2(1.0, 0.0));
+    return blurred(in.position, vec2<i32>(1, 0));
 }
 
 /// Calculates the vertical component of the separable Gaussian blur.
 @fragment
 fn gaussian_vertical(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
-    let coc = calculate_circle_of_confusion(in.position);
-    return gaussian_blur(color_texture_a, color_texture_sampler, in.position, coc, vec2(0.0, 1.0));
+    return blurred(in.position, vec2<i32>(0, 1));
 }
 
 /// Calculates the vertical and first diagonal components of the separable

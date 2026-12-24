@@ -38,7 +38,12 @@ struct Track {
     /// at, unwrapped (a looped track counts on past its length).
     seen: f32,
     speed: f32,
+    /// Its weight fading from `weight_from` to `weight` over `weight_fade`
+    /// seconds from `weight_at`.
     weight: f32,
+    weight_from: f32,
+    weight_fade: f32,
+    weight_at: f64,
     /// How far in it is, in seconds, as of `at`.
     position: f32,
     /// The game clock when `position` was last set.
@@ -48,6 +53,8 @@ struct Track {
     fade: f32,
     /// The clock when it started fading in or out.
     fade_from: f64,
+    /// How much it showed then, 0 to 1, before its weight.
+    level: f32,
     /// While stopping: it fades out and then is no longer drawn.
     stopping: bool,
     /// The address key of a file still on its way: `clip` is a stand-in.
@@ -59,18 +66,51 @@ impl Track {
         if self.playing { self.position + (now - self.at) as f32 * self.speed } else { self.position }
     }
 
-    /// How much of it shows now, 0 to 1.
-    fn strength(&self, now: f64) -> f32 {
+    /// How far in it is, kept within the clip.
+    fn place(&self, now: f64) -> f32 {
+        let time = self.time(now);
+        let length = self.clip.length;
+        if self.looped { time.rem_euclid(length.max(1e-3)) } else { time.clamp(0.0, length) }
+    }
+
+    /// Whether it has run off the end (or the start, playing backwards).
+    fn ran_out(&self, now: f64) -> bool {
+        let time = self.time(now);
+        !self.looped && if self.speed < 0.0 { time <= 0.0 } else { time >= self.clip.length }
+    }
+
+    /// How much of it shows now, 0 to 1, before its weight.
+    fn shown(&self, now: f64) -> f32 {
         let faded =
             if self.fade > 0.0 { ((now - self.fade_from) as f32 / self.fade).clamp(0.0, 1.0) } else { 1.0 };
-        let shown = if self.stopping {
-            1.0 - faded
+        if self.stopping {
+            self.level * (1.0 - faded)
         } else if self.playing {
-            faded
+            self.level + (1.0 - self.level) * faded
         } else {
             0.0
+        }
+    }
+
+    fn weight_now(&self, now: f64) -> f32 {
+        let t = if self.weight_fade > 0.0 {
+            ((now - self.weight_at) as f32 / self.weight_fade).clamp(0.0, 1.0)
+        } else {
+            1.0
         };
-        shown * self.weight.clamp(0.0, 1.0)
+        self.weight_from + (self.weight - self.weight_from) * t
+    }
+
+    fn fade_weight(&mut self, now: f64, weight: f32, fade: f32) {
+        self.weight_from = self.weight_now(now);
+        self.weight = weight;
+        self.weight_fade = fade;
+        self.weight_at = now;
+    }
+
+    /// How much of it shows now, 0 to 1.
+    fn strength(&self, now: f64) -> f32 {
+        self.shown(now) * self.weight_now(now).clamp(0.0, 1.0)
     }
 }
 
@@ -179,23 +219,31 @@ impl Drop for LuaTrack {
 
 impl UserData for LuaTrack {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_field_method_get(names::IS_PLAYING, |lua, this| with_track(lua, this.0, |t, _| t.playing));
+        fields.add_field_method_get(names::IS_PLAYING, |lua, this| {
+            with_track(lua, this.0, |t, _| t.playing && !t.stopping)
+        });
         fields.add_field_method_get(names::LENGTH, |lua, this| with_track(lua, this.0, |t, _| t.clip.length));
         fields.add_field_method_get(names::LOOPED, |lua, this| with_track(lua, this.0, |t, _| t.looped));
         fields.add_field_method_set(names::LOOPED, |lua, this, looped: bool| {
             with_track(lua, this.0, |t, _| t.looped = looped)
         });
         fields.add_field_method_get(names::SPEED, |lua, this| with_track(lua, this.0, |t, _| t.speed));
-        fields.add_field_method_get(names::WEIGHT, |lua, this| with_track(lua, this.0, |t, _| t.weight));
+        fields.add_field_method_get(names::WEIGHT, |lua, this| {
+            with_track(lua, this.0, |t, now| t.strength(now))
+        });
+        fields
+            .add_field_method_get(names::WEIGHT_TARGET, |lua, this| with_track(lua, this.0, |t, _| t.weight));
         fields.add_field_method_get(names::TIME_POSITION, |lua, this| {
-            with_track(lua, this.0, |t, now| {
-                let time = t.time(now);
-                if t.looped { time.rem_euclid(t.clip.length.max(1e-3)) } else { time.min(t.clip.length) }
-            })
+            with_track(lua, this.0, |t, now| t.place(now))
         });
         fields.add_field_method_set(names::TIME_POSITION, |lua, this, position: f32| {
             with_track(lua, this.0, |t, now| {
-                t.position = position.max(0.0);
+                let length = t.clip.length;
+                t.position = if t.looped {
+                    position.rem_euclid(length.max(1e-3))
+                } else {
+                    position.clamp(0.0, length)
+                };
                 t.at = now;
                 t.seen = t.position;
             })
@@ -209,8 +257,7 @@ impl UserData for LuaTrack {
         });
         fields
             .add_field_method_get(names::STOPPED, |_, this| Ok(Signal(SignalKind::AnimationStopped(this.0))));
-        // Fires as it finishes; playlibre's tracks are done once stopped.
-        fields.add_field_method_get("Ended", |_, this| Ok(Signal(SignalKind::AnimationStopped(this.0))));
+        fields.add_field_method_get(names::ENDED, |lua, this| extra_member(lua, this.0, names::ENDED));
         fields.add_field_method_get(names::PRIORITY, |lua, this| extra_member(lua, this.0, names::PRIORITY));
         fields.add_field_method_set(names::PRIORITY, |lua, this, priority: Value| {
             if let Some(n) = enum_number(&priority) {
@@ -235,22 +282,30 @@ impl UserData for LuaTrack {
                 let id = ud.borrow::<LuaTrack>()?.0;
                 let (started, humanoid) = with_track(lua, id, |t, now| {
                     let started = !t.playing || t.stopping;
-                    if started {
-                        t.position = 0.0;
-                        // So a keyframe or marker right at the start fires.
-                        t.seen = -1e-4;
-                    } else {
+                    let fade = fade.unwrap_or(0.1).max(0.0);
+                    if let Some(speed) = speed {
                         t.position = t.time(now);
+                        t.at = now;
+                        t.speed = speed;
+                    }
+                    let weight = weight.unwrap_or(1.0);
+                    if started {
+                        // Picked up again while fading out: it fades back in from there.
+                        t.level = t.shown(now);
+                        t.position = if t.speed < 0.0 { t.clip.length } else { 0.0 };
+                        // So a keyframe or marker right at the start fires.
+                        t.seen = t.position - 1e-4;
+                        t.fade_weight(now, weight, 0.0);
+                    } else {
+                        t.level = t.shown(now);
+                        t.position = t.time(now);
+                        t.fade_weight(now, weight, fade);
                     }
                     t.at = now;
                     t.playing = true;
                     t.stopping = false;
-                    t.fade = fade.unwrap_or(0.1).max(0.0);
+                    t.fade = fade;
                     t.fade_from = now;
-                    t.weight = weight.unwrap_or(1.0);
-                    if let Some(speed) = speed {
-                        t.speed = speed;
-                    }
                     (started, t.humanoid)
                 })?;
                 if started {
@@ -278,6 +333,7 @@ impl UserData for LuaTrack {
             let was_playing = with_track(lua, this.0, |t, now| {
                 let was = t.playing && !t.stopping;
                 if was {
+                    t.level = t.shown(now);
                     t.position = t.time(now);
                     t.at = now;
                     t.stopping = true;
@@ -311,8 +367,10 @@ impl UserData for LuaTrack {
                 t.clip.keyframes.iter().find(|(_, n)| *n == name).map_or(0.0, |(time, _)| *time)
             })
         });
-        methods.add_method(names::ADJUST_WEIGHT, |lua, this, weight: Option<f32>| {
-            with_track(lua, this.0, |t, _| t.weight = weight.unwrap_or(1.0))
+        methods.add_method(names::ADJUST_WEIGHT, |lua, this, (weight, fade): (Option<f32>, Option<f32>)| {
+            with_track(lua, this.0, |t, now| {
+                t.fade_weight(now, weight.unwrap_or(1.0), fade.unwrap_or(0.1).max(0.0));
+            })
         });
     }
 }
@@ -361,7 +419,7 @@ fn extra_member(lua: &Lua, id: u64, key: &str) -> mlua::Result<Value> {
                 _ => Value::Nil,
             }
         }
-        names::KEYFRAME_REACHED | names::DID_LOOP => crate::lenient::new_signal(lua)?,
+        names::KEYFRAME_REACHED | names::DID_LOOP | names::ENDED => crate::lenient::new_signal(lua)?,
         _ => return Err(runtime_err(format!("{key} is not a valid member of AnimationTrack"))),
     };
     t.raw_set(key, made.clone())?;
@@ -423,11 +481,15 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
             clip,
             speed: 1.0,
             weight: 1.0,
+            weight_from: 1.0,
+            weight_fade: 0.0,
+            weight_at: now,
             position: 0.0,
             at: now,
             playing: false,
             fade: 0.0,
             fade_from: now,
+            level: 0.0,
             stopping: false,
             waiting,
         });
@@ -640,6 +702,7 @@ pub(crate) fn step(lua: &Lua) {
     look_for_files(lua);
     let mut forgotten = Vec::new();
     let mut reached = Vec::new();
+    let mut finished = Vec::new();
     let ended: Vec<u64> = {
         let host = host(lua);
         let now = host.clock.get();
@@ -660,18 +723,20 @@ pub(crate) fn step(lua: &Lua) {
             if t.playing && !t.stopping {
                 reached_since(t, now, &mut reached);
             }
-            if t.playing && !t.stopping && !t.looped && t.time(now) >= t.clip.length {
-                t.position = t.clip.length;
+            if t.playing && !t.stopping && t.ran_out(now) {
+                t.position = t.place(now);
                 t.at = now;
                 t.stopping = true;
+                t.level = t.shown(now);
                 t.fade = 0.0;
                 t.fade_from = now;
                 ended.push(t.id);
             }
             // Fully faded out: stopped.
-            if t.stopping && t.strength(now) <= 0.0 {
+            if t.stopping && t.shown(now) <= 0.0 {
                 t.playing = false;
                 t.stopping = false;
+                finished.push(t.id);
             }
         }
         ended
@@ -690,6 +755,13 @@ pub(crate) fn step(lua: &Lua) {
     }
     for id in ended {
         fire(lua, SignalKind::AnimationStopped(id), || Ok(MultiValue::new()));
+    }
+    for id in finished {
+        if let Ok(t) = extra(lua, id)
+            && let Ok(Value::Table(signal)) = t.raw_get::<Value>(names::ENDED)
+        {
+            let _ = mlua::ObjectLike::call_method::<()>(&signal, names::FIRE, ());
+        }
     }
     if !forgotten.is_empty() {
         if let Ok(Value::Table(all)) = lua.named_registry_value::<Value>(EXTRA_KEY) {
@@ -767,7 +839,7 @@ fn layers(lua: &Lua, humanoid: InstanceId) -> Layers {
             layers.push(Layer {
                 rank: rank(t.priority),
                 weight,
-                pose: t.clip.sample(if t.looped { t.time(now) } else { t.time(now).min(t.clip.length) }),
+                pose: t.clip.sample(t.place(now)),
                 moves: t.clip.moves,
             });
         }

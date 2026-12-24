@@ -64,7 +64,8 @@ pub const DEFAULT_PORT: u16 = 7420;
 ///     other side has acked (see [`snap`]).
 /// 13: vehicle seats have `ThrottleFloat` and `SteerFloat`.
 /// 14: the sound service (and the sounds and sound groups in it) is shared.
-pub const PROTOCOL: u64 = 14;
+/// 15: spot lights have `Face`; surface lights have their own settings.
+pub const PROTOCOL: u64 = 15;
 /// Messages longer than this many bytes are sent compressed.
 pub(crate) const COMPRESS_OVER: usize = 4096;
 /// How hard messages sent while playing are compressed.
@@ -6819,7 +6820,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (14, 1265651906323957380),
+            (15, 14810639228309813543),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }

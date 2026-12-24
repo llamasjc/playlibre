@@ -654,6 +654,10 @@ impl ScriptRuntime {
         self.each(|lua| sound::sound_ended(lua, sound))
     }
 
+    pub fn sound_looped(&self, sound: InstanceId, sound_id: &str, loops: u32) -> Vec<ScriptError> {
+        self.each(|lua| sound::sound_looped(lua, sound, sound_id, loops))
+    }
+
     pub fn video_event(&self, frame: InstanceId, event: &str, video: &str) -> Vec<ScriptError> {
         self.each(|lua| lenient::video_event(lua, frame, event, video))
     }

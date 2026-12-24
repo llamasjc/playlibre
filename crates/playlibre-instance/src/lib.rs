@@ -47,6 +47,45 @@ pub const RICH_ATTRIBUTE: &str = "\u{1}rbx:";
 
 pub const STYLE_PROPERTY: &str = "\u{1}style:";
 
+/// Prefix of the key an effect's whole curve is kept under (`Color`,
+/// `Transparency`, `Size` and the like), as a NumberSequence or
+/// ColorSequence kept as text; the property itself holds its first value.
+pub const SEQUENCE: &str = "\u{1}seq:";
+
+/// The key `name`'s whole curve is kept under.
+pub fn sequence_key(name: &str) -> String {
+    format!("{SEQUENCE}{name}")
+}
+
+/// A NumberSequence kept as text: its (time, value) points.
+pub fn number_sequence(value: &PropertyValue) -> Option<Vec<(f32, f32)>> {
+    let n = rich_numbers(value, "NumberSequence")?;
+    let points: Vec<_> = n.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+    (!points.is_empty() && n.iter().all(|v| v.is_finite())).then_some(points)
+}
+
+/// A ColorSequence kept as text: its (time, colour) points.
+pub fn color_sequence(value: &PropertyValue) -> Option<Vec<(f32, Color3)>> {
+    let n = rich_numbers(value, "ColorSequence")?;
+    let points: Vec<_> = n.chunks_exact(4).map(|p| (p[0], Color3::new(p[1], p[2], p[3]))).collect();
+    (!points.is_empty() && n.iter().all(|v| v.is_finite())).then_some(points)
+}
+
+/// A NumberSequence as the text it's kept as.
+pub fn number_sequence_text(points: &[(f32, f32)]) -> PropertyValue {
+    let numbers: Vec<String> = points.iter().flat_map(|(t, v)| [t.to_string(), v.to_string()]).collect();
+    PropertyValue::String(format!("{RICH_ATTRIBUTE}NumberSequence {}", numbers.join(" ")))
+}
+
+/// A ColorSequence as the text it's kept as.
+pub fn color_sequence_text(points: &[(f32, Color3)]) -> PropertyValue {
+    let numbers: Vec<String> = points
+        .iter()
+        .flat_map(|(t, c)| [t.to_string(), c.r.to_string(), c.g.to_string(), c.b.to_string()])
+        .collect();
+    PropertyValue::String(format!("{RICH_ATTRIBUTE}ColorSequence {}", numbers.join(" ")))
+}
+
 /// The numbers of a value kept as text (see [`RICH_ATTRIBUTE`]) of kind `kind`.
 pub fn rich_numbers(value: &PropertyValue, kind: &str) -> Option<Vec<f32>> {
     let PropertyValue::String(text) = value else { return None };
@@ -1131,6 +1170,16 @@ impl ClassKind {
             Property::Color,
             Property::Range,
             Property::Angle,
+            Property::Face,
+        ];
+        const SURFACE_LIGHT: &[Property] = &[
+            Property::Name,
+            Property::Enabled,
+            Property::Brightness,
+            Property::Color,
+            Property::Range,
+            Property::Angle,
+            Property::Face,
         ];
         const CORNER: &[Property] = &[Property::Name, Property::CornerRadius];
         const LIST: &[Property] = &[Property::Name, Property::FillDirection, Property::Padding];
@@ -1193,6 +1242,7 @@ impl ClassKind {
             ClassKind::Camera => CAMERA,
             ClassKind::PointLight => POINT_LIGHT,
             ClassKind::SpotLight => SPOT_LIGHT,
+            ClassKind::SurfaceLight => SURFACE_LIGHT,
             ClassKind::UICorner => CORNER,
             ClassKind::UIListLayout => LIST,
             ClassKind::Explosion => EXPLOSION,
@@ -1331,7 +1381,7 @@ impl ClassKind {
             Property::FieldOfView => PropertyValue::Number(70.0),
             Property::CameraType => PropertyValue::Enum(EnumValue::CameraType(CameraType::Custom)),
             Property::Range => PropertyValue::Number(match self {
-                ClassKind::SpotLight => 16.0,
+                ClassKind::SpotLight | ClassKind::SurfaceLight => 16.0,
                 _ => 8.0,
             }),
             Property::Angle => PropertyValue::Number(90.0),
@@ -1534,7 +1584,7 @@ impl ClassKind {
             Property::Size => PropertyValue::Vec3(Vec3::new(4.0, 1.0, 2.0)),
             Property::Color => PropertyValue::Color3(match self {
                 ClassKind::SpawnLocation => Color3::new(0.3, 0.55, 0.95),
-                ClassKind::PointLight | ClassKind::SpotLight => Color3::WHITE,
+                ClassKind::PointLight | ClassKind::SpotLight | ClassKind::SurfaceLight => Color3::WHITE,
                 ClassKind::RopeConstraint => Color3::from_rgb8(120, 90, 60),
                 ClassKind::ParticleEmitter => Color3::WHITE,
                 ClassKind::Fire => Color3::from_rgb8(236, 139, 70),

@@ -264,3 +264,34 @@ fn click_detector_cursors_are_kept() {
         Some(PropertyValue::String("rbxassetid://33".into()))
     );
 }
+
+#[test]
+fn fonts_and_slices_scripts_set_reach_the_screen() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local label = Instance.new("TextLabel")
+        label.Name = "L"
+        label.Parent = workspace
+        label.Font = Enum.Font.GothamBold
+        local image = Instance.new("ImageLabel")
+        image.Name = "I"
+        image.Parent = workspace
+        image.ScaleType = Enum.ScaleType.Slice
+        image.SliceCenter = Rect.new(4, 4, 12, 12)
+        print(image.ScaleType, image.SliceCenter.Max.X)
+        label.FontFace = Font.new("rbxasset://fonts/families/RobotoMono.json", Enum.FontWeight.Light, Enum.FontStyle.Italic)
+        "#,
+    );
+    assert_eq!(printed(&rt), vec!["Enum.ScaleType.Slice 12"]);
+    let tree = rt.tree().borrow();
+    let ws = tree.service(ClassKind::Workspace).unwrap();
+    let label = tree.find_first_child(ws, "L").unwrap().unwrap();
+    let image = tree.find_first_child(ws, "I").unwrap().unwrap();
+    assert_eq!(
+        tree.get_extra(label, "playlibre.face").unwrap(),
+        Some(PropertyValue::String("Light Italic rbxasset://fonts/families/RobotoMono.json".into()))
+    );
+    assert!(matches!(tree.get_extra(image, "SliceCenter").unwrap(), Some(PropertyValue::String(_))));
+}

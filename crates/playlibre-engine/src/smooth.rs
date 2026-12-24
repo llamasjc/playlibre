@@ -35,6 +35,8 @@ pub const MOST_AHEAD: f64 = 0.1;
 const KEPT: usize = 16;
 /// The most a part moved only now and then is drawn further behind.
 pub const MOST_LAG: f64 = 0.6;
+const SETTLE: f64 = 0.1;
+const MOST_EASE: f32 = 8.0;
 /// A part that got nothing new for this long is forgotten.
 const FORGET: f64 = 1.0;
 /// How quickly the moment drawn may speed up or slow down to follow a
@@ -161,6 +163,8 @@ pub struct Track {
     lag: f64,
     /// The moment last drawn.
     last: Option<f64>,
+    off: Vec3,
+    guess: Option<(Vec3, Vec3, f64)>,
     /// Where it was last put, to tell when something else moved it.
     pub drawn: Option<(Vec3, Vec3)>,
 }
@@ -234,43 +238,87 @@ impl Track {
         {
             self.lag = want.min(t - newest.at);
         }
-        let (position, orientation, rested) = self.at_moment(t - self.lag)?;
-        let forget = rested && self.snaps.back().is_none_or(|n| t - self.lag - n.at > FORGET);
-        Some((position, orientation, forget))
+        let (position, orientation, rested, going) = self.at_moment(t - self.lag)?;
+        let newest = self.snaps.back().map_or(f64::NEG_INFINITY, |n| n.at);
+        self.off = self.off * (-step / SETTLE).exp() as f32;
+        if let Some((was, speed, from)) = self.guess.take()
+            && (going.is_none() || from != newest)
+        {
+            let off = self.off + was + speed * step as f32 - position;
+            self.off = if off.length() < MOST_EASE { off } else { Vec3::ZERO };
+        }
+        if self.off.length() < 0.01 {
+            self.off = Vec3::ZERO;
+        }
+        self.guess = going.map(|speed| (position, speed, newest));
+        let settled = self.off == Vec3::ZERO;
+        let forget = rested && settled && t - self.lag - newest > FORGET;
+        Some((position + self.off, orientation, forget))
     }
 
     /// Where the part is at host moment `t`, and whether it rests there
     /// (nothing newer to go to, and done carrying on).
-    fn at_moment(&mut self, t: f64) -> Option<(Vec3, Vec3, bool)> {
-        while self.snaps.len() > 2 && self.snaps[1].at <= t {
+    fn at_moment(&mut self, t: f64) -> Option<(Vec3, Vec3, bool, Option<Vec3>)> {
+        while self.snaps.len() > 3 && self.snaps[2].at <= t {
             self.snaps.pop_front();
         }
         let first = *self.snaps.front()?;
         if t <= first.at || self.snaps.len() == 1 {
             let rested = self.snaps.len() == 1 && t >= first.at;
-            return Some((first.position, first.orientation, rested));
+            return Some((first.position, first.orientation, rested, None));
         }
-        let (a, b) = (self.snaps[0], self.snaps[1]);
-        if t < b.at {
-            let k = ((t - a.at) / (b.at - a.at)) as f32;
+        let i = self.snaps.iter().rposition(|s| s.at <= t).unwrap_or(0);
+        if i + 1 < self.snaps.len() {
+            let (a, b) = (self.snaps[i], self.snaps[i + 1]);
+            let before = i.checked_sub(1).map(|j| self.snaps[j]);
+            let after = self.snaps.get(i + 2).copied();
+            let span = b.at - a.at;
+            let k = ((t - a.at) / span) as f32;
+            let along = (b.position - a.position) / span as f32;
+            let from = slope(before, a, Some(b)).unwrap_or(along) * span as f32;
+            let to = slope(Some(a), b, after).unwrap_or(along) * span as f32;
             let turn = Rotation::from_orientation(a.orientation)
                 .slerp(Rotation::from_orientation(b.orientation), k)
                 .to_orientation();
-            return Some((a.position.lerp(b.position, k), turn, false));
+            return Some((curve(a.position, from, b.position, to, k), turn, false, None));
         }
         // Past the newest move: carry on along the last heading a little.
+        let n = self.snaps.len();
+        let (a, b) = (self.snaps[n - 2], self.snaps[n - 1]);
         let ahead = t - b.at;
         let span = b.at - a.at;
         let still = (b.position - a.position).length() < 1e-4;
         // Only parts moved every step or so carry on: one moved now and
         // then waits (its lag covers the time between its moves).
         if still || !(1.0 / 240.0..=0.25).contains(&span) || ahead >= MOST_AHEAD * 4.0 {
-            return Some((b.position, b.orientation, true));
+            return Some((b.position, b.orientation, true, None));
         }
         let velocity = (b.position - a.position) / span as f32;
         let position = b.position + velocity * ahead.min(MOST_AHEAD) as f32;
-        Some((position, b.orientation, false))
+        let speed = if ahead < MOST_AHEAD { velocity } else { Vec3::ZERO };
+        Some((position, b.orientation, false, Some(speed)))
     }
+}
+
+fn slope(before: Option<Snap>, at: Snap, after: Option<Snap>) -> Option<Vec3> {
+    let speed = |a: Snap, b: Snap| (b.at > a.at).then(|| (b.position - a.position) / (b.at - a.at) as f32);
+    let came = before.and_then(|b| speed(b, at));
+    let goes = after.and_then(|a| speed(at, a));
+    match (came, goes) {
+        (Some(c), Some(g)) if c.dot(g) < 0.0 => Some(Vec3::ZERO),
+        (Some(c), Some(g)) => {
+            let mean = (c + g) * 0.5;
+            let most = c.length().min(g.length()) * 3.0;
+            let length = mean.length();
+            Some(if length > most { mean * (most / length) } else { mean })
+        }
+        _ => None,
+    }
+}
+
+fn curve(a: Vec3, from: Vec3, b: Vec3, to: Vec3, k: f32) -> Vec3 {
+    let (k2, k3) = (k * k, k * k * k);
+    a * (2.0 * k3 - 3.0 * k2 + 1.0) + from * (k3 - 2.0 * k2 + k) + b * (3.0 * k2 - 2.0 * k3) + to * (k3 - k2)
 }
 
 #[cfg(test)]
@@ -285,7 +333,7 @@ mod tests {
     fn moves_are_drawn_between_the_two_around_the_moment() {
         let mut track = Track::at(snap(0.0, 0.0));
         track.push(snap(0.1, 10.0));
-        let (at, _, rested) = track.at_moment(0.05).unwrap();
+        let (at, _, rested, _) = track.at_moment(0.05).unwrap();
         assert!((at.x - 5.0).abs() < 1e-4);
         assert!(!rested);
     }
@@ -295,7 +343,7 @@ mod tests {
         let mut track = Track::at(snap(0.0, 0.0));
         track.push(snap(0.2, 20.0));
         track.push(snap(0.1, 13.0));
-        let (at, _, _) = track.at_moment(0.1).unwrap();
+        let (at, _, _, _) = track.at_moment(0.1).unwrap();
         assert!((at.x - 13.0).abs() < 1e-4);
     }
 
@@ -304,13 +352,13 @@ mod tests {
         let mut track = Track::at(snap(0.0, 0.0));
         track.push(snap(0.1, 1.0));
         // 10 studs a second, so 0.1 s ahead at most is one stud on.
-        let (at, _, rested) = track.at_moment(0.15).unwrap();
+        let (at, _, rested, _) = track.at_moment(0.15).unwrap();
         assert!((at.x - 1.5).abs() < 1e-3, "{at:?}");
         assert!(!rested);
-        let (at, _, _) = track.at_moment(0.3).unwrap();
+        let (at, _, _, _) = track.at_moment(0.3).unwrap();
         assert!((at.x - 2.0).abs() < 1e-3, "{at:?}");
         // Then it waits where its last move put it.
-        let (at, _, rested) = track.at_moment(1.0).unwrap();
+        let (at, _, rested, _) = track.at_moment(1.0).unwrap();
         assert!((at.x - 1.0).abs() < 1e-3);
         assert!(rested);
     }
@@ -321,7 +369,7 @@ mod tests {
         track.push(snap(0.1, 1.0));
         // The host says where it stopped: the same place, later.
         track.push(snap(0.15, 1.0));
-        let (at, _, _) = track.at_moment(0.2).unwrap();
+        let (at, _, _, _) = track.at_moment(0.2).unwrap();
         assert!((at.x - 1.0).abs() < 1e-4);
     }
 
@@ -372,5 +420,44 @@ mod tests {
         let delay = line.delay();
         assert!((LEAST_DELAY..=MOST_DELAY).contains(&delay));
         assert!(delay > 0.05, "jitter should raise the delay: {delay}");
+    }
+
+    #[test]
+    fn a_part_going_round_a_corner_does_not_jerk() {
+        let mut track = Track::at(Snap { at: 0.0, position: Vec3::ZERO, orientation: Vec3::ZERO });
+        for i in 1..=12 {
+            let at = f64::from(i) * 0.05;
+            let position =
+                if i <= 6 { Vec3::new(i as f32, 0.0, 0.0) } else { Vec3::new(6.0, 0.0, (i - 6) as f32) };
+            track.push(Snap { at, position, orientation: Vec3::ZERO });
+        }
+        let at = |t: f64| track.clone().at_moment(t).unwrap().0;
+        let dt = 1.0 / 2000.0;
+        let speed = |t: f64| (at(t + dt) - at(t)) / dt as f32;
+        let before = speed(0.3 - dt * 1.5);
+        let after = speed(0.3 + dt * 0.5);
+        assert!((after - before).length() < 2.0, "{before:?} {after:?}");
+    }
+
+    #[test]
+    fn a_late_move_after_carrying_on_eases_back_instead_of_hopping() {
+        let mut track = Track::at(snap(0.0, 0.0));
+        for i in 1..=6 {
+            track.push(snap(f64::from(i) / 60.0, i as f32 * 0.5));
+        }
+        let mut shown = Vec::new();
+        for frame in 0..60 {
+            let t = 0.1 + f64::from(frame) / 120.0;
+            if frame == 12 {
+                for i in 7..=20 {
+                    track.push(snap(f64::from(i) / 60.0, 3.0 + (i - 6) as f32 * 0.1));
+                }
+            }
+            shown.push(track.sample(t, 0.05).unwrap().0.x);
+        }
+        let most = shown.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(most < 0.3, "biggest step {most}: {shown:?}");
+        let at = (60..240).map(|frame| track.sample(0.1 + f64::from(frame) / 120.0, 0.05).unwrap().0).last();
+        assert!(at.is_some_and(|at| (at.x - 4.4).abs() < 1e-3), "{at:?}");
     }
 }

@@ -16,7 +16,7 @@
 
 use bevy_app::{App, Plugin};
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetServer, Handle};
-use bevy_camera::{Camera3d, PhysicalCameraParameters, Projection};
+use bevy_camera::{Camera3d, Projection};
 use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     component::Component,
@@ -27,7 +27,6 @@ use bevy_ecs::{
     schedule::IntoScheduleConfigs as _,
     system::{Commands, Query, Res, ResMut},
 };
-use bevy_math::{ops, Vec4};
 use bevy_reflect::{prelude::ReflectDefault, Reflect};
 use bevy_render::{
     camera::ExtractedCamera,
@@ -79,22 +78,14 @@ pub struct DepthOfField {
     /// The appearance of the effect.
     pub mode: DepthOfFieldMode,
 
-    /// The distance in meters to the location in focus.
-    pub focal_distance: f32,
+    /// Everything between these distances from the camera is sharp.
+    pub sharp_from: f32,
+    pub sharp_to: f32,
 
-    /// The height of the [image sensor format] in meters.
-    ///
-    /// Focal length is derived from the FOV and this value. The default is
-    /// 18.66mm, matching the [Super 35] format, which is popular in cinema.
-    ///
-    /// [image sensor format]: https://en.wikipedia.org/wiki/Image_sensor_format
-    ///
-    /// [Super 35]: https://en.wikipedia.org/wiki/Super_35
-    pub sensor_height: f32,
-
-    /// Along with the focal length, controls how much objects not in focus are
-    /// blurred.
-    pub aperture_f_stops: f32,
+    /// The widest blur in front of and behind that, in pixels of a view 1080
+    /// pixels high.
+    pub near_blur: f32,
+    pub far_blur: f32,
 
     /// The maximum diameter, in pixels, that we allow a circle of confusion to be.
     ///
@@ -114,24 +105,6 @@ pub struct DepthOfField {
     /// this value can be used to essentially adjust how "far away" the skybox
     /// or background are.
     pub max_depth: f32,
-
-    /// Blurs by distance alone in place of the lens above.
-    pub zones: Option<BlurZones>,
-}
-
-/// Two parts of the view that are blurred, with a sharp one between them.
-/// The diameters are for a view 1080 pixels high.
-#[derive(Clone, Copy, PartialEq, Debug, Default, Reflect)]
-#[reflect(Default, Clone, PartialEq)]
-pub struct BlurZones {
-    /// Everything nearer than this is blurred.
-    pub near_end: f32,
-    /// How wide the blur gets right at the camera.
-    pub near_diameter: f32,
-    /// Everything farther than this is blurred.
-    pub far_start: f32,
-    /// How wide the blur gets far away.
-    pub far_diameter: f32,
 }
 
 /// Controls the appearance of the effect.
@@ -159,18 +132,10 @@ pub enum DepthOfFieldMode {
 /// Data about the depth of field effect that's uploaded to the GPU.
 #[derive(Clone, Copy, Component, ShaderType)]
 pub struct DepthOfFieldUniform {
-    /// The distance in meters to the location in focus.
-    focal_distance: f32,
-
-    /// The focal length. See the comment in `DepthOfFieldParams` in `dof.wesl`
-    /// for more information.
-    focal_length: f32,
-
-    /// The premultiplied factor that we scale the circle of confusion by.
-    ///
-    /// This is calculated as `focal_length² / (sensor_height *
-    /// aperture_f_stops)`.
-    coc_scale_factor: f32,
+    sharp_from: f32,
+    sharp_to: f32,
+    near_blur: f32,
+    far_blur: f32,
 
     /// The maximum circle of confusion diameter in pixels. See the comment in
     /// [`DepthOfField`] for more information.
@@ -180,13 +145,10 @@ pub struct DepthOfFieldUniform {
     /// [`DepthOfField`] for more information.
     max_depth: f32,
 
-    /// 1 to blur by `zones` (near end, near diameter, far start, far diameter).
-    zoned: u32,
     /// Padding.
     pad_a: u32,
     /// Padding.
     pad_b: u32,
-    zones: Vec4,
 }
 
 /// A key that uniquely identifies depth of field pipelines.
@@ -327,35 +289,14 @@ pub struct DepthOfFieldPipeline {
 
 impl Default for DepthOfField {
     fn default() -> Self {
-        let physical_camera_default = PhysicalCameraParameters::default();
         Self {
-            focal_distance: 10.0,
-            aperture_f_stops: physical_camera_default.aperture_f_stops,
-            sensor_height: physical_camera_default.sensor_height,
+            sharp_from: 0.0,
+            sharp_to: 10.0,
+            near_blur: 0.0,
+            far_blur: 32.0,
             max_circle_of_confusion_diameter: 64.0,
             max_depth: f32::INFINITY,
-            zones: None,
             mode: DepthOfFieldMode::default(),
-        }
-    }
-}
-
-impl DepthOfField {
-    /// Initializes [`DepthOfField`] from a set of
-    /// [`PhysicalCameraParameters`].
-    ///
-    /// By passing the same [`PhysicalCameraParameters`] object to this function
-    /// and to [`bevy_camera::Exposure::from_physical_camera`], matching
-    /// results for both the exposure and depth of field effects can be
-    /// obtained.
-    ///
-    /// All fields of the returned [`DepthOfField`] other than
-    /// `focal_length` and `aperture_f_stops` are set to their default values.
-    pub fn from_physical_camera(camera: &PhysicalCameraParameters) -> DepthOfField {
-        DepthOfField {
-            sensor_height: camera.sensor_height,
-            aperture_f_stops: camera.aperture_f_stops,
-            ..default()
         }
     }
 }
@@ -699,41 +640,27 @@ fn extract_depth_of_field_settings(
             .expect("Depth of field entity wasn't synced.");
 
         // Depth of field is nonsensical without a perspective projection.
-        let Projection::Perspective(ref perspective_projection) = *projection else {
+        if !matches!(projection, Projection::Perspective(_)) {
             entity_commands.remove::<<DepthOfField as SyncComponent<RenderApp>>::Target>();
 
             continue;
-        };
-
-        let focal_length =
-            calculate_focal_length(depth_of_field.sensor_height, perspective_projection.fov);
+        }
 
         // Convert `DepthOfField` to `DepthOfFieldUniform`.
         entity_commands.insert((
             *depth_of_field,
             DepthOfFieldUniform {
-                focal_distance: depth_of_field.focal_distance,
-                focal_length,
-                coc_scale_factor: focal_length * focal_length
-                    / (depth_of_field.sensor_height * depth_of_field.aperture_f_stops),
+                sharp_from: depth_of_field.sharp_from,
+                sharp_to: depth_of_field.sharp_to,
+                near_blur: depth_of_field.near_blur,
+                far_blur: depth_of_field.far_blur,
                 max_circle_of_confusion_diameter: depth_of_field.max_circle_of_confusion_diameter,
                 max_depth: depth_of_field.max_depth,
-                zoned: u32::from(depth_of_field.zones.is_some()),
                 pad_a: 0,
                 pad_b: 0,
-                zones: depth_of_field.zones.map_or(Vec4::ZERO, |z| {
-                    Vec4::new(z.near_end, z.near_diameter, z.far_start, z.far_diameter)
-                }),
             },
         ));
     }
-}
-
-/// Given the sensor height and the FOV, returns the focal length.
-///
-/// See <https://photo.stackexchange.com/a/97218>.
-pub fn calculate_focal_length(sensor_height: f32, fov: f32) -> f32 {
-    0.5 * sensor_height / ops::tan(0.5 * fov)
 }
 
 impl DepthOfFieldPipelines {

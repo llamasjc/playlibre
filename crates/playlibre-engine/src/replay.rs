@@ -757,6 +757,7 @@ mod tests {
             }
         };
         settle(&mut watching);
+        settle(&mut watching);
         let x = mover_x(&tree);
         settle(&mut watching);
         assert_eq!(mover_x(&tree), x);

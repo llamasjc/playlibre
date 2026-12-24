@@ -613,5 +613,7 @@
  "This game has changes that aren't saved. Opening something else loses them.": "Este juego tiene cambios sin guardar. Si abres otra cosa, se pierden.",
  "Don't save": "No guardar",
  "Keep editing": "Seguir editando",
- "{file} already exists. Save again to replace it.": "{file} ya existe. Guarda otra vez para reemplazarlo."
+ "{file} already exists. Save again to replace it.": "{file} ya existe. Guarda otra vez para reemplazarlo.",
+ "Smooth": "Suavizar",
+ "Flatten": "Aplanar"
 }
