@@ -17,6 +17,9 @@ static PASSES: Mutex<Vec<Pass>> = Mutex::new(Vec::new());
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 static MAIN_NANOS: AtomicU64 = AtomicU64::new(0);
 static WAIT_NANOS: AtomicU64 = AtomicU64::new(0);
+/// What each frame kept the main thread, the render thread and the graphics
+/// card busy for lately, in nanoseconds.
+static BUSY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Runs before everything else in a frame on the main thread.
 #[derive(bevy::ecs::schedule::ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
@@ -70,8 +73,11 @@ fn began(mut at: ResMut<Began>) {
 
 fn ended(mut at: ResMut<Began>) {
     if let Some(at) = at.0.take() {
-        RENDER_NANOS.fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        WAIT_NANOS.fetch_add((bevy::render::renderer::take_screen_wait() * 1e9) as u64, Ordering::Relaxed);
+        let took = at.elapsed().as_nanos() as u64;
+        let waited = (bevy::render::renderer::take_screen_wait() * 1e9) as u64;
+        RENDER_NANOS.fetch_add(took, Ordering::Relaxed);
+        WAIT_NANOS.fetch_add(waited, Ordering::Relaxed);
+        note_busy(&BUSY[1], took.saturating_sub(waited));
         RENDER_FRAMES.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -82,8 +88,22 @@ fn main_began(mut at: ResMut<MainBegan>) {
 
 fn main_ended(mut at: ResMut<MainBegan>) {
     if let Some(at) = at.0.take() {
-        MAIN_NANOS.fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let took = at.elapsed().as_nanos() as u64;
+        MAIN_NANOS.fetch_add(took, Ordering::Relaxed);
+        note_busy(&BUSY[0], took);
     }
+}
+
+/// Each is written by one thread only.
+fn note_busy(to: &AtomicU64, took: u64) {
+    let was = to.load(Ordering::Relaxed);
+    to.store(was - was / 32 + took / 32, Ordering::Relaxed);
+}
+
+/// How long the busiest of the main thread, the render thread and the
+/// graphics card works on a frame lately, in seconds.
+pub fn busiest() -> f32 {
+    BUSY.iter().map(|b| b.load(Ordering::Relaxed)).max().unwrap_or(0) as f32 / 1e9
 }
 
 /// Where a frame's time went, in milliseconds a frame, since the last call.
@@ -181,6 +201,7 @@ fn read_passes(store: Option<Res<DiagnosticsStore>>, mut frames: Local<u32>) {
         }
     }
     passes.sort_by(|a, b| b.gpu.unwrap_or(b.cpu).total_cmp(&a.gpu.unwrap_or(a.cpu)));
+    BUSY[2].store((gpu_total(&passes) * 1e6) as u64, Ordering::Relaxed);
     if let Ok(mut p) = PASSES.lock() {
         *p = passes;
     }

@@ -2209,6 +2209,8 @@ pub struct GraphicsQuality {
     settle: f32,
     /// A slow graphics card: see [`GraphicsQuality::weak_card`].
     weak: bool,
+    /// See [`GraphicsQuality::set_busy`].
+    busy: f32,
 }
 
 impl Default for GraphicsQuality {
@@ -2246,6 +2248,7 @@ impl GraphicsQuality {
             squeeze: 1.0,
             settle: Self::SETTLE,
             weak: false,
+            busy: 0.0,
         }
     }
 
@@ -2259,6 +2262,9 @@ impl GraphicsQuality {
     const RETRY_MAX: f32 = 300.0;
     /// The level automatic starts at with a slow graphics card.
     const WEAK_START: u8 = 3;
+    /// Automatic climbs only while frames take less than this share of the
+    /// time they have.
+    const ROOM: f32 = 0.5;
     /// Stops counting frames for `seconds`.
     pub fn hold(&mut self, seconds: f32) {
         self.settle = self.settle.max(seconds);
@@ -2325,6 +2331,7 @@ impl GraphicsQuality {
         let phone = self.phone;
         let software = self.software;
         let weak = self.weak;
+        let busy = self.busy;
         *self = Self::new(auto, level);
         self.phone = phone;
         self.software = software;
@@ -2340,11 +2347,20 @@ impl GraphicsQuality {
         }
         self.target = target;
         self.average = average;
+        self.busy = busy;
     }
 
     /// The frame rate automatic aims for: on a phone the screen's, at most 60.
     pub fn set_target(&mut self, fps: f32) {
         self.target = fps.clamp(24.0, if self.phone { 60.0 } else { COMPUTER_FPS });
+    }
+
+    /// How long the busiest of the processor's threads and the graphics card
+    /// works on a frame, in seconds. While frames wait for the screen they all
+    /// take equally long, so only this tells whether a higher level would fit.
+    /// 0 when that isn't known.
+    pub fn set_busy(&mut self, seconds: f32) {
+        self.busy = seconds;
     }
 
     /// Counts one frame of `dt` seconds; returns whether the level changed.
@@ -2419,7 +2435,7 @@ impl GraphicsQuality {
             self.hold(Self::SETTLE);
             return true;
         }
-        if self.fast_for > 8.0 && self.level < self.ceiling {
+        if self.fast_for > 8.0 && self.level < self.ceiling && self.busy < goal * Self::ROOM {
             self.level += 1;
             // Fast after all: a slow card gets the look others start with.
             if self.weak && self.level == 6 {
@@ -6475,6 +6491,32 @@ mod tests {
             run_on(&mut q, 60.0, processor, card);
             assert_eq!((q.level, q.look), (3, Some(3)));
         }
+    }
+
+    #[test]
+    fn waiting_for_the_screen_automatic_climbs_only_with_room_to_spare() {
+        // Ten minutes at 60 Hz on a slow card that takes `card` seconds for
+        // the full look: the level it ends at and how often the look changed.
+        let play = |card: f32| {
+            let mut q = GraphicsQuality::default();
+            q.set_target(60.0);
+            q.look = Some(6);
+            q.weak_card();
+            let (mut changes, mut at) = (0, 0.0);
+            while at < 600.0 {
+                let busy = card * (0.3 + 0.07 * f32::from(q.look()));
+                let dt = busy.max(1.0 / 60.0);
+                q.set_busy(busy);
+                let look = q.look();
+                q.frame(dt);
+                changes += u32::from(q.look() != look);
+                at += dt;
+            }
+            (q.level, changes)
+        };
+        assert_eq!(play(0.026), (3, 0), "sixty frames a second, but only just");
+        let (level, changes) = play(0.006);
+        assert!(level >= 6 && changes == 1, "{level} {changes}");
     }
 
     #[test]
