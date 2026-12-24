@@ -25,6 +25,9 @@ const PRESENCE_EVERY: Duration = Duration::from_secs(15);
 /// How long a ping stays good before a list pings again.
 const PING_EVERY: Duration = Duration::from_secs(20);
 
+const LOOK_EVERY: Duration = Duration::from_secs(4);
+const LOOKS: u32 = 15;
+
 const PICKS_EVERY: Duration = Duration::from_secs(30);
 
 /// A game by title, with its id when it has one: a published game's id, or
@@ -62,6 +65,15 @@ pub fn game_ref(game: &Game) -> GameRef {
     }
 }
 
+/// A join whose server wasn't on the lists yet.
+#[derive(Default)]
+struct Unlisted {
+    code: String,
+    looks: u32,
+    at: Option<Instant>,
+    slot: Slot<Vec<ServerInfo>>,
+}
+
 /// Friends and presence, kept between frames.
 #[derive(Default)]
 pub struct Social {
@@ -78,6 +90,7 @@ pub struct Social {
     pub hosting: Option<String>,
     /// The listed server this player joined, while they are in it.
     pub joined: Option<ServerInfo>,
+    unlisted: Option<Unlisted>,
     was_playing: bool,
     pub friends: Friends,
     pub friends_error: Option<String>,
@@ -227,6 +240,7 @@ impl Platform {
             social.joined = None;
             social.next_game = None;
             social.server_id = None;
+            social.unlisted = None;
         }
         social.was_playing = playing;
         if picked {
@@ -247,7 +261,43 @@ impl Platform {
         {
             self.refresh_picks();
         }
+        if playing {
+            self.look_for_joined();
+        }
         self.send_presence(playing);
+    }
+
+    /// Finds the joined server on the Hub's list when it wasn't there yet.
+    fn look_for_joined(&mut self) {
+        let client = self.client();
+        let social = &mut self.social;
+        let Some(unlisted) = &mut social.unlisted else { return };
+        let found = unlisted.slot.lock().unwrap().take().and_then(Result::ok);
+        if let Some(server) = found.and_then(|list| list.into_iter().find(|s| s.code.trim() == unlisted.code))
+        {
+            social.next_game = Some(GameRef { title: server.game.clone(), game_id: server.game_id.clone() });
+            social.joined = Some(server);
+            social.unlisted = None;
+            return;
+        }
+        if unlisted.at.is_some_and(|at| at.elapsed() < LOOK_EVERY) {
+            return;
+        }
+        if unlisted.looks >= LOOKS {
+            social.unlisted = None;
+            return;
+        }
+        unlisted.looks += 1;
+        unlisted.at = Some(Instant::now());
+        let out = unlisted.slot.clone();
+        let game_id = social.next_game.as_ref().and_then(|g| g.game_id.clone());
+        std::thread::spawn(move || {
+            let result = match game_id {
+                Some(id) => client.game_servers(&id),
+                None => client.servers(""),
+            };
+            *out.lock().unwrap() = Some(result);
+        });
     }
 
     pub fn refresh_picks(&mut self) {
@@ -435,6 +485,7 @@ impl Platform {
                 self.social.next_game = Some(game_ref(game));
                 self.social.joined = None;
                 self.social.server_id = None;
+                self.social.unlisted = None;
             }
             Pick::Join { code, .. } => {
                 let code = code.trim();
@@ -451,13 +502,19 @@ impl Platform {
                     .chain(party)
                     .find(|s| s.code.trim() == code)
                     .cloned();
+                let again = self.social.unlisted.take().is_some_and(|u| u.code == code);
+                let known = self.social.next_game.take().filter(|_| again);
+                let known_id = self.social.server_id.take().filter(|_| again);
                 let found = self.social.found.take().filter(|(c, _)| c.trim() == code);
-                self.social.server_id = found.and_then(|(_, id)| id).filter(|_| listed.is_none());
-                let teleporting = self.social.teleporting.take();
+                self.social.server_id =
+                    found.and_then(|(_, id)| id).or(known_id).filter(|_| listed.is_none());
+                let teleporting = self.social.teleporting.take().or(known);
                 self.social.next_game = listed
                     .as_ref()
                     .map(|s| GameRef { title: s.game.clone(), game_id: s.game_id.clone() })
                     .or(teleporting);
+                self.social.unlisted =
+                    listed.is_none().then(|| Unlisted { code: code.to_owned(), ..Default::default() });
                 self.social.joined = listed;
             }
             Pick::Browse => {}
@@ -479,5 +536,47 @@ mod tests {
         assert_eq!(got.game_id.as_deref(), Some("abc123"));
         let mine = game_ref(&Game::File("/games/Mine (old).lrx".into()));
         assert_eq!((mine.title.as_str(), mine.game_id), ("Mine (old)", None));
+    }
+
+    #[test]
+    fn a_server_that_just_started_is_found_after_joining() {
+        let running = playlibre_hub::start("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let mut platform = Platform::default();
+        platform.hub_address = running.url();
+        let key = [7; 32];
+        let id = playlibre_hub::player_id_of(&key);
+        let code = playlibre_hub::code_for(&id);
+        let join = Pick::Join { code: code.clone(), name: "Ana".into() };
+        let game = GameRef { title: "Tower".into(), game_id: Some("starter:Tower".into()) };
+        platform.social.teleporting = Some(game.clone());
+        platform.picked(&join);
+        platform.picked(&join);
+        assert_eq!(platform.social.next_game, Some(game));
+
+        let beat = playlibre_hub::Heartbeat {
+            server_id: id.clone(),
+            secret: playlibre_hub::new_secret(),
+            name: "Ana's game".into(),
+            game: "Tower".into(),
+            code,
+            players: 1,
+            max_players: 8,
+            kind: playlibre_hub::HostKind::Player,
+            game_id: Some("starter:Tower".into()),
+            host_id: None,
+            host_signature: None,
+            game_version: None,
+            reachable: None,
+        };
+        platform.client().heartbeat(&playlibre_hub::signed_heartbeat(&key, beat)).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while platform.social.joined.is_none() && Instant::now() < until {
+            platform.look_for_joined();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(platform.social.joined.as_ref().map(|s| s.server_id.as_str()), Some(id.as_str()));
+
+        platform.picked(&Pick::Join { code: "other".into(), name: "Ana".into() });
+        assert_eq!(platform.social.next_game, None);
     }
 }
