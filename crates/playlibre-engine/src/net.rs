@@ -112,6 +112,9 @@ const LOADING_APPLY_BUDGET: Duration = Duration::from_millis(30);
 const STREAM_FIRST: usize = 5_000;
 const MAX_REACH: f64 = 2048.0;
 const STREAM_STEP: usize = 2_000;
+/// How many parts a streamed player's computer holds before far ones go
+/// with `StreamOutBehavior.Default`.
+const HOLD: usize = 30_000;
 /// How many terrain chunks go each step at most, and how many steps apart
 /// a streamed player's terrain is looked at when it hasn't changed.
 const TERRAIN_STEP: usize = 256;
@@ -2705,6 +2708,11 @@ impl Replicator {
         self.delta(tree).iter().map(Op::json).collect()
     }
 
+    /// How many parts this player's computer has.
+    pub(crate) fn held(&self, chunks: &Chunks) -> usize {
+        self.sent.keys().filter(|id| chunks.role(**id) == Some(Role::Part)).count()
+    }
+
     /// [`delta`](Self::delta) for a player whose computer is streamed to:
     /// only the parts of the workspace `focus` says are near enough.
     /// Parts that stop being near are sent as removed (streamed out), and
@@ -3289,7 +3297,8 @@ pub(crate) struct Focus<'a> {
     pub(crate) near: f32,
     /// How far parts already sent may go before they're let go:
     /// `StreamOutBehavior.Opportunistic` lets go of them a little past the
-    /// radius; otherwise they stay (they'd only go when memory ran low).
+    /// radius; otherwise they stay until the player holds more than
+    /// [`HOLD`] parts.
     pub(crate) keep: f32,
     /// Characters, always sent.
     pub(crate) always: HashSet<InstanceId>,
@@ -5646,7 +5655,7 @@ impl PlaySession {
                 points,
                 radius: far,
                 near: radius,
-                keep: if opportunistic { far * 1.5 } else { keep },
+                keep: if opportunistic || peer.stream.held(&host.chunks) > HOLD { far * 1.5 } else { keep },
                 always: always.clone(),
                 persistent: peer.persistent.clone(),
                 budget: if peer.fresh { STREAM_FIRST } else { STREAM_STEP },

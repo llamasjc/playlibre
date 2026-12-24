@@ -83,6 +83,41 @@ fn has_vulkan() -> bool {
     })
 }
 
+/// Fits the picture budget to the graphics card's own memory, so a card
+/// with 2 GB or less keeps room for everything else it draws.
+pub fn fit_pictures(
+    adapter: Option<bevy::prelude::Res<bevy::render::renderer::RenderAdapter>>,
+    mut stream: bevy::prelude::ResMut<playlibre_engine::picture_stream::PictureStream>,
+    mut done: bevy::prelude::Local<bool>,
+) {
+    let Some(adapter) = adapter.filter(|_| !*done) else { return };
+    *done = true;
+    if adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu {
+        return;
+    }
+    if let Some(memory) = card_memory(&adapter) {
+        stream.budget = stream.budget.min(picture_budget(memory));
+    }
+}
+
+fn picture_budget(memory: u64) -> u64 {
+    (memory / 4).max(64 << 20)
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_vendor = "apple")))]
+#[allow(unsafe_code)]
+fn card_memory(adapter: &wgpu::Adapter) -> Option<u64> {
+    let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    let instance = hal.shared_instance().raw_instance();
+    let properties = unsafe { instance.get_physical_device_memory_properties(hal.raw_physical_device()) };
+    properties.memory_heaps_as_slice().iter().filter(|h| h.flags.as_raw() & 1 != 0).map(|h| h.size).max()
+}
+
+#[cfg(any(target_arch = "wasm32", target_vendor = "apple"))]
+fn card_memory(_: &wgpu::Adapter) -> Option<u64> {
+    None
+}
+
 /// Keeps Bevy's idea of the window's size to the size Android drew it.
 /// Android can hand over the window after Bevy has sized it from the
 /// settings, and without this the menus are laid out for a window of the
@@ -108,6 +143,14 @@ mod tests {
 
     /// Without Vulkan, Bevy draws with OpenGL ES alone and sees no storage
     /// buffers, and nothing else about the device changes.
+    #[test]
+    fn pictures_get_a_quarter_of_a_small_card() {
+        let gb = 1u64 << 30;
+        assert_eq!(picture_budget(2 * gb), 512 << 20);
+        assert_eq!(picture_budget(gb), 256 << 20);
+        assert_eq!(picture_budget(0), 64 << 20);
+    }
+
     #[test]
     fn a_lost_card_says_why() {
         let text = crash_text(&ErrorType::DeviceLost, " lost \n");

@@ -929,6 +929,50 @@ fn parts_stay_once_sent_unless_streaming_out_is_opportunistic() {
 }
 
 #[test]
+fn far_parts_go_once_a_player_holds_too_many() {
+    let mut tree = InstanceTree::new();
+    let ws = tree.workspace();
+    tree.set(ws, Property::StreamingEnabled, PropertyValue::Bool(true)).unwrap();
+    tree.set(ws, Property::StreamingTargetRadius, PropertyValue::Number(64.0)).unwrap();
+    let spawn = add(&mut tree, ClassKind::SpawnLocation, ws, "Spawn");
+    tree.set(spawn, Property::Position, PropertyValue::Vec3(Vec3::new(0.0, 0.5, 0.0))).unwrap();
+    block(&mut tree, "Start", Vec3::new(-5.0, 2.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
+    block(&mut tree, "Eye", Vec3::new(0.0, 2.0, 30.0), Vec3::new(1.0, 1.0, 1.0));
+    let row = add(&mut tree, ClassKind::Folder, ws, "Row");
+    for i in 0..32_000 {
+        let at = Vec3::new((i / 40) as f32 * 10.0, 2.0, (i % 40) as f32 * 1.5);
+        let id = block(&mut tree, "Rock", at, Vec3::new(1.0, 1.0, 1.0));
+        tree.set_parent(id, Some(row)).unwrap();
+    }
+    let mut host = PlaySession::host(Rc::new(RefCell::new(tree)), 0, None, true).unwrap();
+    let port = host.host_address().unwrap().port();
+    let mut guest =
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), "Bea")
+            .unwrap();
+    until(&mut host, &mut guest, CharacterInput::default(), |_, g| {
+        g.character().is_some() && has(g, &["Start"])
+    });
+    host.runtime().run("focus", "game.Players.Bea.ReplicationFocus = workspace.Eye").unwrap();
+    let rocks = |g: &PlaySession| {
+        let t = g.runtime().tree().borrow();
+        t.find_first_child(t.workspace(), "Row").ok().flatten().map_or(0, |r| t.children(r).unwrap().len())
+    };
+    let mut most = 0;
+    for step in 0..=80 {
+        let x = step as f32 * 100.0;
+        host.runtime().run("move", &format!("workspace.Eye.Position = Vector3.new({x}, 2, 30)")).unwrap();
+        for _ in 0..8 {
+            host.step(DT, CharacterInput::default());
+            guest.step(DT, CharacterInput::default());
+        }
+        most = most.max(rocks(&guest));
+    }
+    until(&mut host, &mut guest, CharacterInput::default(), |_, g| !has(g, &["Start"]));
+    assert!(most > 20_000, "{most}");
+    assert!(most < 31_000, "{most}");
+}
+
+#[test]
 fn a_server_script_can_stream_an_area_or_move_the_focus() {
     let mut host = host_streamed(StreamOutBehavior::Opportunistic);
     let port = host.host_address().unwrap().port();

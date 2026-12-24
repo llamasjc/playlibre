@@ -547,6 +547,24 @@ pub(crate) struct MeshFiles {
     with_tangents: HashMap<String, Option<Handle<Mesh>>>,
     tangents_loading: HashMap<String, bevy::tasks::Task<Option<Mesh>>>,
     tangent_arrivals: u64,
+    polls: u32,
+    /// Models no part showed at the last look: let go of at the next if
+    /// still unused, so the graphics card doesn't keep every model a
+    /// player ever passed.
+    idle: std::collections::HashSet<String>,
+    idle_tangents: std::collections::HashSet<String>,
+}
+
+/// How many frames apart unused models are looked for.
+#[cfg(feature = "view")]
+const SWEEP: u32 = 600;
+
+#[cfg(feature = "view")]
+fn others(handle: &Handle<Mesh>, ours: usize) -> bool {
+    match handle {
+        Handle::Strong(arc) => std::sync::Arc::strong_count(arc) > ours,
+        Handle::Uuid(..) => true,
+    }
 }
 
 /// Reads a model and makes its meshes (on a worker thread).
@@ -593,6 +611,11 @@ impl MeshFiles {
     pub(crate) fn poll(&mut self, meshes: &mut Assets<Mesh>) -> bool {
         let forget = self.seen.check();
         self.forget(forget);
+        self.polls += 1;
+        if self.polls >= SWEEP {
+            self.polls = 0;
+            self.sweep();
+        }
         let mut arrived = false;
         let with_tangents = &mut self.with_tangents;
         let before = with_tangents.len();
@@ -635,6 +658,51 @@ impl MeshFiles {
             false
         });
         arrived
+    }
+
+    /// Whether anything outside this cache holds `name`'s meshes.
+    fn used(&self, name: &str) -> bool {
+        let Some(Some(near)) = self.loaded.get(name) else { return false };
+        let far = self.far_of.get(&near.id());
+        let shadows = [Some(near.id()), far.map(Handle::id)]
+            .into_iter()
+            .flatten()
+            .filter(|id| self.shadow_of.contains_key(id))
+            .count();
+        others(near, 1 + usize::from(far.is_some()))
+            || far.is_some_and(|f| others(f, 1))
+            || self.shadow_of.get(&near.id()).is_some_and(|s| others(s, shadows))
+    }
+
+    /// Lets go of models nothing has shown since the last look.
+    fn sweep(&mut self) {
+        let unused: std::collections::HashSet<String> = self
+            .loaded
+            .iter()
+            .filter(|(_, m)| m.is_some())
+            .map(|(name, _)| name)
+            .filter(|name| !self.used(name))
+            .cloned()
+            .collect();
+        for name in unused.intersection(&self.idle) {
+            let Some(Some(near)) = self.loaded.remove(name) else { continue };
+            self.shadow_of.remove(&near.id());
+            if let Some(far) = self.far_of.remove(&near.id()) {
+                self.near_of.remove(&far.id());
+                self.shadow_of.remove(&far.id());
+            }
+        }
+        self.idle = unused;
+        let unused: std::collections::HashSet<String> = self
+            .with_tangents
+            .iter()
+            .filter(|(_, m)| m.as_ref().is_some_and(|m| !others(m, 1)))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in unused.intersection(&self.idle_tangents) {
+            self.with_tangents.remove(name);
+        }
+        self.idle_tangents = unused;
     }
 
     /// The model `name` names, starting to read it if it's new.
@@ -812,6 +880,31 @@ mod tests {
         let pending = files.pending(&mut meshes);
         assert_eq!(files.pending(&mut meshes), pending);
         assert_eq!(meshes.len(), 1);
+    }
+
+    #[test]
+    fn models_nothing_shows_are_let_go() {
+        let mut files = MeshFiles::default();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut mesh = || meshes.add(parse_obj(PYRAMID).unwrap().to_mesh());
+        let (near, far, shadow, lone) = (mesh(), mesh(), mesh(), mesh());
+        files.shadow_of.insert(near.id(), shadow.clone());
+        files.shadow_of.insert(far.id(), shadow);
+        files.near_of.insert(far.id(), near.clone());
+        files.far_of.insert(near.id(), far);
+        files.loaded.insert("shown".into(), Some(near.clone()));
+        files.loaded.insert("passed".into(), Some(lone));
+        let part = near;
+        files.sweep();
+        assert_eq!(files.loaded.len(), 2);
+        files.sweep();
+        assert!(files.loaded.contains_key("shown") && !files.loaded.contains_key("passed"));
+        drop(part);
+        files.sweep();
+        assert!(files.loaded.contains_key("shown"));
+        files.sweep();
+        assert!(files.loaded.is_empty() && files.far_of.is_empty());
+        assert!(files.near_of.is_empty() && files.shadow_of.is_empty());
     }
 
     #[test]

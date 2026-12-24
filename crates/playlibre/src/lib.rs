@@ -833,7 +833,15 @@ fn open(args: Vec<String>) {
     .add_systems(Update, toggle_fullscreen)
     .add_systems(
         Upkeep,
-        (update_title, fit_window, match_window, remember_window, game_menu::apply_access, apply_vsync),
+        (
+            update_title,
+            fit_window,
+            match_window,
+            remember_window,
+            game_menu::apply_access,
+            apply_vsync,
+            graphics::fit_pictures,
+        ),
     )
     // Any earlier in `Last`, a closed window hasn't been noticed yet and the
     // app is gone before the next frame.
