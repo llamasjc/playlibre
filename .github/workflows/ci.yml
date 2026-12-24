@@ -158,7 +158,6 @@ jobs:
 
   iphone:
     # A type check only, on Linux: see the script. Releases build the app.
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -168,10 +167,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ci-iphone
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Without a cache: it takes a few minutes, and the space is short.
       - run: packaging/ci/check-iphone.sh
 
   arm32:
