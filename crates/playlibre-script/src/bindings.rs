@@ -1,10 +1,10 @@
 //! Lua-side types, globals and the thread scheduler. Every script-visible
 //! name comes from [`crate::names`].
 
+use crate::clock::Instant;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
-use web_time::Instant;
 
 use playlibre_instance::{
     CFrame, Change, ClassKind, Color3, EasingDirection, EasingStyle, EnumKind, EnumValue, InstanceId,
@@ -472,6 +472,7 @@ pub(crate) struct Host {
     current_owner: Cell<Option<InstanceId>>,
     pub(crate) clock: Cell<f64>,
     waiting: RefCell<Vec<Waiting>>,
+    soonest: Cell<f64>,
     /// When the running thread must have yielded by. Checked by the VM's interrupt.
     deadline: Rc<Cell<Option<Instant>>>,
     watchdog: std::sync::Arc<Watchdog>,
@@ -549,6 +550,9 @@ pub(crate) struct Host {
     /// of the next frame by how long frames really take.
     last_step: Cell<Option<Instant>>,
     last_resume: Cell<(Instant, Duration)>,
+    chained: Cell<Option<Instant>>,
+    chain_at: Cell<Option<u32>>,
+    resume_depth: Cell<u32>,
     /// Every waiting thread runs each step, however long it takes.
     pub(crate) steady: Cell<bool>,
     /// The tree's destroy count when destroyed scripts were last looked for.
@@ -689,6 +693,28 @@ fn resume(
 
 /// [`resume`], also giving back what the thread returned if it ran to its
 /// end (`None` if it is waiting).
+struct Chain<'a>(&'a Host, Option<u32>);
+
+impl<'a> Chain<'a> {
+    fn start(host: &'a Host) -> Self {
+        let outer = host.chain_at.replace(Some(host.resume_depth.get()));
+        host.chained.set(None);
+        Self(host, outer)
+    }
+}
+
+impl Drop for Chain<'_> {
+    fn drop(&mut self) {
+        self.0.chain_at.set(self.1);
+        self.0.chained.set(None);
+    }
+}
+
+fn queue_wait(host: &Host, w: Waiting) {
+    host.soonest.set(host.soonest.get().min(w.resume_at));
+    host.waiting.borrow_mut().push(w);
+}
+
 fn resume_returning(
     lua: &Lua,
     thread: Thread,
@@ -699,7 +725,10 @@ fn resume_returning(
     let host = host(lua);
     let previous = host.current_script.replace(script.clone());
     let previous_owner = host.current_owner.replace(owner);
-    let began = Instant::now();
+    let depth = host.resume_depth.get();
+    let chained = host.chain_at.get() == Some(depth);
+    let began = chained.then(|| host.chained.take()).flatten().unwrap_or_else(Instant::now);
+    host.resume_depth.set(depth + 1);
     let due = host.deadline.get().map_or(began + RUN_LIMIT, |outer| outer.min(began + RUN_LIMIT));
     let previous_deadline = host.deadline.replace(Some(due));
     host.watchdog.set_deadline(Some(due));
@@ -721,8 +750,12 @@ fn resume_returning(
         }
         crate::debugger::left(lua, &thread);
     }
+    host.resume_depth.set(depth);
     let ended = Instant::now();
     host.last_resume.set((ended, ended - began));
+    if chained {
+        host.chained.set(Some(ended));
+    }
     host.deadline.set(previous_deadline);
     host.watchdog.set_deadline(previous_deadline);
     // A nested resume's time is counted in its caller's too.
@@ -787,16 +820,19 @@ fn park(lua: &Lua, thread: Thread, yielded: &MultiValue, script: &Rc<str>, owner
         _ => None,
     });
     let now = host.clock.get();
-    host.waiting.borrow_mut().push(Waiting {
-        thread: Waiter::Thread(thread),
-        resume_at: now + seconds.unwrap_or(0.0).max(0.0),
-        since: now,
-        args: None,
-        script: script.clone(),
-        owner,
-        parallel: false,
-        in_parallel: crate::parallel::active(),
-    });
+    queue_wait(
+        host,
+        Waiting {
+            thread: Waiter::Thread(thread),
+            resume_at: now + seconds.unwrap_or(0.0).max(0.0),
+            since: now,
+            args: None,
+            script: script.clone(),
+            owner,
+            parallel: false,
+            in_parallel: crate::parallel::active(),
+        },
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -936,16 +972,19 @@ fn run_later(
     let host = host(lua);
     let now = host.clock.get();
     let script = host.current_script.borrow().clone();
-    host.waiting.borrow_mut().push(Waiting {
-        thread: waiter,
-        resume_at: now + seconds.max(0.0),
-        since: now,
-        args: Some(args.into()),
-        script,
-        owner: host.current_owner.get(),
-        parallel: false,
-        in_parallel: crate::parallel::active(),
-    });
+    queue_wait(
+        host,
+        Waiting {
+            thread: waiter,
+            resume_at: now + seconds.max(0.0),
+            since: now,
+            args: Some(args.into()),
+            script,
+            owner: host.current_owner.get(),
+            parallel: false,
+            in_parallel: crate::parallel::active(),
+        },
+    );
     Ok(thread)
 }
 
@@ -3404,6 +3443,10 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         heavy_debt: Cell::new(Duration::ZERO),
         last_step: Cell::new(None),
         last_resume: Cell::new((Instant::now(), Duration::ZERO)),
+        chained: Cell::new(None),
+        chain_at: Cell::new(None),
+        resume_depth: Cell::new(0),
+        soonest: Cell::new(f64::INFINITY),
         steady: Cell::new(false),
         destroys_seen: Cell::new(None),
         part_index: shares.part_index,
@@ -3606,16 +3649,19 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
                     Some(name) => (Rc::from(name), as_instance(&owner)),
                     None => (host.current_script.borrow().clone(), host.current_owner.get()),
                 };
-                host.waiting.borrow_mut().push(Waiting {
-                    thread: Waiter::Thread(thread.clone()),
-                    resume_at: now,
-                    since: now,
-                    args: Some(args.into_iter().collect()),
-                    script,
-                    owner,
-                    parallel: true,
-                    in_parallel: crate::parallel::active(),
-                });
+                queue_wait(
+                    host,
+                    Waiting {
+                        thread: Waiter::Thread(thread.clone()),
+                        resume_at: now,
+                        since: now,
+                        args: Some(args.into_iter().collect()),
+                        script,
+                        owner,
+                        parallel: true,
+                        in_parallel: crate::parallel::active(),
+                    },
+                );
                 Ok(thread)
             },
         )?,
@@ -3744,7 +3790,8 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
     }
     enum_lib.set_readonly(true);
     crate::values_fast::install(lua)?;
-    crate::fast::install(lua)
+    crate::fast::install(lua)?;
+    crate::fast::install_cframe(lua)
 }
 
 /// Each script gets its own global environment that falls back to the
@@ -4364,7 +4411,24 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
         // Taken out in place: the (often thousands of) threads still
         // asleep stay where they are instead of all moving to a new list
         // every frame.
-        host.waiting.borrow_mut().extract_if(.., |w| w.resume_at <= now).collect()
+        if now < host.soonest.get() {
+            Vec::new()
+        } else {
+            let mut soonest = f64::INFINITY;
+            let due = host
+                .waiting
+                .borrow_mut()
+                .extract_if(.., |w| {
+                    let due = w.resume_at <= now;
+                    if !due {
+                        soonest = soonest.min(w.resume_at);
+                    }
+                    due
+                })
+                .collect();
+            host.soonest.set(soonest);
+            due
+        }
     };
     due.sort_by(|a, b| a.resume_at.total_cmp(&b.resume_at));
     compile_some(lua);
@@ -4408,6 +4472,8 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
     // borrowed, instead of a long piece running every single frame.
     let mut debt = host(lua).heavy_debt.get().saturating_sub(share);
     let mut clock = budget_start;
+    let chain = Chain::start(host(lua));
+    host(lua).chained.set(Some(budget_start));
     for w in due {
         let key = match &w.thread {
             Waiter::Thread(t) => t.to_pointer(),
@@ -4428,7 +4494,7 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
             && !host(lua).steady.get()
             && (over || !debt.is_zero())
         {
-            host(lua).waiting.borrow_mut().push(w);
+            queue_wait(host(lua), w);
             continue;
         }
         ran_heavy |= heavy;
@@ -4514,6 +4580,7 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
             }
         }
     }
+    drop(chain);
     host(lua).heavy_debt.set(debt.min(Duration::from_millis(250)));
     step_tweens(lua, dt);
     let frame = || Ok(std::iter::once(Value::Number(dt)).collect());

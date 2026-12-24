@@ -7534,6 +7534,7 @@ dependencies = [
  "thiserror 2.0.21",
  "unicode-normalization",
  "unicode-segmentation",
+ "wasm-bindgen",
  "web-time",
 ]
 

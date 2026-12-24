@@ -1715,3 +1715,195 @@ unsafe extern "C-unwind" fn new_index(state: *mut ffi::lua_State) -> c_int {
         0
     }
 }
+
+const CF_META: c_int = ffi::lua_upvalueindex(2);
+
+pub(crate) fn install_cframe(lua: &Lua) -> mlua::Result<()> {
+    let probe = lua.create_userdata(LuaCFrame(CFrame::IDENTITY))?;
+    let lib: mlua::Table = lua.globals().raw_get(names::globals::CFRAME)?;
+    unsafe {
+        lua.exec_raw::<()>((probe, lib), |state| {
+            ffi::lua_getmetatable(state, 1);
+            let meta = 3;
+            let readonly = ffi::lua_getreadonly(state, meta);
+            ffi::lua_setreadonly(state, meta, 0);
+            let ops: [(&std::ffi::CStr, ffi::lua_CFunction); 4] =
+                [(c"__mul", cf_mul), (c"__add", cf_add), (c"__sub", cf_sub), (c"__index", cf_index)];
+            for (name, f) in ops {
+                ffi::lua_rawgetfield(state, meta, name.as_ptr());
+                ffi::lua_pushvalue(state, meta);
+                ffi::lua_pushcclosurek(state, f, name.as_ptr(), 2, None);
+                ffi::lua_rawsetfield(state, meta, name.as_ptr());
+            }
+            ffi::lua_setreadonly(state, meta, readonly);
+            let lib_readonly = ffi::lua_getreadonly(state, 2);
+            ffi::lua_setreadonly(state, 2, 0);
+            let makers: [(&std::ffi::CStr, ffi::lua_CFunction); 3] =
+                [(c"new", cf_new), (c"Angles", cf_angles), (c"fromEulerAnglesXYZ", cf_angles)];
+            for (name, f) in makers {
+                ffi::lua_rawgetfield(state, 2, name.as_ptr());
+                if ffi::lua_type(state, -1) != ffi::LUA_TFUNCTION {
+                    ffi::lua_pop(state, 1);
+                    continue;
+                }
+                ffi::lua_pushvalue(state, meta);
+                ffi::lua_pushcclosurek(state, f, name.as_ptr(), 2, None);
+                ffi::lua_rawsetfield(state, 2, name.as_ptr());
+            }
+            ffi::lua_setreadonly(state, 2, lib_readonly);
+            ffi::lua_settop(state, 0);
+        })
+    }
+}
+
+unsafe fn cf_at(state: *mut ffi::lua_State, at: c_int) -> Option<CFrame> {
+    unsafe {
+        if !std::ptr::eq(ffi::lua_getmetatablepointer(state, at), ffi::lua_topointer(state, CF_META)) {
+            return None;
+        }
+        mlua::userdata::userdata_ptr::<LuaCFrame>(state, at).map(|cf| (*cf).0)
+    }
+}
+
+unsafe fn vector_at(state: *mut ffi::lua_State, at: c_int) -> Option<Vec3> {
+    unsafe {
+        if ffi::lua_type(state, at) != ffi::LUA_TVECTOR {
+            return None;
+        }
+        let v = ffi::lua_tovector(state, at);
+        Some(Vec3::new(*v, *v.add(1), *v.add(2)))
+    }
+}
+
+unsafe fn number_at(state: *mut ffi::lua_State, at: c_int) -> Option<f32> {
+    unsafe {
+        match ffi::lua_type(state, at) {
+            ffi::LUA_TNUMBER => Some(ffi::lua_tonumber(state, at) as f32),
+            ffi::LUA_TNIL | ffi::LUA_TNONE => Some(0.0),
+            _ => None,
+        }
+    }
+}
+
+unsafe fn push_cframe(state: *mut ffi::lua_State, cf: CFrame) -> c_int {
+    unsafe {
+        mlua::userdata::push_owned_userdata(state, LuaCFrame(cf), CF_META);
+        1
+    }
+}
+
+unsafe fn push_vector(state: *mut ffi::lua_State, v: Vec3) -> c_int {
+    unsafe {
+        ffi::lua_pushvector(state, v.x, v.y, v.z);
+        1
+    }
+}
+
+unsafe fn pass_on(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let args = ffi::lua_gettop(state);
+        ffi::lua_pushvalue(state, ORIGINAL);
+        ffi::lua_insert(state, 1);
+        ffi::lua_call(state, args, ffi::LUA_MULTRET);
+        ffi::lua_gettop(state)
+    }
+}
+
+unsafe extern "C-unwind" fn cf_mul(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if let Some(a) = cf_at(state, 1) {
+            if let Some(v) = vector_at(state, 2) {
+                return push_vector(state, a.point_to_world(v));
+            }
+            if let Some(b) = cf_at(state, 2) {
+                return push_cframe(state, a * b);
+            }
+        }
+        pass_on(state)
+    }
+}
+
+unsafe extern "C-unwind" fn cf_add(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if let (Some(a), Some(v)) = (cf_at(state, 1), vector_at(state, 2)) {
+            return push_cframe(state, CFrame::new(a.pos + v, a.rot));
+        }
+        pass_on(state)
+    }
+}
+
+unsafe extern "C-unwind" fn cf_sub(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if let (Some(a), Some(v)) = (cf_at(state, 1), vector_at(state, 2)) {
+            return push_cframe(state, CFrame::new(a.pos - v, a.rot));
+        }
+        pass_on(state)
+    }
+}
+
+unsafe extern "C-unwind" fn cf_index(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if let (Some(cf), Some(key)) = (cf_at(state, 1), key(state)) {
+            match key {
+                b"Position" | b"p" => return push_vector(state, cf.pos),
+                b"X" => return push_number(state, cf.pos.x),
+                b"Y" => return push_number(state, cf.pos.y),
+                b"Z" => return push_number(state, cf.pos.z),
+                b"LookVector" | b"lookVector" => return push_vector(state, -cf.rot.z),
+                b"RightVector" | b"rightVector" | b"XVector" => return push_vector(state, cf.rot.x),
+                b"UpVector" | b"upVector" | b"YVector" => return push_vector(state, cf.rot.y),
+                b"ZVector" => return push_vector(state, cf.rot.z),
+                _ => {}
+            }
+        }
+        ffi::lua_settop(state, 2);
+        if ffi::lua_type(state, ORIGINAL) == ffi::LUA_TTABLE {
+            ffi::lua_pushvalue(state, 2);
+            ffi::lua_gettable(state, ORIGINAL);
+            return 1;
+        }
+        pass_on(state)
+    }
+}
+
+unsafe fn push_number(state: *mut ffi::lua_State, n: f32) -> c_int {
+    unsafe {
+        ffi::lua_pushnumber(state, f64::from(n));
+        1
+    }
+}
+
+unsafe extern "C-unwind" fn cf_new(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let cf = match ffi::lua_gettop(state) {
+            0 => Some(CFrame::IDENTITY),
+            1 => vector_at(state, 1).map(|p| CFrame::new(p, Rotation::IDENTITY)),
+            3 if (1..=3).all(|i| ffi::lua_type(state, i) == ffi::LUA_TNUMBER) => Some(CFrame::new(
+                Vec3::new(
+                    ffi::lua_tonumber(state, 1) as f32,
+                    ffi::lua_tonumber(state, 2) as f32,
+                    ffi::lua_tonumber(state, 3) as f32,
+                ),
+                Rotation::IDENTITY,
+            )),
+            _ => None,
+        };
+        match cf {
+            Some(cf) => push_cframe(state, cf),
+            None => pass_on(state),
+        }
+    }
+}
+
+unsafe extern "C-unwind" fn cf_angles(state: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        if ffi::lua_gettop(state) <= 3
+            && let (Some(x), Some(y), Some(z)) =
+                (number_at(state, 1), number_at(state, 2), number_at(state, 3))
+        {
+            let rot = Rotation::about_x(x) * Rotation::about_y(y) * Rotation::about_z(z);
+            return push_cframe(state, CFrame::new(Vec3::ZERO, rot));
+        }
+        pass_on(state)
+    }
+}

@@ -41,6 +41,7 @@ smallvec = "1"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom = { version = "0.3", features = ["wasm_js"] }
+wasm-bindgen = "0.2.130"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
