@@ -139,6 +139,58 @@ enum Action {
     },
 }
 
+/// Another game about to take the open one's place, waiting for the creator
+/// to say what happens to their unsaved changes.
+pub struct Leaving {
+    next: Next,
+    /// Where to save a game that has no file yet.
+    path: String,
+    /// The file that is there already and saving again replaces.
+    replace: Option<PathBuf>,
+    problem: Option<String>,
+}
+
+enum Next {
+    Action(Action),
+    Pick(crate::menu::Pick),
+}
+
+impl Next {
+    /// Whether it puts another game where the open one is.
+    fn replaces_game(&self) -> bool {
+        match self {
+            Next::Action(Action::Open(path)) => !crate::open::is_replay_file(path),
+            Next::Action(action) => {
+                matches!(action, Action::New | Action::OpenStarter(_) | Action::JoinEdits { .. })
+            }
+            Next::Pick(pick) => *pick != crate::menu::Pick::Browse,
+        }
+    }
+
+    fn go(self, engine: &mut EngineState, editor: &mut Editor, now: f64) {
+        match self {
+            Next::Action(action) => apply(action, engine, editor, now),
+            Next::Pick(pick) => menu_pick(pick, engine, editor, now),
+        }
+    }
+
+    /// Does it, unless that would throw away unsaved changes: then the
+    /// creator is asked first.
+    fn go_or_ask(self, engine: &mut EngineState, editor: &mut Editor, now: f64) {
+        if !(self.replaces_game() && unsaved(editor)) {
+            self.go(engine, editor, now);
+        } else if editor.leaving.is_none() {
+            let path = suggested_path(editor).display().to_string();
+            editor.leaving = Some(Leaving { next: self, path, replace: None, problem: None });
+        }
+    }
+}
+
+/// Whether there are changes here that would be lost with the open game.
+fn unsaved(editor: &Editor) -> bool {
+    editor.dirty && !not_mine(editor)
+}
+
 const INSERTABLE: &[ClassKind] = &[
     ClassKind::Part,
     ClassKind::SpawnLocation,
@@ -350,6 +402,9 @@ pub fn editor_ui(
     editor.log_file.write_new(&engine.log);
     crate::report::crash_screen(&ctx, &mut editor.crash, &editor.sending);
     recovery_screen(&ctx, engine, editor);
+    if leaving_screen(&ctx, engine, editor, now) {
+        return Ok(());
+    }
     {
         let hub = editor.platform.client();
         let credits = editor.platform.balance().map(|(n, _)| n);
@@ -369,6 +424,8 @@ pub fn editor_ui(
             actions.push(Action::ImportMesh(path.to_path_buf()));
         } else if crate::open::is_model_file(path) {
             actions.push(Action::InsertModelFile(path.to_path_buf()));
+        } else if crate::open::is_game_file(path) && playing {
+            log(engine, LogLevel::Warn, "Stop the game to open another");
         } else if crate::open::is_game_file(path) {
             actions.push(Action::Open(path.to_path_buf()));
         }
@@ -445,6 +502,13 @@ pub fn editor_ui(
         let teleported =
             editor.platform.teleport.tick(engine.session.as_mut(), &hub, game.as_deref(), account.is_some());
         match teleported {
+            Some(Ok(_)) if unsaved(editor) => {
+                log(
+                    engine,
+                    LogLevel::Warn,
+                    "Did not teleport: that leaves the game open in the editor, and it has unsaved changes. Save it first.",
+                );
+            }
             Some(Ok(arrive)) => {
                 let title = editor
                     .platform
@@ -510,6 +574,7 @@ pub fn editor_ui(
     play_together(engine, editor, now);
     if editor.player_mode
         && !editor.menu.open
+        && !unsaved(editor)
         && editor.platform.social.joined.is_some()
         && let Some(code) = editor.platform.party_follow()
     {
@@ -568,8 +633,16 @@ pub fn editor_ui(
         {
             picks.push(crate::menu::Pick::Join { code, name: editor.platform.name.clone() });
         }
+        // A game dropped on the window opens from here too.
+        for action in actions {
+            if let Action::Open(path) = action
+                && !crate::open::is_replay_file(&path)
+            {
+                picks.push(crate::menu::Pick::Edit(crate::menu::Game::File(path)));
+            }
+        }
         for pick in picks {
-            menu_pick(pick, engine, editor, now);
+            Next::Pick(pick).go_or_ask(engine, editor, now);
         }
         return Ok(());
     }
@@ -627,50 +700,15 @@ pub fn editor_ui(
                 .max_size(side_max)
                 .show(&mut root, |ui| {
                     if editor.show_explorer {
-                        let explorer = |ui: &mut egui::Ui, editor: &mut Editor, actions: &mut Vec<Action>| {
-                            theme::panel_title(ui, icon::TREE_STRUCTURE, "Explorer");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut editor.explorer_filter)
-                                    .hint_text(format!(
-                                        "{} Filter workspace (Ctrl+Shift+X)",
-                                        icon::MAGNIFYING_GLASS
-                                    ))
-                                    .id(egui::Id::new("explorer-filter"))
-                                    .desired_width(f32::INFINITY),
-                            );
-                            egui::ScrollArea::vertical()
-                                .id_salt("explorer")
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    // A tree reads best packed close.
-                                    ui.spacing_mut().item_spacing.y = 0.0;
-                                    ui.spacing_mut().interact_size.y = 22.0;
-                                    let tree = tree_rc.borrow();
-                                    let filter = ExplorerFilter::new(&tree, &editor.explorer_filter);
-                                    if filter.as_ref().is_some_and(|f| f.shown.is_empty()) {
-                                        ui.label(RichText::new(t("Nothing matches the filter.")).weak());
-                                    }
-                                    explorer_node(
-                                        ui,
-                                        &tree,
-                                        tree.root(),
-                                        editor,
-                                        actions,
-                                        0,
-                                        filter.as_ref(),
-                                    );
-                                    editor.reveal_selection = false;
-                                });
-                        };
                         if editor.show_properties {
                             let half = editor.prefs.explorer_size.unwrap_or(ui.available_height() * 0.45);
                             let top = egui::Panel::top("explorer")
                                 .resizable(true)
                                 .default_size(half)
-                                .show(ui, |ui| explorer(ui, editor, &mut actions));
+                                .show(ui, |ui| explorer(ui, &tree_rc.borrow(), editor, &mut actions));
                             editor.prefs.explorer_size = Some(top.response.rect.height().round());
                         } else {
-                            explorer(ui, editor, &mut actions);
+                            explorer(ui, &tree_rc.borrow(), editor, &mut actions);
                         }
                     }
                     if editor.show_properties {
@@ -1413,7 +1451,7 @@ pub fn editor_ui(
 
     editor.history.tick(now, gizmo_hot && ctx.input(|i| i.pointer.primary_down()));
     for action in actions {
-        apply(action, engine, editor, now);
+        Next::Action(action).go_or_ask(engine, editor, now);
     }
 
     // Remember the editing camera while playing, and put it back after.
@@ -1494,46 +1532,20 @@ fn shortcuts(ctx: &egui::Context, editor: &mut Editor, playing: bool, actions: &
         ctx.memory_mut(|m| m.request_focus(id));
     }
     let typing = ctx.egui_wants_keyboard_input();
+    // In a game the keys are the game's: Ctrl to crouch with S to walk back
+    // mustn't save. A play test of the open game can still be saved and stopped.
+    let testing = playing && editor.joined_from_editor;
     ctx.input_mut(|i| {
         let cmd = |key| KeyboardShortcut::new(Modifiers::COMMAND, key);
-        if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S))
-            && !playing
-            && !not_mine(editor)
-        {
-            open_save_as(editor);
-        }
-        if i.consume_shortcut(&cmd(Key::S)) {
+        if testing && editor.file.is_some() && i.consume_shortcut(&cmd(Key::S)) {
             actions.push(Action::Save);
         }
-        if i.consume_shortcut(&cmd(Key::N)) {
-            actions.push(Action::New);
-        }
-        if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, Key::P)) && !playing && !not_mine(editor)
-        {
-            open_publish(editor);
-        }
-        if i.consume_shortcut(&cmd(Key::O)) {
-            editor.picker.open(&games_dir());
-        }
-        if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z))
-            || i.consume_shortcut(&cmd(Key::Y))
-        {
-            actions.push(Action::Redo);
-        }
-        if i.consume_shortcut(&cmd(Key::Z)) {
-            actions.push(Action::Undo);
-        }
-        // As in Studio: Ctrl+Shift+X filters the Explorer, Ctrl+Shift+P the Properties.
-        if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::X)) {
-            editor.show_explorer = true;
-            editor.focus_filter = Some(egui::Id::new("explorer-filter"));
-        }
-        if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::P)) {
-            editor.show_properties = true;
-            editor.focus_filter = Some(egui::Id::new("properties-filter"));
+        if !playing {
+            edit_shortcuts(i, editor, typing, actions);
         }
         // As in Studio: F5 plays, Shift+F5 stops.
-        if i.consume_key(Modifiers::SHIFT, Key::F5) {
+        // (A game from Home is left from its own menu, which asks first.)
+        if testing && i.consume_key(Modifiers::SHIFT, Key::F5) {
             actions.push(Action::Stop);
         }
         if editor.pause.is_some() {
@@ -1549,7 +1561,7 @@ fn shortcuts(ctx: &egui::Context, editor: &mut Editor, playing: bool, actions: &
                 }
             }
         }
-        if i.consume_key(Modifiers::NONE, Key::F5) {
+        if (testing || !playing) && i.consume_key(Modifiers::NONE, Key::F5) {
             actions.push(if playing { Action::Stop } else { Action::Play });
         }
         if playing && !typing && i.consume_key(Modifiers::NONE, Key::Escape) {
@@ -1566,39 +1578,81 @@ fn shortcuts(ctx: &egui::Context, editor: &mut Editor, playing: bool, actions: &
         if playing && !editor.paused && i.consume_key(Modifiers::NONE, Key::Tab) {
             editor.players_shown = !editor.players_shown;
         }
-        for (key, tool) in [
-            (Key::Num1, Tool::Select),
-            (Key::Num2, Tool::Move),
-            (Key::Num3, Tool::Scale),
-            (Key::Num4, Tool::Rotate),
-            (Key::Num5, Tool::Terrain),
-        ] {
-            if i.consume_shortcut(&cmd(key)) {
-                editor.tool = tool;
-            }
-        }
-        if let Some(id) = editor.selection {
-            if i.consume_shortcut(&cmd(Key::D)) {
-                actions.push(Action::Duplicate(id));
-            }
-            if i.consume_shortcut(&cmd(Key::R)) {
-                actions.push(Action::Rotate90(id));
-            }
-            if i.consume_key(Modifiers::NONE, Key::Delete) {
-                actions.push(Action::Delete(id));
-            }
-            if i.consume_shortcut(&cmd(Key::G)) {
-                actions.push(Action::Group(id));
-            }
-            if i.consume_shortcut(&cmd(Key::U)) {
-                actions.push(Action::Ungroup(id));
-            }
-            // F looks at the selection.
-            if i.consume_key(Modifiers::NONE, Key::F) && !playing {
-                editor.focus_selection = true;
-            }
-        }
     });
+}
+
+/// The editor's own keys, for while nothing is playing.
+fn edit_shortcuts(i: &mut egui::InputState, editor: &mut Editor, typing: bool, actions: &mut Vec<Action>) {
+    let cmd = |key| KeyboardShortcut::new(Modifiers::COMMAND, key);
+    if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S))
+        && !not_mine(editor)
+    {
+        open_save_as(editor);
+    }
+    if i.consume_shortcut(&cmd(Key::S)) {
+        actions.push(Action::Save);
+    }
+    if i.consume_shortcut(&cmd(Key::N)) {
+        actions.push(Action::New);
+    }
+    if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, Key::P)) && !not_mine(editor) {
+        open_publish(editor);
+    }
+    if i.consume_shortcut(&cmd(Key::O)) {
+        editor.picker.open(&games_dir());
+    }
+    if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z))
+        || i.consume_shortcut(&cmd(Key::Y))
+    {
+        actions.push(Action::Redo);
+    }
+    if i.consume_shortcut(&cmd(Key::Z)) {
+        actions.push(Action::Undo);
+    }
+    // As in Studio: Ctrl+Shift+X filters the Explorer, Ctrl+Shift+P the Properties.
+    if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::X)) {
+        editor.show_explorer = true;
+        editor.focus_filter = Some(egui::Id::new("explorer-filter"));
+    }
+    if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::P)) {
+        editor.show_properties = true;
+        editor.focus_filter = Some(egui::Id::new("properties-filter"));
+    }
+    if typing {
+        return;
+    }
+    for (key, tool) in [
+        (Key::Num1, Tool::Select),
+        (Key::Num2, Tool::Move),
+        (Key::Num3, Tool::Scale),
+        (Key::Num4, Tool::Rotate),
+        (Key::Num5, Tool::Terrain),
+    ] {
+        if i.consume_shortcut(&cmd(key)) {
+            editor.tool = tool;
+        }
+    }
+    if let Some(id) = editor.selection {
+        if i.consume_shortcut(&cmd(Key::D)) {
+            actions.push(Action::Duplicate(id));
+        }
+        if i.consume_shortcut(&cmd(Key::R)) {
+            actions.push(Action::Rotate90(id));
+        }
+        if i.consume_key(Modifiers::NONE, Key::Delete) {
+            actions.push(Action::Delete(id));
+        }
+        if i.consume_shortcut(&cmd(Key::G)) {
+            actions.push(Action::Group(id));
+        }
+        if i.consume_shortcut(&cmd(Key::U)) {
+            actions.push(Action::Ungroup(id));
+        }
+        // F looks at the selection.
+        if i.consume_key(Modifiers::NONE, Key::F) {
+            editor.focus_selection = true;
+        }
+    }
 }
 
 /// How a hosted or joined game is going: who joined, the join code, the connection.
@@ -1765,8 +1819,37 @@ fn not_mine(editor: &Editor) -> bool {
 }
 
 fn open_save_as(editor: &mut Editor) {
-    let path = editor.file.clone().unwrap_or_else(|| games_dir().join("untitled.lrx")).display().to_string();
-    editor.dialog = Some(Dialog::SaveAs { path });
+    let path = suggested_path(editor).display().to_string();
+    editor.dialog = Some(Dialog::SaveAs { path, replace: None });
+}
+
+/// Where the open game is saved, or a name nothing has yet for a new one.
+fn suggested_path(editor: &Editor) -> PathBuf {
+    editor.file.clone().unwrap_or_else(|| {
+        let name = editor.imported_from.as_ref().and_then(|f| f.file_stem());
+        let name = name.map_or_else(|| "untitled".into(), |n| n.to_string_lossy());
+        crate::browse::edit_path(&games_dir(), &name)
+    })
+}
+
+/// The file a typed path saves to: always a `.lrx`, since a game saved
+/// under another ending couldn't be opened again. `None` with no name.
+fn save_path(typed: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(typed.trim());
+    let mut name = path.file_name()?.to_owned();
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lrx")) {
+        name.push(".lrx");
+    }
+    Some(path.with_file_name(name))
+}
+
+/// The file a typed path opens: as typed if it is there, else with `.lrx`.
+fn open_path(typed: &str) -> PathBuf {
+    let path = PathBuf::from(typed.trim());
+    match save_path(typed) {
+        Some(game) if !path.is_file() && game.is_file() => game,
+        _ => path,
+    }
 }
 
 fn publish_key(editor: &Editor, title: &str) -> String {
@@ -1784,8 +1867,11 @@ fn open_publish(editor: &mut Editor) {
         .and_then(|f| f.file_stem())
         .map_or_else(|| t("My game").to_owned(), |s| s.to_string_lossy().into_owned());
     let hub = editor.platform.client().url().to_owned();
-    let linked = crate::browse::published_game(&hub, &publish_key(editor, &title));
-    let opened = crate::browse::published_place(&hub, &publish_key(editor, &title));
+    // A game with no file is known only by its title, and so was every other
+    // "My game": which game to publish over is asked, not guessed.
+    let key = editor.file.is_some().then(|| publish_key(editor, &title));
+    let linked = key.as_ref().and_then(|key| crate::browse::published_game(&hub, key));
+    let opened = key.as_ref().and_then(|key| crate::browse::published_place(&hub, key));
     let target = linked.clone().or_else(|| editor.prefs.last_game.clone());
     editor.platform.publish_status = None;
     editor.platform.publish_games = None;
@@ -2374,6 +2460,34 @@ impl ExplorerFilter {
     }
 }
 
+fn explorer(ui: &mut egui::Ui, tree: &InstanceTree, editor: &mut Editor, actions: &mut Vec<Action>) {
+    theme::panel_title(ui, icon::TREE_STRUCTURE, "Explorer");
+    ui.add(
+        egui::TextEdit::singleline(&mut editor.explorer_filter)
+            .hint_text(format!("{} Filter workspace (Ctrl+Shift+X)", icon::MAGNIFYING_GLASS))
+            .id(egui::Id::new("explorer-filter"))
+            .desired_width(f32::INFINITY),
+    );
+    egui::ScrollArea::vertical().id_salt("explorer").auto_shrink([false, false]).show(ui, |ui| {
+        // A tree reads best packed close.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.spacing_mut().interact_size.y = 22.0;
+        let filter = ExplorerFilter::new(tree, &editor.explorer_filter);
+        if filter.as_ref().is_some_and(|f| f.shown.is_empty()) {
+            ui.label(RichText::new(t("Nothing matches the filter.")).weak());
+        }
+        explorer_node(ui, tree, tree.root(), editor, actions, 0, filter.as_ref());
+        // Kept until the row has been on screen: the way
+        // to it opens one level a frame.
+        if editor
+            .selection
+            .is_none_or(|id| !tree.exists(id) || filter.as_ref().is_some_and(|f| !f.shown.contains(&id)))
+        {
+            editor.reveal_selection = false;
+        }
+    });
+}
+
 fn explorer_node(
     ui: &mut egui::Ui,
     tree: &InstanceTree,
@@ -2399,6 +2513,8 @@ fn explorer_node(
     let selected = editor.selection == Some(id);
     let dim = filter.is_some_and(|f| !f.matched.contains(&id));
 
+    let leads_to_selection = editor.reveal_selection
+        && editor.selection.is_some_and(|sel| tree.is_descendant_of(sel, id).unwrap_or(false));
     let mut label = |ui: &mut egui::Ui| {
         if let Some((rid, text)) = editor.renaming.as_mut()
             && *rid == id
@@ -2406,7 +2522,9 @@ fn explorer_node(
             let response = ui.text_edit_singleline(text);
             response.request_focus();
             if response.lost_focus() {
-                actions.push(Action::Rename(id, text.clone()));
+                // Escape leaves the name as it was.
+                let kept = ui.input(|i| i.key_pressed(Key::Escape));
+                actions.push(Action::Rename(id, if kept { name.to_owned() } else { text.clone() }));
             }
             return;
         }
@@ -2421,6 +2539,10 @@ fn explorer_node(
                 .frame_when_inactive(false)
                 .sense(egui::Sense::click_and_drag()),
         );
+        if selected && editor.reveal_selection {
+            inner.scroll_to_me(Some(egui::Align::Center));
+            editor.reveal_selection = false;
+        }
         if class.is_user_creatable() {
             inner.dnd_set_drag_payload(id);
         }
@@ -2480,9 +2602,7 @@ fn explorer_node(
             egui::Id::new(("explorer-open", id, filter.is_some())),
             depth < 2 || filter.is_some(),
         );
-        if editor.reveal_selection
-            && editor.selection.is_some_and(|sel| tree.is_descendant_of(sel, id).unwrap_or(false))
-        {
+        if leads_to_selection {
             state.set_open(true);
         }
         state.show_header(ui, |ui| label(ui)).body(|ui| {
@@ -4238,10 +4358,14 @@ fn dialogs(ctx: &egui::Context, editor: &mut Editor, actions: &mut Vec<Action>) 
         Dialog::Join { .. } | Dialog::EditTogether { .. } | Dialog::Publish { .. } => return,
     };
     let opening = matches!(dialog, Dialog::Open { .. });
+    let mut replace = match dialog {
+        Dialog::SaveAs { replace, .. } => replace.take(),
+        _ => None,
+    };
     let mut close = false;
     egui::Window::new(title).collapsible(false).resizable(false).default_width(480.0).show(ctx, |ui| {
         let path = match dialog {
-            Dialog::Open { path } | Dialog::SaveAs { path } => path,
+            Dialog::Open { path } | Dialog::SaveAs { path, .. } => path,
             Dialog::Join { .. } | Dialog::EditTogether { .. } | Dialog::Publish { .. } => return,
         };
         ui.label(if opening {
@@ -4260,23 +4384,46 @@ fn dialogs(ctx: &egui::Context, editor: &mut Editor, actions: &mut Vec<Action>) 
                 }
             }
         }
+        let to = save_path(path);
+        if !opening && replace.is_some() && replace == to {
+            already_there(ui, replace.as_deref());
+        }
         ui.horizontal(|ui| {
-            if ui.button(button).clicked() {
-                let mut chosen = PathBuf::from(path.trim());
-                if chosen.extension().is_none() {
-                    chosen.set_extension("lrx");
+            if ui.add_enabled(to.is_some(), egui::Button::new(button)).clicked() {
+                if opening {
+                    actions.push(Action::Open(open_path(path)));
+                    close = true;
+                } else if to.is_some()
+                    && to != file
+                    && to != replace
+                    && to.as_ref().is_some_and(|p| p.exists())
+                {
+                    replace = to;
+                } else if let Some(to) = to {
+                    actions.push(Action::SaveTo(to));
+                    close = true;
                 }
-                actions.push(if opening { Action::Open(chosen) } else { Action::SaveTo(chosen) });
-                close = true;
             }
             if ui.button(t("Cancel")).clicked() {
                 close = true;
             }
         });
     });
+    if let Some(Dialog::SaveAs { replace: kept, .. }) = editor.dialog.as_mut() {
+        *kept = replace;
+    }
     if close {
         editor.dialog = None;
     }
+}
+
+/// Says that saving again replaces a file that is there already.
+fn already_there(ui: &mut egui::Ui, file: Option<&std::path::Path>) {
+    let name = file.and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    ui.colored_label(
+        theme::AMBER,
+        tf("{file} already exists. Save again to replace it.", &[("file", &name)]),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -4576,8 +4723,7 @@ fn edit_together(engine: &mut EngineState, editor: &mut Editor) {
     if !was_ready && coedit.ready() {
         // The shared game arrived in place of ours.
         editor.history.clear();
-        editor.selection = None;
-        editor.open_script = None;
+        forget_instances(editor);
         editor.file = None;
         editor.dirty = false;
     } else if theirs && !coedit.is_guest() {
@@ -4709,6 +4855,18 @@ fn together_status(
     }
 }
 
+/// Lets go of everything kept about the instances of a game that is no
+/// longer open: another game's have the same ids.
+fn forget_instances(editor: &mut Editor) {
+    editor.selection = None;
+    editor.open_script = None;
+    editor.renaming = None;
+    editor.scroll_to_line = None;
+    editor.script_check = Default::default();
+    editor.breakpoints.clear();
+    editor.breakpoints_changed = true;
+}
+
 fn replace_world(engine: &mut EngineState, editor: &mut Editor, tree: InstanceTree, file: Option<PathBuf>) {
     if end_session(engine, editor) {
         editor.edit_snapshot = None;
@@ -4722,8 +4880,7 @@ fn replace_world(engine: &mut EngineState, editor: &mut Editor, tree: InstanceTr
     }
     *engine.tree.borrow_mut() = tree;
     editor.history.clear();
-    editor.selection = None;
-    editor.open_script = None;
+    forget_instances(editor);
     editor.file = file;
     editor.imported_from = None;
     editor.dirty = false;
@@ -4807,18 +4964,123 @@ fn recovery_screen(ctx: &egui::Context, engine: &mut EngineState, editor: &mut E
     }
 }
 
+/// Asks what to do with unsaved changes before another game takes the open
+/// one's place. True once that has happened.
+fn leaving_screen(ctx: &egui::Context, engine: &mut EngineState, editor: &mut Editor, now: f64) -> bool {
+    if editor.crash.is_some() || editor.recovered.is_some() {
+        return false;
+    }
+    let file = editor.file.clone();
+    let Some(leaving) = editor.leaving.as_mut() else { return false };
+    let (mut save, mut lose, mut stay) = (false, false, ctx.input(|i| i.key_pressed(Key::Escape)));
+    egui::Modal::new(egui::Id::new("leaving")).show(ctx, |ui| {
+        ui.set_max_width(460.0);
+        ui.heading(t("Save your changes?"));
+        ui.add_space(6.0);
+        ui.label(t("This game has changes that aren't saved. Opening something else loses them."));
+        if file.is_none() {
+            ui.add_space(6.0);
+            ui.add(egui::TextEdit::singleline(&mut leaving.path).desired_width(f32::INFINITY));
+            if leaving.replace.is_some() && leaving.replace == save_path(&leaving.path) {
+                already_there(ui, leaving.replace.as_deref());
+            }
+        }
+        if let Some(problem) = &leaving.problem {
+            ui.colored_label(theme::RED, problem);
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            save = ui.button(t("Save")).clicked();
+            lose = ui.button(t("Don't save")).clicked();
+            stay |= ui.button(t("Keep editing")).clicked();
+        });
+    });
+    if stay {
+        // Back to the game, also from the main menu.
+        editor.leaving = None;
+        if engine.session.is_none() {
+            editor.menu.open = false;
+        }
+        return false;
+    }
+    if save {
+        let Some(path) = file.clone().or_else(|| save_path(&leaving.path)) else { return false };
+        if file.is_none() && leaving.replace.as_ref() != Some(&path) && path.exists() {
+            leaving.replace = Some(path);
+            return false;
+        }
+        save_to(engine, editor, path);
+        if editor.dirty {
+            let why = engine.log.last().map(|l| l.text.clone());
+            if let Some(leaving) = editor.leaving.as_mut() {
+                leaving.problem = why;
+            }
+            return false;
+        }
+    }
+    if (save || lose)
+        && let Some(leaving) = editor.leaving.take()
+    {
+        leaving.next.go(engine, editor, now);
+        return true;
+    }
+    false
+}
+
+/// Closing the app with unsaved changes keeps a copy of them, which the
+/// next start offers back.
+pub(crate) fn keep_work_on_exit(engine: &EngineState, editor: &Editor) {
+    // A copy still being offered back is left alone.
+    if !unsaved(editor) || editor.recovered.is_some() || crate::smoke::quiet() {
+        return;
+    }
+    let tree = engine.tree.borrow();
+    let source = editor.edit_snapshot.as_ref().unwrap_or(&tree);
+    if let Err(e) = crate::autosave::write_last(&crate::autosave::dir(), source, editor.file.as_deref()) {
+        eprintln!("could not keep a copy of unsaved work: {e}");
+    }
+}
+
+/// Writes a game so that a crash or a full disk part-way through leaves the
+/// file that was there whole: beside it first, then in its place.
+fn write_game(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Through a link, so the file it leads to is the one replaced.
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut part = path.file_name().unwrap_or_default().to_owned();
+    part.push(".part");
+    let part = path.with_file_name(part);
+    // A folder that takes no new files may still let this one be written.
+    let Ok(mut file) = std::fs::File::create(&part) else { return std::fs::write(&path, text) };
+    let write = |file: &mut std::fs::File| {
+        use std::io::Write;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    };
+    let written = write(&mut file);
+    drop(file);
+    let written = written.and_then(|()| {
+        if let Ok(old) = std::fs::metadata(&path) {
+            let _ = std::fs::set_permissions(&part, old.permissions());
+        }
+        std::fs::rename(&part, &path)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    written
+}
+
 fn save_to(engine: &mut EngineState, editor: &mut Editor, path: PathBuf) {
     let text = {
         let tree = engine.tree.borrow();
         let source = editor.edit_snapshot.as_ref().unwrap_or(&tree);
         place::save(source)
     };
-    let result = text.map_err(|e| e.to_string()).and_then(|text| {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(&path, text).map_err(|e| e.to_string())
-    });
+    let result =
+        text.map_err(|e| e.to_string()).and_then(|text| write_game(&path, &text).map_err(|e| e.to_string()));
     match result {
         Ok(()) => {
             log(engine, LogLevel::Info, format!("Saved {}", path.display()));
@@ -5081,6 +5343,16 @@ fn menu_pick(pick: crate::menu::Pick, engine: &mut EngineState, editor: &mut Edi
     }
 }
 
+/// Lets go of what undo or redo took out of the game, whose ids the next
+/// new instances may get.
+fn forget_missing(editor: &mut Editor, tree: &InstanceTree) {
+    editor.renaming = None;
+    let gone = |id: &InstanceId| tree.is_destroyed(*id).unwrap_or(true);
+    editor.selection.take_if(|id| gone(id));
+    editor.open_script.take_if(|id| gone(id));
+    editor.breakpoints.retain(|id, _| !gone(id));
+}
+
 fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64) {
     let playing = engine.is_playing();
     match action {
@@ -5124,10 +5396,7 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
         }
         Action::Save => match editor.file.clone() {
             Some(path) => save_to(engine, editor, path),
-            None => {
-                let path = games_dir().join("untitled.lrx").display().to_string();
-                editor.dialog = Some(Dialog::SaveAs { path });
-            }
+            None => open_save_as(editor),
         },
         Action::SaveTo(path) => save_to(engine, editor, path),
         action @ (Action::Play | Action::Host | Action::Join { .. }) => {
@@ -5492,12 +5761,14 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
             let mut tree = engine.tree.borrow_mut();
             if editor.history.undo(&mut tree) {
                 editor.dirty = true;
+                forget_missing(editor, &tree);
             }
         }
         Action::Redo => {
             let mut tree = engine.tree.borrow_mut();
             if editor.history.redo(&mut tree) {
                 editor.dirty = true;
+                forget_missing(editor, &tree);
             }
         }
         Action::Insert(class) => {
@@ -5729,7 +6000,7 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
             }
             let tree_rc = engine.tree.clone();
             let mut tree = tree_rc.borrow_mut();
-            editor.history.begin_edit(&tree, now);
+            let before = tree.clone();
             let at = editor
                 .selection
                 .and_then(|s| {
@@ -5738,6 +6009,7 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                 .map(|(p, s)| p + playlibre_instance::Vec3::new(0.0, s.y / 2.0, 0.0))
                 .unwrap_or_default();
             let done = crate::mesh_import::import(&mut tree, &path, &crate::mesh_import::meshes_dir(), at);
+            keep_or_put_back(editor, &mut tree, before, done.is_ok(), now);
             drop(tree);
             match done {
                 Ok(id) => {
@@ -5757,9 +6029,10 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
             }
             let tree_rc = engine.tree.clone();
             let mut tree = tree_rc.borrow_mut();
-            editor.history.begin_edit(&tree, now);
+            let before = tree.clone();
             let ws = tree.workspace();
             let done = place::insert_model(&mut tree, &text, ws);
+            keep_or_put_back(editor, &mut tree, before, done.is_ok(), now);
             drop(tree);
             match done {
                 Ok((made, _)) => {
@@ -5827,10 +6100,11 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
             }
             let tree_rc = engine.tree.clone();
             let mut tree = tree_rc.borrow_mut();
-            editor.history.begin_edit(&tree, now);
+            let before = tree.clone();
             let ws = tree.workspace();
             match crate::open::add_animation(&mut tree, &path, ws) {
                 Ok(Some((animation, address))) => {
+                    keep_or_put_back(editor, &mut tree, before, true, now);
                     drop(tree);
                     editor.dirty = true;
                     editor.selection = Some(animation);
@@ -5846,12 +6120,14 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                 }
                 Ok(None) => {}
                 Err(e) => {
+                    keep_or_put_back(editor, &mut tree, before, false, now);
                     drop(tree);
                     log(engine, LogLevel::Error, format!("Could not add {}: {e}", path.display()));
                     return;
                 }
             }
             let done = crate::open::insert_model(&mut tree, &path, ws);
+            keep_or_put_back(editor, &mut tree, before, done.is_ok(), now);
             drop(tree);
             match done {
                 Ok((made, notes)) => {
@@ -5869,11 +6145,18 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
         Action::Rotate90(id) => {
             let tree_rc = engine.tree.clone();
             let mut tree = tree_rc.borrow_mut();
-            let Some(o) = tree.get_vec3(id, Property::Orientation) else { return };
+            let o = tree.get_vec3(id, Property::Orientation);
+            if o.is_none() && viewport::group_box(&tree, id).is_none() {
+                return;
+            }
             if !playing {
                 editor.history.begin_edit(&tree, now);
                 editor.dirty = true;
             }
+            let Some(o) = o else {
+                viewport::turn_group(&mut tree, id, playlibre_instance::Vec3::new(0.0, 90.0, 0.0));
+                return;
+            };
             let turned = playlibre_instance::Vec3::new(o.x, (o.y + 90.0).rem_euclid(360.0), o.z);
             let _ = tree.set(id, Property::Orientation, PropertyValue::Vec3(turned));
         }
@@ -5910,6 +6193,10 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
         Action::Duplicate(id) => {
             let tree_rc = engine.tree.clone();
             let mut tree = tree_rc.borrow_mut();
+            // Services and the folders the game always has can't be copied.
+            if !tree.class(id).is_ok_and(|c| c.is_user_creatable()) {
+                return;
+            }
             if !playing {
                 editor.history.begin_edit(&tree, now);
                 editor.dirty = true;
@@ -5922,6 +6209,10 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                 {
                     let moved = pos + playlibre_instance::Vec3::new(0.0, size.y, 0.0);
                     let _ = tree.set(copy, Property::Position, PropertyValue::Vec3(moved));
+                } else if let Some((_, size)) = viewport::group_box(&tree, copy) {
+                    let up = playlibre_instance::Vec3::new(0.0, size.y, 0.0);
+                    let up = playlibre_instance::CFrame::new(up, Default::default());
+                    viewport::move_group(&mut tree, copy, up);
                 }
                 let _ = tree.set_parent(copy, Some(parent));
                 editor.selection = Some(copy);
@@ -5934,7 +6225,7 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
             let tree_rc = engine.tree.clone();
             let mut tree = tree_rc.borrow_mut();
             let Some(parent) = tree.parent(id).ok().flatten() else { return };
-            if tree.class(id).is_ok_and(|c| c.is_service()) {
+            if !tree.class(id).is_ok_and(|c| c.is_user_creatable()) {
                 return;
             }
             editor.history.begin_edit(&tree, now);
@@ -5960,6 +6251,7 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                 let _ = tree.set_parent(*child, Some(parent));
             }
             let _ = tree.destroy(id);
+            tree.purge_destroyed_if_editing(playing);
             editor.selection = children.first().copied();
             editor.reveal_selection = true;
         }
@@ -6129,7 +6421,9 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
             editor.renaming = None;
             let tree_rc = engine.tree.clone();
             let mut tree = tree_rc.borrow_mut();
-            if !name.trim().is_empty() && tree.name(id).is_ok_and(|n| n != name) {
+            // Services keep their names: scripts and files find them by it.
+            let own_name = tree.class(id).is_ok_and(|c| c.is_user_creatable());
+            if own_name && !name.trim().is_empty() && tree.name(id).is_ok_and(|n| n != name.trim()) {
                 if !playing {
                     editor.history.begin_edit(&tree, now);
                     editor.dirty = true;
@@ -6161,6 +6455,22 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                 session.debug_resume(step);
             }
         }
+    }
+}
+
+/// After adding something from a file: an edit that can be undone if it
+/// worked, else the game as it was `before`, with nothing half added.
+fn keep_or_put_back(
+    editor: &mut Editor,
+    tree: &mut InstanceTree,
+    before: InstanceTree,
+    worked: bool,
+    now: f64,
+) {
+    if worked {
+        editor.history.begin_edit(&before, now);
+    } else {
+        *tree = before;
     }
 }
 
@@ -7223,6 +7533,10 @@ fn cursor_ray(ray: Ray3d) -> (playlibre_instance::Vec3, playlibre_instance::Vec3
     let (o, d) = (ray.origin, ray.direction.as_vec3());
     (playlibre_instance::Vec3::new(o.x, o.y, o.z), playlibre_instance::Vec3::new(d.x, d.y, d.z))
 }
+
+#[cfg(test)]
+#[path = "ui_tests.rs"]
+mod edit_tests;
 
 #[cfg(test)]
 mod tests {

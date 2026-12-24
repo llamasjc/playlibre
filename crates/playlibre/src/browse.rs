@@ -3073,7 +3073,7 @@ fn publish_games(hub: &str, mine: Vec<GameInfo>) -> Vec<PublishGame> {
     games
 }
 
-fn edit_path(dir: &std::path::Path, title: &str) -> std::path::PathBuf {
+pub(crate) fn edit_path(dir: &std::path::Path, title: &str) -> std::path::PathBuf {
     let safe: String = title.chars().map(|c| if c.is_alphanumeric() || c == ' ' { c } else { '_' }).collect();
     let safe = match safe.trim() {
         "" => "game",
