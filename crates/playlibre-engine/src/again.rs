@@ -467,7 +467,9 @@ impl Watch {
     fn same_views(&mut self, main: &mut World, last: Option<Tick>, now: Tick) -> (bool, bool) {
         let (cameras, copies) =
             self.queries.get_or_insert_with(|| (main.query_filtered(), main.query_filtered()));
-        // (Pictures of the screen are taken in frames made ready in full.)
+        // (Pictures of the screen are taken in frames made ready in full. The
+        // first of them brings an archetype of its own.)
+        copies.update_archetypes(main);
         let mut same = last.is_some() && copies.is_empty(main, Tick::new(0), now);
         let Some(unwatched) = main.get_resource::<Unwatched>() else { return (false, false) };
         let news = |ticks: Option<ComponentTicks>| {

@@ -8,11 +8,12 @@ use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::*;
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::render::texture::GpuImage;
+use bevy::render::view::screenshot::Screenshot;
 use bevy::render::{RenderApp, SameScene};
 use bevy::time::TimeUpdateStrategy;
 use playlibre_engine::again::DrawInFull;
 use playlibre_engine::between::HoldGame;
-use playlibre_engine::view::{CameraMode, CameraRig};
+use playlibre_engine::view::{CameraMode, CameraRig, EngineState};
 use playlibre_instance::{ClassKind, Color3, Property, PropertyValue, Vec3 as V3};
 use playlibre_tests::view;
 
@@ -223,4 +224,75 @@ fn panes_stay_in_order() {
     }
     eprintln!("{again_in} of 60 frames drew the last lists again, at most {most} pixels are wrong");
     assert!(again_in > 20 && most < 200);
+}
+
+/// Shadow maps are drawn anew now and then, also while nothing moves.
+#[test]
+#[ignore = "draws with the machine's graphics; run by hand"]
+fn shadows_stay() {
+    let mut tree = playlibre_tests::baseplate();
+    let workspace = tree.workspace();
+    let block = tree.create(ClassKind::Part, "Part").unwrap();
+    for (property, value) in [
+        (Property::Position, PropertyValue::Vec3(V3::new(0.0, 6.0, -14.0))),
+        (Property::Size, PropertyValue::Vec3(V3::new(4.0, 4.0, 4.0))),
+        (Property::Anchored, PropertyValue::Bool(true)),
+    ] {
+        tree.set(block, property, value).unwrap();
+    }
+    tree.set_parent(block, Some(workspace)).unwrap();
+    let mut app = view::app_in_order(tree, view::Riders::default(), SIZE, 10);
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(16)));
+    let look = |app: &mut App| {
+        let world = app.world_mut();
+        for (mut at, mut rig) in world.query::<(&mut Transform, &mut CameraRig)>().iter_mut(world) {
+            (rig.mode, rig.yaw, rig.pitch) = (CameraMode::Fly, 0.0, -0.4);
+            *at = Transform::from_xyz(0.0, 12.0, 6.0);
+        }
+    };
+    for frame in 0..160 {
+        look(&mut app);
+        let at = V3::new(frame.min(140) as f32 * 0.02, 6.0, -14.0);
+        let engine = app.world().non_send::<EngineState>();
+        engine.tree.borrow_mut().set(block, Property::Position, PropertyValue::Vec3(at)).unwrap();
+        app.update();
+        std::thread::sleep(Duration::from_millis(if frame < 100 { 20 } else { 0 }));
+    }
+    let mut pictures = Vec::new();
+    for _ in 0..400 {
+        look(&mut app);
+        app.update();
+        if drew_again(&app) {
+            pictures.push(picture(&app));
+        }
+    }
+    app.insert_resource(HoldGame);
+    assert!(!draw(&mut app, true));
+    let full = picture(&app);
+    save("shadows-full", &full);
+    save("shadows-again", pictures.last().unwrap());
+    // (Only round the block's shadow: the clouds and the character move.)
+    let rows = |picture: &[u8]| -> Vec<u8> {
+        let row = SIZE.x as usize * 4;
+        (155..185).flat_map(|y| picture[y * row + 340 * 4..][..70 * 4].to_vec()).collect()
+    };
+    let wrong = pictures.iter().map(|again| differ(&rows(again), &rows(&full))).max();
+    eprintln!("{} frames drew the last lists again, at most {wrong:?} pixels are wrong", pictures.len());
+    assert!(pictures.len() > 200 && wrong < Some(60));
+}
+
+/// Also the first one, which brings a kind of entity there was none of.
+#[test]
+#[ignore = "draws with the machine's graphics; run by hand"]
+fn screenshots_are_taken_at_once() {
+    let mut app = view::app_in_order(playlibre_tests::baseplate(), view::Riders::default(), SIZE, 10);
+    for _ in 0..160 {
+        app.update();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(drew_again(&app));
+    let target = app.world().resource::<view::Target>().0.clone();
+    app.world_mut().spawn(Screenshot::image(target));
+    app.update();
+    assert!(!drew_again(&app));
 }
