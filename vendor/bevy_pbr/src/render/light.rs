@@ -461,6 +461,13 @@ pub fn extract_lights(
             )>,
         >,
     >,
+    all_lights: Extract<
+        Query<(
+            RenderEntity,
+            &ViewVisibility,
+            AnyOf<(&PointLight, &SpotLight, &DirectionalLight)>,
+        )>,
+    >,
     visibility_extraction_system_param: VisibilityExtractionSystemParam,
     mut existing_render_shadow_map_visible_entities: Query<(
         Entity,
@@ -968,6 +975,16 @@ pub fn extract_lights(
             MainEntity::from(main_entity),
             maybe_render_layers.unwrap_or_default().clone(),
         ));
+    }
+
+    // PlayLibre: lights that didn't change keep theirs.
+    for (render_entity, view_visibility, (point, spot, sun)) in &all_lights {
+        let casts = point.is_some_and(|l| l.shadow_maps_enabled)
+            || spot.is_some_and(|l| l.shadow_maps_enabled)
+            || sun.is_some_and(|l| l.shadow_maps_enabled);
+        if casts && view_visibility.get() {
+            all_lights_found.insert(render_entity);
+        }
     }
 
     // Clear out any shadow maps that correspond to lights that have become
