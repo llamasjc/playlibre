@@ -377,6 +377,18 @@ pub struct MovementModes {
     pub touch_off: bool,
 }
 
+/// What a step's scripts saw and did.
+#[cfg_attr(not(feature = "view"), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Scripted {
+    /// The own character's root as scripts left it.
+    pub root: (playlibre_instance::Vec3, playlibre_instance::Vec3),
+    pub epoch: u64,
+    /// What they touched, in the tree's log.
+    pub from: usize,
+    pub to: usize,
+}
+
 pub struct PlaySession {
     pub(crate) frame_times: FrameTimes,
     pub(crate) runtime: ScriptRuntime,
@@ -438,6 +450,8 @@ pub struct PlaySession {
     /// `game.PlaceId`: where teleports say players came from.
     pub(crate) place_id: i64,
     pub(crate) camera_moved: bool,
+    /// What scripts saw and moved in the last step.
+    pub(crate) scripted: Option<Scripted>,
     pub(crate) recorder: Option<Box<crate::replay::Recorder>>,
     pub(crate) feed: Option<Box<crate::replay::Feed>>,
     pub(crate) follow: Option<u64>,
@@ -512,6 +526,7 @@ impl PlaySession {
             player_answers: Vec::new(),
             place_id: 0,
             camera_moved: false,
+            scripted: None,
             recorder: None,
             feed: None,
             follow: None,
@@ -1688,6 +1703,26 @@ impl PlaySession {
         tree.get_number(character.humanoid, Property::JumpPower).is_none_or(|p| p > 0.0)
     }
 
+    pub(crate) fn touched_now(&self) -> usize {
+        self.runtime.tree().borrow().touched_len()
+    }
+
+    /// Notes what scripts did since `from`, before the step's physics.
+    pub(crate) fn note_scripted(&mut self, from: usize) {
+        let root = self.character().map(|c| c.root);
+        let tree = self.runtime.tree().borrow();
+        let scripted = root.and_then(|root| {
+            Some(Scripted {
+                root: tree.pose(root)?,
+                epoch: tree.touched_epoch(),
+                from,
+                to: tree.touched_len(),
+            })
+        });
+        drop(tree);
+        self.scripted = scripted;
+    }
+
     pub fn camera_moved(&self) -> bool {
         self.camera_moved
     }
@@ -2352,6 +2387,7 @@ impl PlaySession {
 
     fn simulate(&mut self, dt: f32, input: CharacterInput) {
         let began = web_time::Instant::now();
+        let before_scripts = self.touched_now();
         // Everything that changed since last frame, for Changed events.
         let mut changes = std::mem::take(&mut self.changes);
         self.runtime.tree().borrow_mut().take_changes(&mut changes);
@@ -2371,6 +2407,7 @@ impl PlaySession {
         self.settle_changes();
         changed += at.elapsed().as_secs_f64();
         self.camera_moved = self.runtime.take_camera_set();
+        self.note_scripted(before_scripts);
         let scripted = began.elapsed().as_secs_f64();
         let physics_time;
         for index in 0..self.avatars.len() {

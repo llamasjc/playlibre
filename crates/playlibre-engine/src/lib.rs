@@ -5,6 +5,8 @@
 //! a window. The [`view`] module plugs them into Bevy: it mirrors parts onto
 //! entities, draws them, and provides the play and fly cameras.
 
+#[cfg(feature = "view")]
+mod along;
 pub mod animate;
 #[cfg(feature = "view")]
 pub mod aside;

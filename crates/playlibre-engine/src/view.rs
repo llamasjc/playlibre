@@ -594,11 +594,20 @@ impl Plugin for EnginePlugin {
             .init_resource::<InputCapture>()
             .init_resource::<crate::between::Motion>()
             .init_resource::<crate::between::Stepped>()
+            .init_resource::<crate::along::Along>()
             .configure_sets(Update, (EngineSet::Input, EngineSet::Simulate, EngineSet::Sync).chain())
             .add_systems(Update, step_session.in_set(EngineSet::Simulate))
             .add_systems(
                 Update,
-                (sync_parts, blend_moving, crate::between::start_glides).chain().in_set(EngineSet::Sync),
+                (
+                    crate::along::put_back,
+                    sync_parts,
+                    blend_moving,
+                    crate::along::go_along,
+                    crate::between::start_glides,
+                )
+                    .chain()
+                    .in_set(EngineSet::Sync),
             );
     }
 }
@@ -655,7 +664,11 @@ fn blend_moving(
         for (member, root) in physics.welded_to() {
             members.entry(root).or_default().push(member);
         }
-        let steered = engine.session.as_ref().and_then(|s| s.shown().character()).map(|c| c.root);
+        let session = engine.session.as_ref().map(|s| s.shown());
+        let steered = session.and_then(|s| s.character()).map(|c| c.root);
+        if let Some((s, root)) = session.zip(steered) {
+            members.entry(root).or_default().extend(&s.welds.along);
+        }
         for (&id, blend) in physics.blends() {
             // Moved since by something else (a script): drawn where it is.
             if tree.get_vec3(id, Property::Position) != Some(blend.after.0) {
@@ -692,6 +705,7 @@ fn blend_moving(
                     offset: pos - after,
                     rotation,
                     placed: pos,
+                    turns: true,
                 });
                 let translation = shown + turn * (pos - after);
                 let rotation = turn * rotation;
@@ -4644,8 +4658,11 @@ fn set_lens(projection: &mut Projection, lens: &Lens, view: &Camera, quality: Op
     }
 }
 
+/// The furthest a script moves a camera that it only shakes.
+const SHAKE: f32 = 1.5;
+
 #[allow(clippy::too_many_arguments)]
-fn follow_camera(
+pub(crate) fn follow_camera(
     engine: NonSend<EngineState>,
     time: Res<Time>,
     quality: Option<Res<GraphicsQuality>>,
@@ -4654,6 +4671,7 @@ fn follow_camera(
     entities: Res<PartEntities>,
     parts: Query<&Transform, Without<CameraRig>>,
     mut motion: ResMut<crate::between::Motion>,
+    mut told_by: Local<Option<Vec3>>,
 ) {
     let dt = time.delta_secs().min(0.1);
     let session = engine.session.as_ref().map(|s| s.shown());
@@ -4775,7 +4793,12 @@ fn follow_camera(
             }
         }
         if changed.is_some() {
-            motion.scripted_camera(camera_entity, drawn, &mut transform);
+            let own = followed
+                .as_ref()
+                .is_some_and(|f| session.and_then(|s| s.character()).is_some_and(|c| c.root == f.root));
+            let shaken = told.is_some_and(|(p, _)| to_bevy(p).distance(transform.translation) < SHAKE);
+            let by = told_by.filter(|_| own && shaken);
+            motion.scripted_camera(camera_entity, drawn, &mut transform, by);
         }
         if scripted {
             rig.told = None;
@@ -4808,6 +4831,7 @@ fn follow_camera(
         });
         let _ = tree.set_extra(cam, playlibre_script::names::CAMERA_FOCUS, focus);
         rig.told = Some((pos, orientation));
+        *told_by = root.map(|r| r.1);
     }
 }
 

@@ -61,11 +61,14 @@ pub(crate) struct Rider {
     pub rotation: Quat,
     /// Where it is.
     pub placed: Vec3,
+    /// Whether it turns with it too.
+    pub turns: bool,
 }
 
 impl Rider {
     pub fn at(&self, a: f32) -> (Vec3, Quat) {
         let (shown, turn) = self.blend.at(a);
+        let turn = if self.turns { turn } else { Quat::IDENTITY };
         (to_bevy(shown) + turn * self.offset, turn * self.rotation)
     }
 }
@@ -98,6 +101,11 @@ pub struct Motion {
     /// and where they were drawn.
     pub(crate) moved: Vec<(Entity, Transform)>,
     glides: HashMap<Entity, Glide>,
+    /// The own character's root this frame.
+    pub(crate) root: Option<crate::along::Root>,
+    camera_keeps: crate::along::Keeps,
+    /// The camera glides from the root rather than from the middle of the world.
+    camera_rides: Option<Blend>,
     camera_glide: Option<(Entity, Glide)>,
     camera_was: Option<(Entity, Glide)>,
     look: Option<Look>,
@@ -436,7 +444,9 @@ fn advance(world: &mut World, cursor: &MessageCursor<MouseMotion>, since: f32) -
             put(world, *entity, glide.at(along));
         }
         if let Some((camera, glide)) = &motion.camera_glide {
-            put(world, *camera, glide.at(along));
+            let (at, turn) = glide.at(along);
+            let root = motion.camera_rides.map_or(Vec3::ZERO, |b| to_bevy(b.at(a).0));
+            put(world, *camera, (root + at, turn));
         }
         if let Some(look) = &motion.look {
             let gone = look
@@ -520,10 +530,31 @@ pub(crate) fn start_glides(
 }
 
 impl Motion {
+    /// As in a game whose steps take their own thread.
+    #[cfg(test)]
+    pub(crate) fn pretend(&mut self, length: f32, gone: f32) {
+        (self.on, self.aside, self.length, self.gone) = (true, true, length, gone);
+    }
+
     pub(crate) fn note_move(&mut self, entity: Entity, from: Transform) {
         if self.on || !self.glides.is_empty() {
             self.moved.push((entity, from));
         }
+    }
+
+    /// Has the parts in `froms` glide from there.
+    pub(crate) fn start_from(&mut self, froms: &mut HashMap<Entity, (Vec3, Quat)>) {
+        for (entity, from) in &mut self.moved {
+            if let Some((at, turn)) = froms.remove(entity) {
+                (from.translation, from.rotation) = (at, turn);
+            }
+        }
+        if self.on || !self.glides.is_empty() {
+            self.moved.extend(froms.iter().map(|(entity, (at, turn))| {
+                (*entity, Transform::from_translation(*at).with_rotation(*turn))
+            }));
+        }
+        froms.clear();
     }
 
     /// Whether frames between are being drawn.
@@ -555,12 +586,55 @@ impl Motion {
         self.look = Some(Look { camera, root, translation: at.translation, rotation: at.rotation });
     }
 
-    /// A script put the camera at `at`; it was drawn at `from`.
-    pub(crate) fn scripted_camera(&mut self, camera: Entity, from: Transform, at: &mut Transform) {
+    /// A script put the camera at `at`; it was drawn at `from`. `by` is where
+    /// the root was when a camera following it was only shaken a little.
+    pub(crate) fn scripted_camera(
+        &mut self,
+        camera: Entity,
+        from: Transform,
+        at: &mut Transform,
+        by: Option<Vec3>,
+    ) {
         self.look = None;
         let mut from = from;
+        let rode = self.camera_rides.take().is_some();
+        let mut offset = None;
         if let Some((_, glide)) = self.camera_was.take() {
-            (from.translation, from.rotation) = glide.at(self.gone);
+            let (place, turn) = glide.at(self.gone);
+            from.rotation = turn;
+            if rode {
+                offset = Some(place);
+            } else {
+                from.translation = place;
+            }
+        }
+        if let Some(root) = self.root
+            && let kept = self.camera_keeps.look(root.seen, (at.translation, at.rotation), true)
+            && let Some(by) = by.or(kept.then_some(root.seen.0))
+        {
+            let to = at.translation - by;
+            at.translation = root.now.0 + to;
+            if let Some((blend, a)) = root.blend {
+                let shown = to_bevy(blend.at(a).0);
+                let start = offset.unwrap_or(from.translation - shown);
+                let mut goal = *at;
+                goal.translation = to;
+                at.translation = shown + to;
+                if self.on {
+                    if start.distance_squared(to) < JUMP * JUMP
+                        && from.rotation.angle_between(at.rotation) < 0.8
+                    {
+                        from.translation = start;
+                        at.translation = shown + start;
+                        at.rotation = from.rotation;
+                    } else {
+                        from = goal;
+                    }
+                    self.camera_rides = Some(blend);
+                    self.camera_glide = Some((camera, Glide { id: None, from, to: goal }));
+                }
+                return;
+            }
         }
         let near = from.translation.distance_squared(at.translation) < JUMP * JUMP
             && from.rotation.angle_between(at.rotation) < 0.8;
@@ -575,6 +649,9 @@ impl Motion {
     pub(crate) fn still_camera(&mut self) {
         self.look = None;
         self.camera_was = self.camera_glide.take();
+        if self.camera_was.is_none() {
+            self.camera_rides = None;
+        }
     }
 }
 
@@ -674,6 +751,7 @@ mod tests {
             offset: Vec3::Y,
             rotation: Quat::IDENTITY,
             placed: Vec3::new(2.0, 1.0, 0.0),
+            turns: true,
         };
         assert_eq!(rider.at(0.5).0, Vec3::new(1.0, 1.0, 0.0));
     }

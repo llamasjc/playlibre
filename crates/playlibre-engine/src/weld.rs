@@ -29,6 +29,8 @@ struct Carry {
     placed: (Vec3, Vec3),
     /// Where the root was when it was placed.
     root_at: Option<(Vec3, Vec3)>,
+    /// How the host last said it sits on its root, on a joined computer.
+    told: Option<CFrame>,
 }
 
 impl Carry {
@@ -36,7 +38,25 @@ impl Carry {
     fn new(root: InstanceId, root_pose: (Vec3, Vec3), now: (Vec3, Vec3)) -> Self {
         let offset = cframe(root_pose).inverse() * cframe(now);
         let turn = crate::physics::orientation_quat(offset.rot.to_orientation());
-        Carry { root, offset, turn, placed: now, root_at: None }
+        Carry { root, offset, turn, placed: now, root_at: None, told: None }
+    }
+
+    /// Takes the host's word on where it sits, when that is new.
+    fn hear(&mut self, said: CFrame) {
+        let differs = |old: &CFrame| {
+            let by = old.inverse() * said;
+            let turned = by.rot.to_orientation();
+            by.pos.length() > 0.05 || turned.x.abs().max(turned.y.abs()).max(turned.z.abs()) > 2.0
+        };
+        if self.told.as_ref().is_some_and(|old| !differs(old)) {
+            return;
+        }
+        self.told = Some(said);
+        if differs(&self.offset) {
+            self.offset = said;
+            self.turn = crate::physics::orientation_quat(said.rot.to_orientation());
+            self.root_at = None;
+        }
     }
 }
 
@@ -49,7 +69,12 @@ pub struct Welds {
     inside: Option<(InstanceId, Joints)>,
     known: Option<Known>,
     roots_changed: bool,
+    /// Parts outside our own character's model that it carries, on a joined computer.
+    pub(crate) along: Vec<InstanceId>,
 }
+
+/// A part's place as the host said it, and the step it was there.
+pub(crate) type Heard = (u64, (Vec3, Vec3));
 
 /// The assemblies `carried` was worked out from, kept while they hold.
 #[derive(Debug)]
@@ -650,9 +675,15 @@ impl Welds {
     }
 
     /// On a joined computer: puts what is welded to our own character on it.
-    pub fn carry_within(&mut self, tree: &mut InstanceTree, model: InstanceId) {
+    pub(crate) fn carry_within(
+        &mut self,
+        tree: &mut InstanceTree,
+        model: InstanceId,
+        heard: &dyn Fn(InstanceId) -> Option<Heard>,
+    ) {
         let inside = |p: InstanceId| tree.is_descendant_of(p, model).unwrap_or(false);
         let mut carried = HashMap::new();
+        let mut along = Vec::new();
         let kept = self.joints.as_mut().is_some_and(|j| j.holds(tree));
         let groups: Vec<Vec<InstanceId>> = match &self.joints {
             Some(joints) if kept => {
@@ -665,23 +696,36 @@ impl Welds {
             _ => assemblies(tree),
         };
         for parts in &groups {
-            let root = root_of(tree, parts);
+            let (ours, others): (Vec<_>, Vec<_>) = parts.iter().partition(|p| inside(**p));
+            if ours.is_empty() {
+                continue;
+            }
+            let free = !others.iter().any(|p| {
+                tree.get_bool(*p, Property::Anchored) == Some(true) || crate::net::in_body(tree, *p)
+            });
+            let root = if free { root_of(tree, &ours) } else { root_of(tree, parts) };
             if !inside(root) {
                 continue;
             }
             let Some(root_pose) = pose(tree, root) else { continue };
-            for &part in parts {
-                if part == root || !inside(part) {
-                    continue;
-                }
+            let root_heard = heard(root);
+            let others = others.into_iter().filter(|_| free);
+            for part in ours.into_iter().filter(|p| *p != root).chain(others.clone()) {
                 let Some(now) = pose(tree, part) else { continue };
-                let carry = match self.carried.get(&part) {
-                    Some(c) if c.root == root && c.placed == now => *c,
-                    _ => Carry::new(root, root_pose, now),
+                let mut carry = match self.carried.get(&part).filter(|c| c.root == root) {
+                    Some(c) if c.placed == now => *c,
+                    was => Carry { told: was.and_then(|c| c.told), ..Carry::new(root, root_pose, now) },
                 };
+                if let (Some((step, root)), Some((same, part))) = (root_heard, heard(part))
+                    && step == same
+                {
+                    carry.hear(cframe(root).inverse() * cframe(part));
+                }
                 carried.insert(part, carry);
             }
+            along.extend(others);
         }
+        self.along = along;
         self.carried = carried;
         self.roots_changed = true;
         self.known = None;

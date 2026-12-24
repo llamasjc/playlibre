@@ -1442,6 +1442,10 @@ pub(crate) struct Joined {
     owning: bool,
     /// Our character's model, here.
     own_model: Option<InstanceId>,
+    /// What our character carries outside its model, and where the host last
+    /// had those parts and the body's own.
+    along: HashSet<InstanceId>,
+    heard: HashMap<InstanceId, crate::weld::Heard>,
     /// The latest of the host's teleports of our character we have taken.
     teleports: u64,
     /// The host's recent moves of each part that moves, drawn a little
@@ -3113,11 +3117,8 @@ impl Joined {
                 let _ = tree.set_name(id, name);
             }
             // While we move our character, its parts are where we say.
-            let ours = self.owned.contains(&host)
-                || self.owning
-                    && self
-                        .own_model
-                        .is_some_and(|m| id == m || tree.is_descendant_of(id, m).unwrap_or(false));
+            let carried = self.carries(tree, id);
+            let ours = carried || self.owned.contains(&host);
             // A newer move already came by datagram: this one is out of date.
             let moves = op.moves();
             let stale = moves && self.motion_at.get(&id).is_some_and(|at| *at > self.stream_step);
@@ -3126,6 +3127,12 @@ impl Joined {
             }
             if ours || stale {
                 Self::fields(tree, id, op, true, &mut links);
+                if carried && !stale && moves {
+                    let was = self.heard.get(&id).map(|h| h.1).or_else(|| tree.pose(id)).unwrap_or_default();
+                    let at = op.vec3(Property::Position).unwrap_or(was.0);
+                    let turn = op.vec3(Property::Orientation).unwrap_or(was.1);
+                    self.heard.insert(id, (self.stream_step, (at, turn)));
+                }
             } else {
                 let at = op.moves().then(|| {
                     Some((tree.get_vec3(id, Property::Position)?, tree.get_vec3(id, Property::Orientation)?))
@@ -3315,10 +3322,13 @@ impl Joined {
         if !v.iter().all(|v| v.is_finite()) || self.motion_at.get(&id).is_some_and(|at| *at >= step) {
             return;
         }
-        let ours = self.owned.contains(&bits)
-            || self.owning
-                && self.own_model.is_some_and(|m| id == m || tree.is_descendant_of(id, m).unwrap_or(false));
-        if ours {
+        if self.carries(tree, id) {
+            let at = (Vec3::new(v[0], v[1], v[2]), Vec3::new(v[3], v[4], v[5]));
+            self.motion_at.insert(id, step);
+            self.heard.insert(id, (step, at));
+            return;
+        }
+        if self.owned.contains(&bits) {
             return;
         }
         let Some((from, turn)) = tree.pose(id) else {
@@ -3371,6 +3381,33 @@ impl Joined {
                 let _ = tree.set(id, Property::Orientation, PropertyValue::Vec3(Vec3::new(v[3], v[4], v[5])));
                 physics.set_velocity(id, Vec3::new(v[6], v[7], v[8]));
                 physics.set_angular_velocity(id, Vec3::new(v[9], v[10], v[11]));
+            }
+        }
+    }
+
+    /// Whether `id` is our own character's, or goes along with it, while we move it.
+    fn carries(&self, tree: &InstanceTree, id: InstanceId) -> bool {
+        self.owning
+            && (self.along.contains(&id)
+                || self.own_model.is_some_and(|m| id == m || tree.is_descendant_of(id, m).unwrap_or(false)))
+    }
+
+    /// Our character carries the parts in `now` from here on; the others go
+    /// back to where the host has them.
+    fn take_along(&mut self, tree: &mut InstanceTree, now: &[InstanceId]) {
+        if self.along.len() == now.len() && now.iter().all(|id| self.along.contains(id)) {
+            return;
+        }
+        let was = std::mem::replace(&mut self.along, now.iter().copied().collect());
+        for id in now {
+            self.glide.remove(id);
+        }
+        for id in was {
+            if !self.along.contains(&id)
+                && let (Some((_, to)), Some(from)) = (self.heard.remove(&id), tree.pose(id))
+            {
+                let stamp = self.stamp(self.timeline.newest());
+                self.glide_to(tree, id, from, to, stamp);
             }
         }
     }
@@ -3532,7 +3569,7 @@ impl Joined {
 }
 
 /// Whether `id` is in a model with a humanoid.
-fn in_body(tree: &InstanceTree, id: InstanceId) -> bool {
+pub(crate) fn in_body(tree: &InstanceTree, id: InstanceId) -> bool {
     let mut up = tree.parent(id).ok().flatten();
     while let Some(model) = up.filter(|m| tree.class(*m).is_ok_and(|c| c.is_a(ClassKind::Model))) {
         if tree.find_first_child_of_class(model, ClassKind::Humanoid).ok().flatten().is_some() {
@@ -3905,6 +3942,8 @@ impl PlaySession {
             reported: false,
             owning: false,
             own_model: None,
+            along: HashSet::new(),
+            heard: HashMap::new(),
             teleports: 0,
             glide: HashMap::new(),
             timeline: crate::smooth::Timeline::default(),
@@ -4012,6 +4051,8 @@ impl PlaySession {
             joined.started.remove(id);
             joined.glide.remove(id);
             joined.motion_at.remove(id);
+            joined.along.remove(id);
+            joined.heard.remove(id);
         }
     }
 
@@ -5344,6 +5385,7 @@ impl PlaySession {
 
         self.adopt_player(&mut joined);
         joined.glide(&mut tree.borrow_mut());
+        let before_scripts = self.touched_now();
 
         let at = Instant::now();
         let mut changes = std::mem::take(&mut self.changes);
@@ -5366,6 +5408,7 @@ impl PlaySession {
         let at = Instant::now();
         self.settle_changes();
         self.camera_moved = self.runtime.take_camera_set();
+        self.note_scripted(before_scripts);
         change_events += at.elapsed().as_secs_f64();
         let (held, on_heads, _) =
             self.welds.pose_joints(&mut tree.borrow_mut(), dt, &|id| !joined.back.contains_key(&id));
@@ -5926,6 +5969,7 @@ impl PlaySession {
             .filter(|model| *model != c.model)
             .flat_map(|model| t.descendants_of_class(model, ClassKind::Part))
             .map(|part| (c.root, part))
+            .chain(joined.along.iter().map(|part| (c.root, *part)))
             .collect();
         self.physics.set_assemblies(others, theirs);
     }
@@ -5942,6 +5986,8 @@ impl PlaySession {
         let requests = self.runtime.take_move_requests();
         let Some(c) = self.avatars[index].character else {
             joined.owning = false;
+            self.welds.along.clear();
+            joined.take_along(&mut tree.borrow_mut(), &[]);
             return;
         };
         joined.own_model = Some(c.model);
@@ -5994,9 +6040,12 @@ impl PlaySession {
         self.pose_character(index, input, dt);
         self.welds.pose_joints_within(&mut tree.borrow_mut(), c.model, &|id| !joined.back.contains_key(&id));
         if !joined.owning {
+            self.welds.along.clear();
+            joined.take_along(&mut tree.borrow_mut(), &[]);
             return;
         }
-        self.welds.carry_within(&mut tree.borrow_mut(), c.model);
+        self.welds.carry_within(&mut tree.borrow_mut(), c.model, &|id| joined.heard.get(&id).copied());
+        joined.take_along(&mut tree.borrow_mut(), &self.welds.along);
         let (Some(model), Some(pos)) =
             (joined.back.get(&c.model).copied(), tree.borrow().get_vec3(c.root, Property::Position))
         else {
