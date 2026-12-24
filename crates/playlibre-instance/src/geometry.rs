@@ -392,298 +392,6 @@ fn ray_cylinder(half_len: f32, radius: f32, o: Vec3, d: Vec3) -> Option<(f32, Ve
     best
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::PropertyValue;
-
-    fn part(
-        tree: &mut InstanceTree,
-        pos: Vec3,
-        size: Vec3,
-        shape: PartShape,
-        orientation: Vec3,
-    ) -> InstanceId {
-        let id = tree.create(ClassKind::Part, "P").unwrap();
-        tree.set_parent(id, Some(tree.workspace())).unwrap();
-        tree.set(id, Property::Position, PropertyValue::Vec3(pos)).unwrap();
-        tree.set(id, Property::Size, PropertyValue::Vec3(size)).unwrap();
-        tree.set(id, Property::Shape, PropertyValue::Enum(EnumValue::Shape(shape))).unwrap();
-        tree.set(id, Property::Orientation, PropertyValue::Vec3(orientation)).unwrap();
-        id
-    }
-
-    fn near(a: Vec3, b: Vec3) -> bool {
-        (a - b).length() < 1e-3
-    }
-
-    #[test]
-    fn blocked_agrees_with_raycast() {
-        let mut tree = InstanceTree::new();
-        let ws = tree.workspace();
-        let mut parts = Vec::new();
-        for i in 0..60 {
-            let p = tree.create(ClassKind::Part, "Part").unwrap();
-            let at =
-                Vec3::new((i * 37 % 80) as f32 - 40.0, (i * 11 % 30) as f32, (i * 53 % 90) as f32 - 45.0);
-            tree.set(p, Property::Position, PropertyValue::Vec3(at)).unwrap();
-            tree.set(p, Property::Size, PropertyValue::Vec3(Vec3::new(3.0, 5.0, 2.0))).unwrap();
-            tree.set_parent(p, Some(ws)).unwrap();
-            parts.push(p);
-        }
-        let eye = Vec3::new(1.0, 12.0, 2.0);
-        let mut both = [0, 0];
-        for i in 0..400 {
-            let turn = i as f32 * 0.7;
-            let way = Vec3::new(turn.cos() * 40.0, (i % 41) as f32 - 20.0, turn.sin() * 40.0);
-            let keep = |p| p != parts[i % parts.len()];
-            let hit = raycast(&tree, eye, way, keep).is_some();
-            assert_eq!(blocked(&tree, eye, way, keep), hit);
-            both[usize::from(hit)] += 1;
-        }
-        assert!(both.iter().all(|n| *n > 20), "{both:?}");
-    }
-
-    #[test]
-    fn big_anchored_parts_out_of_reach_are_left_out() {
-        let mut tree = InstanceTree::new();
-        let ws = tree.workspace();
-        let mut part = |at: Vec3, anchored: bool| {
-            let part = tree.create(ClassKind::Part, "Floor").unwrap();
-            tree.set(part, Property::Size, PropertyValue::Vec3(Vec3::new(400.0, 1.0, 400.0))).unwrap();
-            tree.set(part, Property::Position, PropertyValue::Vec3(at)).unwrap();
-            tree.set(part, Property::Anchored, PropertyValue::Bool(anchored)).unwrap();
-            tree.set_parent(part, Some(ws)).unwrap();
-            part
-        };
-        let here = part(Vec3::new(150.0, 0.0, 0.0), true);
-        let away = part(Vec3::new(900.0, 0.0, 0.0), true);
-        let loose = part(Vec3::new(900.0, 50.0, 0.0), false);
-        let mut index = PartIndex::new();
-        index.refresh(&tree);
-        let boxes = [(Vec3::new(-5.0, 0.0, -5.0), Vec3::new(5.0, 8.0, 5.0))];
-        assert_eq!(index.near_boxes(&boxes), [here, away, loose]);
-        assert_eq!(index.near_boxes_of(&boxes, Some(&boxes)), [here, loose]);
-        // It is found again once it comes near.
-        tree.set(away, Property::Position, PropertyValue::Vec3(Vec3::ZERO)).unwrap();
-        index.refresh(&tree);
-        assert_eq!(index.near_boxes_of(&boxes, Some(&boxes)), [here, away, loose]);
-    }
-
-    #[test]
-    fn an_index_kept_up_answers_as_a_new_one_does() {
-        let mut tree = InstanceTree::new();
-        let ws = tree.workspace();
-        let mut seed = 7u64;
-        let mut next = move |n: u64| {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (seed >> 33) % n
-        };
-        let model = tree.create(ClassKind::Model, "Model").unwrap();
-        tree.set_parent(model, Some(ws)).unwrap();
-        let mut parts: Vec<InstanceId> = Vec::new();
-        let mut index = PartIndex::new();
-        for round in 0..400 {
-            for _ in 0..12 {
-                let at = [next(180), next(18), next(180)].map(|n| n as f32 * 0.7 - 60.0);
-                let at = PropertyValue::Vec3(Vec3::new(at[0], at[1] + 60.0, at[2]));
-                let what = next(12);
-                if what < 3 || parts.is_empty() {
-                    let part = tree.create(ClassKind::Part, "Part").unwrap();
-                    tree.set(part, Property::Position, at).unwrap();
-                    tree.set_parent(part, Some(if next(2) == 0 { ws } else { model })).unwrap();
-                    parts.push(part);
-                    continue;
-                }
-                let pick = next(parts.len() as u64) as usize;
-                let part = parts[pick];
-                match what {
-                    3 => {
-                        let side = [0.2, 3.0, 40.0, 900.0][next(4) as usize];
-                        let size = PropertyValue::Vec3(Vec3::new(side, 1.0, side));
-                        tree.set(part, Property::Size, size).unwrap();
-                    }
-                    4 => tree.set(part, Property::Anchored, PropertyValue::Bool(next(2) == 0)).unwrap(),
-                    5 => tree.set_parent(part, [None, Some(ws), Some(model)][next(3) as usize]).unwrap(),
-                    6 => {
-                        tree.destroy(part).unwrap();
-                        parts.swap_remove(pick);
-                        if next(2) == 0 {
-                            // (Its place in the tree goes to the next one made.)
-                            index.refresh(&tree);
-                            tree.purge(&[part]);
-                        }
-                    }
-                    _ => tree.set(part, Property::Position, at).unwrap(),
-                }
-            }
-            match round % 40 {
-                20 => tree.set_parent(model, None).unwrap(),
-                30 => tree.set_parent(model, Some(ws)).unwrap(),
-                _ => {}
-            }
-            index.refresh(&tree);
-            let mut anew = PartIndex::new();
-            anew.refresh(&tree);
-            assert_eq!(index.len(), anew.len(), "round {round}");
-            let loose = |index: &PartIndex| index.loose().collect::<std::collections::BTreeSet<_>>();
-            assert_eq!(loose(&index), loose(&anew), "round {round}");
-            for corner in [-60.0, -20.0, 0.0, 25.0] {
-                let lo = Vec3::new(corner, 0.0, corner);
-                let hi = lo + Vec3::new(12.0, 9.0, 12.0);
-                let (kept, fresh) = (index.near_box(lo, hi), anew.near_box(lo, hi));
-                assert!(fresh.iter().all(|p| kept.contains(p)), "round {round}: a part went missing");
-                assert!(kept.iter().all(|p| anew.contains(*p)), "round {round}: a part was left behind");
-            }
-        }
-    }
-
-    #[test]
-    fn the_part_index_finds_what_a_full_search_finds_as_parts_move() {
-        let mut tree = InstanceTree::new();
-        let mut parts = Vec::new();
-        for i in 0..400 {
-            let f = i as f32;
-            let pos = Vec3::new((f * 37.0) % 300.0 - 150.0, (f * 13.0) % 60.0, (f * 71.0) % 300.0 - 150.0);
-            let size = Vec3::new(1.0 + f % 7.0, 1.0 + f % 3.0, 2.0 + f % 5.0);
-            parts.push(part(&mut tree, pos, size, PartShape::Block, Vec3::new(0.0, f % 90.0, 0.0)));
-        }
-        let floor = part(
-            &mut tree,
-            Vec3::new(0.0, -5.0, 0.0),
-            Vec3::new(5000.0, 2.0, 5000.0),
-            PartShape::Block,
-            Vec3::ZERO,
-        );
-        // Big turned ones, which the index keeps apart from the grid.
-        for i in 0..40 {
-            let f = i as f32;
-            let pos = Vec3::new((f * 97.0) % 600.0 - 300.0, (f * 11.0) % 70.0, (f * 53.0) % 600.0 - 300.0);
-            let turn = Vec3::new(f * 9.0, f * 31.0, f * 5.0);
-            parts.push(part(&mut tree, pos, Vec3::new(150.0 + f, 3.0, 40.0), PartShape::Block, turn));
-        }
-        let mut index = PartIndex::new();
-        let check = |tree: &InstanceTree, index: &mut PartIndex| {
-            index.refresh(tree);
-            for i in 0..200 {
-                let f = i as f32;
-                let origin = Vec3::new((f * 17.0) % 320.0 - 160.0, 80.0, (f * 29.0) % 320.0 - 160.0);
-                let dir = Vec3::new((f * 0.37).sin() * 40.0, -100.0, (f * 0.53).cos() * 40.0);
-                let full = raycast(tree, origin, dir, |_| true).map(|h| h.part);
-                let fast = raycast_indexed(tree, index, origin, dir, |_| true).map(|h| h.part);
-                assert_eq!(full, fast, "ray {i}");
-                // Some parts left out, by the quick check or the slow one.
-                let odd = |p: InstanceId| !p.to_bits().is_multiple_of(3);
-                let dull = |p: InstanceId| !p.to_bits().is_multiple_of(5);
-                assert_eq!(
-                    raycast_indexed(tree, index, origin, dir, |p| odd(p) && dull(p)),
-                    raycast_filtered(tree, index, origin, dir, odd, dull),
-                    "ray {i} with parts left out"
-                );
-                // Every part tried against the ray, with no short cuts.
-                let unit = dir / dir.length();
-                let slow = tree
-                    .descendants_of_class(tree.workspace(), ClassKind::Part)
-                    .into_iter()
-                    .filter_map(|p| {
-                        let get = |prop| tree.get_vec3(p, prop).unwrap();
-                        let rot = Rotation::from_orientation(get(Property::Orientation));
-                        let inv = rot.transpose();
-                        let from = inv.apply(origin - get(Property::Position));
-                        let half = get(Property::Size) / 2.0;
-                        let (t, _) = ray_shape(PartShape::Block, half, from, inv.apply(unit))?;
-                        (t <= dir.length()).then_some((t, p))
-                    })
-                    .min_by(|a, b| a.0.total_cmp(&b.0));
-                assert_eq!(slow.map(|s| s.1), fast, "ray {i} against every part");
-                let region = Region::Ball { center: origin - Vec3::new(0.0, 60.0, 0.0), radius: 20.0 };
-                let mut a = parts_in(tree, region, usize::MAX, |_| true);
-                let mut b = parts_in_indexed(tree, index, region, usize::MAX, |_| true);
-                a.sort_by_key(|p| p.to_bits());
-                b.sort_by_key(|p| p.to_bits());
-                assert_eq!(a, b, "region {i}");
-            }
-        };
-        check(&tree, &mut index);
-        // Move half the parts, destroy some, and add a model of new ones.
-        for (i, p) in parts.iter().enumerate().step_by(2) {
-            let f = i as f32;
-            tree.set(
-                *p,
-                Property::Position,
-                PropertyValue::Vec3(Vec3::new(f % 200.0 - 100.0, 5.0, (f * 3.0) % 200.0 - 100.0)),
-            )
-            .unwrap();
-        }
-        for p in parts.iter().skip(1).step_by(5) {
-            tree.destroy(*p).unwrap();
-        }
-        let model = tree.create(ClassKind::Model, "M").unwrap();
-        for i in 0..20 {
-            let p = tree.create(ClassKind::Part, "Q").unwrap();
-            tree.set(p, Property::Position, PropertyValue::Vec3(Vec3::new(i as f32 * 9.0 - 90.0, 10.0, 0.0)))
-                .unwrap();
-            tree.set(p, Property::Size, PropertyValue::Vec3(Vec3::new(4.0, 4.0, 4.0))).unwrap();
-            tree.set_parent(p, Some(model)).unwrap();
-        }
-        tree.set_parent(model, Some(tree.workspace())).unwrap();
-        check(&tree, &mut index);
-        tree.set_parent(model, None).unwrap();
-        tree.destroy(floor).unwrap();
-        check(&tree, &mut index);
-    }
-
-    #[test]
-    fn rays_hit_each_shape_with_the_right_normal() {
-        let mut tree = InstanceTree::new();
-        let floor = part(&mut tree, Vec3::ZERO, Vec3::new(10.0, 2.0, 10.0), PartShape::Block, Vec3::ZERO);
-        let down = Vec3::new(0.0, -50.0, 0.0);
-        let hit = raycast(&tree, Vec3::new(1.0, 10.0, 1.0), down, |_| true).unwrap();
-        assert_eq!(hit.part, floor);
-        assert!(near(hit.position, Vec3::new(1.0, 1.0, 1.0)), "{hit:?}");
-        assert!(near(hit.normal, Vec3::new(0.0, 1.0, 0.0)));
-        assert!((hit.distance - 9.0).abs() < 1e-4);
-        // Too short to reach, or filtered out.
-        assert!(raycast(&tree, Vec3::new(1.0, 10.0, 1.0), Vec3::new(0.0, -5.0, 0.0), |_| true).is_none());
-        assert!(raycast(&tree, Vec3::new(1.0, 10.0, 1.0), down, |p| p != floor).is_none());
-        // Starting inside a part doesn't hit it.
-        assert!(raycast(&tree, Vec3::ZERO, down, |_| true).is_none());
-
-        let ball =
-            part(&mut tree, Vec3::new(20.0, 0.0, 0.0), Vec3::new(4.0, 4.0, 4.0), PartShape::Ball, Vec3::ZERO);
-        let hit = raycast(&tree, Vec3::new(20.0, 0.0, 10.0), Vec3::new(0.0, 0.0, -20.0), |_| true).unwrap();
-        assert_eq!(hit.part, ball);
-        assert!(near(hit.position, Vec3::new(20.0, 0.0, 2.0)) && near(hit.normal, Vec3::new(0.0, 0.0, 1.0)));
-
-        // A wedge: the slope faces up and towards -Z.
-        let wedge = part(
-            &mut tree,
-            Vec3::new(40.0, 0.0, 0.0),
-            Vec3::new(2.0, 2.0, 2.0),
-            PartShape::Wedge,
-            Vec3::ZERO,
-        );
-        let hit = raycast(&tree, Vec3::new(40.0, 5.0, 0.0), down, |_| true).unwrap();
-        assert_eq!(hit.part, wedge);
-        assert!(near(hit.position, Vec3::new(40.0, 0.0, 0.0)), "{hit:?}");
-        let s = std::f32::consts::FRAC_1_SQRT_2;
-        assert!(near(hit.normal, Vec3::new(0.0, s, -s)), "{hit:?}");
-
-        // A cylinder along X, turned to stand upright.
-        let cyl = part(
-            &mut tree,
-            Vec3::new(60.0, 0.0, 0.0),
-            Vec3::new(4.0, 2.0, 2.0),
-            PartShape::Cylinder,
-            Vec3::new(0.0, 0.0, 90.0),
-        );
-        let hit = raycast(&tree, Vec3::new(60.0, 10.0, 0.0), down, |_| true).unwrap();
-        assert_eq!(hit.part, cyl);
-        assert!(near(hit.position, Vec3::new(60.0, 2.0, 0.0)), "{hit:?}");
-        assert!(near(hit.normal, Vec3::new(0.0, 1.0, 0.0)), "{hit:?}");
-    }
-}
-
 /// Where the workspace's parts are, in a grid of cells, so a ray or a box
 /// only looks at the parts near it instead of every part in a big world.
 /// It catches up with the tree's moved log each time it is used.
@@ -1583,4 +1291,296 @@ pub fn parts_in_indexed(
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PropertyValue;
+
+    fn part(
+        tree: &mut InstanceTree,
+        pos: Vec3,
+        size: Vec3,
+        shape: PartShape,
+        orientation: Vec3,
+    ) -> InstanceId {
+        let id = tree.create(ClassKind::Part, "P").unwrap();
+        tree.set_parent(id, Some(tree.workspace())).unwrap();
+        tree.set(id, Property::Position, PropertyValue::Vec3(pos)).unwrap();
+        tree.set(id, Property::Size, PropertyValue::Vec3(size)).unwrap();
+        tree.set(id, Property::Shape, PropertyValue::Enum(EnumValue::Shape(shape))).unwrap();
+        tree.set(id, Property::Orientation, PropertyValue::Vec3(orientation)).unwrap();
+        id
+    }
+
+    fn near(a: Vec3, b: Vec3) -> bool {
+        (a - b).length() < 1e-3
+    }
+
+    #[test]
+    fn blocked_agrees_with_raycast() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let mut parts = Vec::new();
+        for i in 0..60 {
+            let p = tree.create(ClassKind::Part, "Part").unwrap();
+            let at =
+                Vec3::new((i * 37 % 80) as f32 - 40.0, (i * 11 % 30) as f32, (i * 53 % 90) as f32 - 45.0);
+            tree.set(p, Property::Position, PropertyValue::Vec3(at)).unwrap();
+            tree.set(p, Property::Size, PropertyValue::Vec3(Vec3::new(3.0, 5.0, 2.0))).unwrap();
+            tree.set_parent(p, Some(ws)).unwrap();
+            parts.push(p);
+        }
+        let eye = Vec3::new(1.0, 12.0, 2.0);
+        let mut both = [0, 0];
+        for i in 0..400 {
+            let turn = i as f32 * 0.7;
+            let way = Vec3::new(turn.cos() * 40.0, (i % 41) as f32 - 20.0, turn.sin() * 40.0);
+            let keep = |p| p != parts[i % parts.len()];
+            let hit = raycast(&tree, eye, way, keep).is_some();
+            assert_eq!(blocked(&tree, eye, way, keep), hit);
+            both[usize::from(hit)] += 1;
+        }
+        assert!(both.iter().all(|n| *n > 20), "{both:?}");
+    }
+
+    #[test]
+    fn big_anchored_parts_out_of_reach_are_left_out() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let mut part = |at: Vec3, anchored: bool| {
+            let part = tree.create(ClassKind::Part, "Floor").unwrap();
+            tree.set(part, Property::Size, PropertyValue::Vec3(Vec3::new(400.0, 1.0, 400.0))).unwrap();
+            tree.set(part, Property::Position, PropertyValue::Vec3(at)).unwrap();
+            tree.set(part, Property::Anchored, PropertyValue::Bool(anchored)).unwrap();
+            tree.set_parent(part, Some(ws)).unwrap();
+            part
+        };
+        let here = part(Vec3::new(150.0, 0.0, 0.0), true);
+        let away = part(Vec3::new(900.0, 0.0, 0.0), true);
+        let loose = part(Vec3::new(900.0, 50.0, 0.0), false);
+        let mut index = PartIndex::new();
+        index.refresh(&tree);
+        let boxes = [(Vec3::new(-5.0, 0.0, -5.0), Vec3::new(5.0, 8.0, 5.0))];
+        assert_eq!(index.near_boxes(&boxes), [here, away, loose]);
+        assert_eq!(index.near_boxes_of(&boxes, Some(&boxes)), [here, loose]);
+        // It is found again once it comes near.
+        tree.set(away, Property::Position, PropertyValue::Vec3(Vec3::ZERO)).unwrap();
+        index.refresh(&tree);
+        assert_eq!(index.near_boxes_of(&boxes, Some(&boxes)), [here, away, loose]);
+    }
+
+    #[test]
+    fn an_index_kept_up_answers_as_a_new_one_does() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let mut seed = 7u64;
+        let mut next = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let model = tree.create(ClassKind::Model, "Model").unwrap();
+        tree.set_parent(model, Some(ws)).unwrap();
+        let mut parts: Vec<InstanceId> = Vec::new();
+        let mut index = PartIndex::new();
+        for round in 0..400 {
+            for _ in 0..12 {
+                let at = [next(180), next(18), next(180)].map(|n| n as f32 * 0.7 - 60.0);
+                let at = PropertyValue::Vec3(Vec3::new(at[0], at[1] + 60.0, at[2]));
+                let what = next(12);
+                if what < 3 || parts.is_empty() {
+                    let part = tree.create(ClassKind::Part, "Part").unwrap();
+                    tree.set(part, Property::Position, at).unwrap();
+                    tree.set_parent(part, Some(if next(2) == 0 { ws } else { model })).unwrap();
+                    parts.push(part);
+                    continue;
+                }
+                let pick = next(parts.len() as u64) as usize;
+                let part = parts[pick];
+                match what {
+                    3 => {
+                        let side = [0.2, 3.0, 40.0, 900.0][next(4) as usize];
+                        let size = PropertyValue::Vec3(Vec3::new(side, 1.0, side));
+                        tree.set(part, Property::Size, size).unwrap();
+                    }
+                    4 => tree.set(part, Property::Anchored, PropertyValue::Bool(next(2) == 0)).unwrap(),
+                    5 => tree.set_parent(part, [None, Some(ws), Some(model)][next(3) as usize]).unwrap(),
+                    6 => {
+                        tree.destroy(part).unwrap();
+                        parts.swap_remove(pick);
+                        if next(2) == 0 {
+                            // (Its place in the tree goes to the next one made.)
+                            index.refresh(&tree);
+                            tree.purge(&[part]);
+                        }
+                    }
+                    _ => tree.set(part, Property::Position, at).unwrap(),
+                }
+            }
+            match round % 40 {
+                20 => tree.set_parent(model, None).unwrap(),
+                30 => tree.set_parent(model, Some(ws)).unwrap(),
+                _ => {}
+            }
+            index.refresh(&tree);
+            let mut anew = PartIndex::new();
+            anew.refresh(&tree);
+            assert_eq!(index.len(), anew.len(), "round {round}");
+            let loose = |index: &PartIndex| index.loose().collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(loose(&index), loose(&anew), "round {round}");
+            for corner in [-60.0, -20.0, 0.0, 25.0] {
+                let lo = Vec3::new(corner, 0.0, corner);
+                let hi = lo + Vec3::new(12.0, 9.0, 12.0);
+                let (kept, fresh) = (index.near_box(lo, hi), anew.near_box(lo, hi));
+                assert!(fresh.iter().all(|p| kept.contains(p)), "round {round}: a part went missing");
+                assert!(kept.iter().all(|p| anew.contains(*p)), "round {round}: a part was left behind");
+            }
+        }
+    }
+
+    #[test]
+    fn the_part_index_finds_what_a_full_search_finds_as_parts_move() {
+        let mut tree = InstanceTree::new();
+        let mut parts = Vec::new();
+        for i in 0..400 {
+            let f = i as f32;
+            let pos = Vec3::new((f * 37.0) % 300.0 - 150.0, (f * 13.0) % 60.0, (f * 71.0) % 300.0 - 150.0);
+            let size = Vec3::new(1.0 + f % 7.0, 1.0 + f % 3.0, 2.0 + f % 5.0);
+            parts.push(part(&mut tree, pos, size, PartShape::Block, Vec3::new(0.0, f % 90.0, 0.0)));
+        }
+        let floor = part(
+            &mut tree,
+            Vec3::new(0.0, -5.0, 0.0),
+            Vec3::new(5000.0, 2.0, 5000.0),
+            PartShape::Block,
+            Vec3::ZERO,
+        );
+        // Big turned ones, which the index keeps apart from the grid.
+        for i in 0..40 {
+            let f = i as f32;
+            let pos = Vec3::new((f * 97.0) % 600.0 - 300.0, (f * 11.0) % 70.0, (f * 53.0) % 600.0 - 300.0);
+            let turn = Vec3::new(f * 9.0, f * 31.0, f * 5.0);
+            parts.push(part(&mut tree, pos, Vec3::new(150.0 + f, 3.0, 40.0), PartShape::Block, turn));
+        }
+        let mut index = PartIndex::new();
+        let check = |tree: &InstanceTree, index: &mut PartIndex| {
+            index.refresh(tree);
+            for i in 0..200 {
+                let f = i as f32;
+                let origin = Vec3::new((f * 17.0) % 320.0 - 160.0, 80.0, (f * 29.0) % 320.0 - 160.0);
+                let dir = Vec3::new((f * 0.37).sin() * 40.0, -100.0, (f * 0.53).cos() * 40.0);
+                let full = raycast(tree, origin, dir, |_| true).map(|h| h.part);
+                let fast = raycast_indexed(tree, index, origin, dir, |_| true).map(|h| h.part);
+                assert_eq!(full, fast, "ray {i}");
+                // Some parts left out, by the quick check or the slow one.
+                let odd = |p: InstanceId| !p.to_bits().is_multiple_of(3);
+                let dull = |p: InstanceId| !p.to_bits().is_multiple_of(5);
+                assert_eq!(
+                    raycast_indexed(tree, index, origin, dir, |p| odd(p) && dull(p)),
+                    raycast_filtered(tree, index, origin, dir, odd, dull),
+                    "ray {i} with parts left out"
+                );
+                // Every part tried against the ray, with no short cuts.
+                let unit = dir / dir.length();
+                let slow = tree
+                    .descendants_of_class(tree.workspace(), ClassKind::Part)
+                    .into_iter()
+                    .filter_map(|p| {
+                        let get = |prop| tree.get_vec3(p, prop).unwrap();
+                        let rot = Rotation::from_orientation(get(Property::Orientation));
+                        let inv = rot.transpose();
+                        let from = inv.apply(origin - get(Property::Position));
+                        let half = get(Property::Size) / 2.0;
+                        let (t, _) = ray_shape(PartShape::Block, half, from, inv.apply(unit))?;
+                        (t <= dir.length()).then_some((t, p))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                assert_eq!(slow.map(|s| s.1), fast, "ray {i} against every part");
+                let region = Region::Ball { center: origin - Vec3::new(0.0, 60.0, 0.0), radius: 20.0 };
+                let mut a = parts_in(tree, region, usize::MAX, |_| true);
+                let mut b = parts_in_indexed(tree, index, region, usize::MAX, |_| true);
+                a.sort_by_key(|p| p.to_bits());
+                b.sort_by_key(|p| p.to_bits());
+                assert_eq!(a, b, "region {i}");
+            }
+        };
+        check(&tree, &mut index);
+        // Move half the parts, destroy some, and add a model of new ones.
+        for (i, p) in parts.iter().enumerate().step_by(2) {
+            let f = i as f32;
+            tree.set(
+                *p,
+                Property::Position,
+                PropertyValue::Vec3(Vec3::new(f % 200.0 - 100.0, 5.0, (f * 3.0) % 200.0 - 100.0)),
+            )
+            .unwrap();
+        }
+        for p in parts.iter().skip(1).step_by(5) {
+            tree.destroy(*p).unwrap();
+        }
+        let model = tree.create(ClassKind::Model, "M").unwrap();
+        for i in 0..20 {
+            let p = tree.create(ClassKind::Part, "Q").unwrap();
+            tree.set(p, Property::Position, PropertyValue::Vec3(Vec3::new(i as f32 * 9.0 - 90.0, 10.0, 0.0)))
+                .unwrap();
+            tree.set(p, Property::Size, PropertyValue::Vec3(Vec3::new(4.0, 4.0, 4.0))).unwrap();
+            tree.set_parent(p, Some(model)).unwrap();
+        }
+        tree.set_parent(model, Some(tree.workspace())).unwrap();
+        check(&tree, &mut index);
+        tree.set_parent(model, None).unwrap();
+        tree.destroy(floor).unwrap();
+        check(&tree, &mut index);
+    }
+
+    #[test]
+    fn rays_hit_each_shape_with_the_right_normal() {
+        let mut tree = InstanceTree::new();
+        let floor = part(&mut tree, Vec3::ZERO, Vec3::new(10.0, 2.0, 10.0), PartShape::Block, Vec3::ZERO);
+        let down = Vec3::new(0.0, -50.0, 0.0);
+        let hit = raycast(&tree, Vec3::new(1.0, 10.0, 1.0), down, |_| true).unwrap();
+        assert_eq!(hit.part, floor);
+        assert!(near(hit.position, Vec3::new(1.0, 1.0, 1.0)), "{hit:?}");
+        assert!(near(hit.normal, Vec3::new(0.0, 1.0, 0.0)));
+        assert!((hit.distance - 9.0).abs() < 1e-4);
+        // Too short to reach, or filtered out.
+        assert!(raycast(&tree, Vec3::new(1.0, 10.0, 1.0), Vec3::new(0.0, -5.0, 0.0), |_| true).is_none());
+        assert!(raycast(&tree, Vec3::new(1.0, 10.0, 1.0), down, |p| p != floor).is_none());
+        // Starting inside a part doesn't hit it.
+        assert!(raycast(&tree, Vec3::ZERO, down, |_| true).is_none());
+
+        let ball =
+            part(&mut tree, Vec3::new(20.0, 0.0, 0.0), Vec3::new(4.0, 4.0, 4.0), PartShape::Ball, Vec3::ZERO);
+        let hit = raycast(&tree, Vec3::new(20.0, 0.0, 10.0), Vec3::new(0.0, 0.0, -20.0), |_| true).unwrap();
+        assert_eq!(hit.part, ball);
+        assert!(near(hit.position, Vec3::new(20.0, 0.0, 2.0)) && near(hit.normal, Vec3::new(0.0, 0.0, 1.0)));
+
+        // A wedge: the slope faces up and towards -Z.
+        let wedge = part(
+            &mut tree,
+            Vec3::new(40.0, 0.0, 0.0),
+            Vec3::new(2.0, 2.0, 2.0),
+            PartShape::Wedge,
+            Vec3::ZERO,
+        );
+        let hit = raycast(&tree, Vec3::new(40.0, 5.0, 0.0), down, |_| true).unwrap();
+        assert_eq!(hit.part, wedge);
+        assert!(near(hit.position, Vec3::new(40.0, 0.0, 0.0)), "{hit:?}");
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(near(hit.normal, Vec3::new(0.0, s, -s)), "{hit:?}");
+
+        // A cylinder along X, turned to stand upright.
+        let cyl = part(
+            &mut tree,
+            Vec3::new(60.0, 0.0, 0.0),
+            Vec3::new(4.0, 2.0, 2.0),
+            PartShape::Cylinder,
+            Vec3::new(0.0, 0.0, 90.0),
+        );
+        let hit = raycast(&tree, Vec3::new(60.0, 10.0, 0.0), down, |_| true).unwrap();
+        assert_eq!(hit.part, cyl);
+        assert!(near(hit.position, Vec3::new(60.0, 2.0, 0.0)), "{hit:?}");
+        assert!(near(hit.normal, Vec3::new(0.0, 1.0, 0.0)), "{hit:?}");
+    }
 }

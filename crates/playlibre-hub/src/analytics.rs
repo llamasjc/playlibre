@@ -184,7 +184,7 @@ fn retention(db: &Connection, game_id: &str, days: i64, today: i64, after: i64) 
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .ok()?;
-    (cohort > 0).then(|| kept as f64 / cohort as f64)
+    (cohort > 0).then_some(kept as f64 / cohort as f64)
 }
 
 pub fn creator_stats(db: &Connection, author_id: &str, days: i64, now: i64) -> rusqlite::Result<Creator> {
