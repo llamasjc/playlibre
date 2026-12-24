@@ -267,7 +267,7 @@ fn caught_engine_errors_are_strings() {
             "test:5: plain",
             "table",
             "false handled Nope is not a valid member of Workspace \"Workspace\"",
-            "false Nope is not a valid service name",
+            "false 'Nope' is not a valid Service name",
             "true 1 2",
         ]
     );

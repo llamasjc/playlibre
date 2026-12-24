@@ -62,6 +62,13 @@ pub enum Change {
         id: InstanceId,
         tag: String,
     },
+    /// An instance in the game got or lost a tag, or one with the tag came
+    /// into the game or left it.
+    TagHere {
+        id: InstanceId,
+        tag: String,
+        here: bool,
+    },
     /// A terrain's cells changed.
     VoxelsChanged(InstanceId),
 }
@@ -412,6 +419,7 @@ pub struct InstanceTree {
     /// One per [`ClassKind::SERVICES`], in the same order.
     services: Vec<InstanceId>,
     changes: Vec<Change>,
+    changes_taken: u64,
     /// Instances whose place in the world may have changed (moved, resized,
     /// reparented, destroyed), for spatial indexes to catch up on; and how
     /// many times the log was restarted.
@@ -717,6 +725,7 @@ impl InstanceTree {
             arranged_base: 0,
             read_up_to: Default::default(),
             changes: Vec::new(),
+            changes_taken: 0,
             tag_index: Default::default(),
             tag_changes: 0,
             tagged_cache: Default::default(),
@@ -1115,6 +1124,7 @@ impl InstanceTree {
         if from == Place::World || to == Place::World {
             self.structure += 1;
         }
+        let mut crossed: Vec<(InstanceId, String)> = Vec::new();
         if from != Place::Nowhere || to != Place::Nowhere {
             let mut moved = vec![id];
             moved.extend(self.descendants(id).unwrap_or_default());
@@ -1124,6 +1134,12 @@ impl InstanceTree {
                     .any(|m| self.data(*m).is_ok_and(|d| d.rare.as_ref().is_some_and(|r| !r.tags.is_empty())))
             {
                 self.tag_changes += 1;
+                if (from == Place::Nowhere) != (to == Place::Nowhere) {
+                    crossed = moved
+                        .iter()
+                        .flat_map(|m| self.tags(*m).unwrap_or_default().iter().map(|t| (*m, t.clone())))
+                        .collect();
+                }
             }
             let moved: Vec<(InstanceId, usize)> = moved
                 .into_iter()
@@ -1133,6 +1149,8 @@ impl InstanceTree {
         }
         self.structure_all += 1;
         self.changes.push(Change::Reparented { id, old_parent, new_parent });
+        let here = to != Place::Nowhere;
+        self.changes.extend(crossed.into_iter().map(|(id, tag)| Change::TagHere { id, tag, here }));
         self.note_arranged(id);
         Ok(())
     }
@@ -1556,6 +1574,9 @@ impl InstanceTree {
             data.still = data.revision;
             self.note_touched(id);
             self.changes.push(Change::TagAdded { id, tag: tag.to_owned() });
+            if self.is_descendant_of(id, self.root).unwrap_or(false) {
+                self.changes.push(Change::TagHere { id, tag: tag.to_owned(), here: true });
+            }
         }
         Ok(())
     }
@@ -1574,6 +1595,9 @@ impl InstanceTree {
             data.still = data.revision;
             self.note_touched(id);
             self.changes.push(Change::TagRemoved { id, tag: tag.to_owned() });
+            if self.is_descendant_of(id, self.root).unwrap_or(false) {
+                self.changes.push(Change::TagHere { id, tag: tag.to_owned(), here: false });
+            }
         }
         Ok(())
     }
@@ -2230,7 +2254,19 @@ impl InstanceTree {
 
     /// Takes every change recorded since the last call.
     pub fn drain_changes(&mut self) -> Vec<Change> {
+        self.changes_taken += self.changes.len() as u64;
         std::mem::take(&mut self.changes)
+    }
+
+    /// How many changes were ever taken with [`take_changes`](Self::take_changes)
+    /// or [`drain_changes`](Self::drain_changes).
+    pub fn changes_taken(&self) -> u64 {
+        self.changes_taken
+    }
+
+    /// How many changes were ever recorded.
+    pub fn changes_made(&self) -> u64 {
+        self.changes_taken + self.changes.len() as u64
     }
 
     /// Moves every change recorded since the last call into `into` (emptied
@@ -2240,11 +2276,13 @@ impl InstanceTree {
             *into = Vec::new();
         }
         into.clear();
+        self.changes_taken += self.changes.len() as u64;
         std::mem::swap(&mut self.changes, into);
     }
 
     /// Forgets every change recorded since the last call.
     pub fn clear_changes(&mut self) {
+        self.changes_taken += self.changes.len() as u64;
         self.changes.clear();
     }
 

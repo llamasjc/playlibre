@@ -16,7 +16,7 @@ pub(crate) struct PathfindingService;
 
 impl UserData for PathfindingService {
     fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
-        fields.add_meta_field(mlua::MetaMethod::Type, "Instance");
+        fields.add_meta_field(mlua::MetaMethod::Type, crate::names::INSTANCE_TYPE_NAME);
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {

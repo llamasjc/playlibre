@@ -136,6 +136,16 @@ where
         }
         Ok(None) => {
             let mut err = callback_error.take().unwrap();
+            // PlayLibre: scripts catch plain strings, as they do in Roblox.
+            #[cfg(feature = "luau")]
+            if wrap_error && let Some(text) = util::script_error_text(&err) {
+                drop(err);
+                prealloc_failure.release(state, extra);
+                ffi::lua_settop(state, 0);
+                ffi::lua_pushlstring(state, text.as_ptr() as *const _, text.len());
+                drop(text);
+                ffi::lua_error(state)
+            }
             let wrapped_error = prealloc_failure.r#use(state, extra);
             if wrap_error {
                 err = Error::CallbackError {

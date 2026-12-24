@@ -386,6 +386,13 @@ function L.add_enums(lib, database)
 			})
 		end
 	end
+	if getmetatable(lib) == nil then
+		setmetatable(lib, {
+			__tostring = function()
+				return "Enums"
+			end,
+		})
+	end
 end
 
 ------------------------------------------------------------------------------
@@ -4234,6 +4241,7 @@ function editable_image(size)
 	end
 	local img
 	img = L.stand_in("EditableImage", {
+		kind = "EditableImage",
 		props = { Name = "EditableImage" },
 		getters = {
 			Size = function()
@@ -4832,6 +4840,51 @@ for _, class in ipairs({ "Decal", "Texture" }) do
 end
 
 
+local function none()
+	return 0
+end
+local function heap_size()
+	return collectgarbage("count") / 1024
+end
+local function ping()
+	local player = game:GetService("Players").LocalPlayer
+	return player and player:GetNetworkPing() * 1000 or 0
+end
+
+function L.stats_item(name, read, format)
+	return L.stand_in(name, {
+		props = { Name = name, ClassName = "StatsItem", DisplayName = name },
+		methods = {
+			GetValue = read,
+			GetValueString = function()
+				return string.format(format, read())
+			end,
+		},
+	}, "stats:" .. name)
+end
+
+function L.stats_group(name, items)
+	return L.stand_in(name, {
+		props = items,
+		methods = {
+			GetChildren = function()
+				local list = {}
+				for _, item in items do
+					table.insert(list, item)
+				end
+				return list
+			end,
+			FindFirstChild = function(_, k)
+				return items[k]
+			end,
+			WaitForChild = function(_, k)
+				return items[k]
+			end,
+			GetValue = none,
+		},
+	}, "stats:" .. name)
+end
+
 local SERVICES = {
 	-- Shared by every VM (see shared_table.rs).
 	SharedTableRegistry = {
@@ -5341,10 +5394,38 @@ local SERVICES = {
 		},
 	},
 	Stats = {
+		getters = {
+			Network = function()
+				return L.stats_group("Network", {
+					ServerStatsItem = L.stats_group("ServerStatsItem", {
+						["Data Ping"] = L.stats_item("Data Ping", ping, "%.2f ms"),
+						["Send kBps"] = L.stats_item("Send kBps", none, "%.2f KB/s"),
+						["Receive kBps"] = L.stats_item("Receive kBps", none, "%.2f KB/s"),
+					}),
+				})
+			end,
+			PerformanceStats = function()
+				return L.stats_group("PerformanceStats", {
+					Memory = L.stats_item("Memory", heap_size, "%.2f MB"),
+					Ping = L.stats_item("Ping", ping, "%.2f ms"),
+					CPU = L.stats_item("CPU", none, "%.2f ms"),
+					GPU = L.stats_item("GPU", none, "%.2f ms"),
+				})
+			end,
+		},
 		props = { DataReceiveKbps = 0, DataSendKbps = 0, HeartbeatTimeMs = 16, PhysicsReceiveKbps = 0, PhysicsSendKbps = 0, InstanceCount = 0, PrimitivesCount = 0 },
 		methods = {
 			GetTotalMemoryUsageMb = function()
 				return collectgarbage("count") / 1024
+			end,
+			FindFirstChild = function(self, name)
+				local ok, child = pcall(function()
+					return self[name]
+				end)
+				return ok and typeof(child) == "Instance" and child or nil
+			end,
+			WaitForChild = function(self, name)
+				return self[name]
 			end,
 			GetMemoryUsageMbForTag = function()
 				return 0
@@ -5679,7 +5760,7 @@ local function stand_in(name, def, key_id)
 		__tostring = function()
 			return name
 		end,
-		__typeof = "Instance",
+		__typeof = def.kind or "Instance",
 	})
 	return obj
 end
@@ -10259,9 +10340,8 @@ do
 		local function box(min, max)
 			return { CFrame = CFrame.new((min + max) / 2), Size = max - min, Min = min, Max = max }
 		end
-		local Region3Meta = {}
+		local Region3Meta = { __typeof = "Region3" }
 		Region3Meta.__index = Region3Meta
-		Region3Meta.__typeof = "Region3"
 		Region3Meta.__eq = function(a, b)
 			return a.CFrame == b.CFrame and a.Size == b.Size
 		end
@@ -10352,15 +10432,14 @@ do
 					local n = typeof(v) == "string" and v or v.Name
 					t[n] = true
 				end
-				return t
+				return setmetatable(t, meta)
 			end
 		end
 		g.Faces = table.freeze({ new = flags("Faces", { "Top", "Bottom", "Left", "Right", "Back", "Front" }) })
 		g.Axes = table.freeze({ new = flags("Axes", { "X", "Y", "Z", "Top", "Bottom", "Left", "Right", "Back", "Front" }) })
 
-		local FontMeta = {}
+		local FontMeta = { __typeof = "Font" }
 		FontMeta.__index = FontMeta
-		FontMeta.__typeof = "Font"
 		FontMeta.__eq = function(a, b)
 			return a.Family == b.Family and a.Weight == b.Weight and a.Style == b.Style
 		end

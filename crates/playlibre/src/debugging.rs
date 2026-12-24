@@ -283,8 +283,8 @@ fn missing_in(line: &str) -> Option<Missing> {
         let on = rest.split(" \"").next().unwrap_or(rest).to_owned();
         return Some(Missing { on, member });
     }
-    if let Some(i) = line.find(" is not a valid class name") {
-        let class = line[..i].rsplit([' ', ':', '"']).find(|s| !s.is_empty())?.to_owned();
+    if let Some((_, rest)) = line.split_once("Unable to create an Instance of type \"") {
+        let class = rest.split('"').next()?.to_owned();
         return Some(Missing { on: "Instance.new".into(), member: class });
     }
     if let Some(i) = line.find("attempt to call missing method ") {
@@ -382,7 +382,7 @@ mod tests {
             entry(LogLevel::Error, "C: attempt to set an unknown field 'IgnoreWater'"),
             entry(LogLevel::Error, "D: attempt to index Mouse with 'TargetFilter'"),
             entry(LogLevel::Error, "E: attempt to index nil with 'Parent'"),
-            entry(LogLevel::Error, "F: runtime error: Blob is not a valid class name"),
+            entry(LogLevel::Error, "F: runtime error: Unable to create an Instance of type \"Blob\""),
         ];
         let m: Vec<String> = missing(&log).keys().map(|m| format!("{}.{}", m.on, m.member)).collect();
         assert_eq!(

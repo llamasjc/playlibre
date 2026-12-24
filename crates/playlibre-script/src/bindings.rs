@@ -152,6 +152,9 @@ struct Connection {
     handler: RegistryKey,
     /// Disconnect after the first time it fires.
     once: bool,
+    /// How many changes the tree had recorded when it connected: it doesn't
+    /// hear those.
+    since: u64,
 }
 
 /// Every connection, kept by signal so firing one doesn't look at the rest.
@@ -277,13 +280,14 @@ impl Connections {
         }
     }
 
-    /// Takes out a signal's one-shot connections.
-    fn take_once(&mut self, signal: SignalKind) -> Vec<Connection> {
+    /// Takes out a signal's one-shot connections that hear the change `at`.
+    fn take_once(&mut self, signal: SignalKind, at: u64) -> Vec<Connection> {
         let Some(list) = self.by_signal.get_mut(&signal) else { return Vec::new() };
-        if !list.iter().any(|c| c.once) {
+        if !list.iter().any(|c| c.once && c.since <= at) {
             return Vec::new();
         }
-        let (once, kept): (Vec<_>, Vec<_>) = std::mem::take(list).into_iter().partition(|c| c.once);
+        let (once, kept): (Vec<_>, Vec<_>) =
+            std::mem::take(list).into_iter().partition(|c| c.once && c.since <= at);
         *list = kept;
         if list.is_empty() {
             self.by_signal.remove(&signal);
@@ -577,15 +581,17 @@ pub(crate) fn tree_err(err: TreeError) -> mlua::Error {
 fn describe_tree_error(err: TreeError) -> String {
     match err {
         TreeError::Dead(_) => "the instance no longer exists".into(),
-        TreeError::ParentLocked(_) => "the Parent property is locked".into(),
-        TreeError::WouldCycle { .. } => "cannot set Parent: it would create a cycle".into(),
+        TreeError::ParentLocked(_) => "The Parent property is locked".into(),
+        TreeError::WouldCycle { .. } => "Attempt to set parent would result in circular reference".into(),
         TreeError::NotCreatable(class) => format!("{} cannot be created", names::class_name(class)),
         TreeError::NoSuchProperty { class, property } => format!(
             "{} is not a valid member of {}",
             names::property_name(property),
             names::class_name(class)
         ),
-        TreeError::BadAttribute(kind) => format!("attributes can't hold a {}", names::value_kind_name(kind)),
+        TreeError::BadAttribute(kind) => {
+            format!("{} is not a supported attribute type", names::value_kind_name(kind))
+        }
         TreeError::TooMany => {
             format!(
                 "the game already has {} instances, the most there can be",
@@ -593,7 +599,7 @@ fn describe_tree_error(err: TreeError) -> String {
             )
         }
         TreeError::WrongType { property, expected, got } => format!(
-            "{} expects a {}, got a {}",
+            "Unable to assign property {}. {} expected, got {}",
             names::property_name(property),
             names::value_kind_name(expected),
             names::value_kind_name(got)
@@ -1347,7 +1353,7 @@ pub(crate) fn is_class(lua: &Lua, id: InstanceId, name: &str) -> mlua::Result<bo
 
 fn class_arg(name: &str) -> mlua::Result<ClassKind> {
     names::class_from_name(name)
-        .ok_or_else(|| mlua::Error::runtime(format!("{name} is not a valid class name")))
+        .ok_or_else(|| mlua::Error::runtime(format!("Unable to create an Instance of type \"{name}\"")))
 }
 
 pub(crate) fn class_of(lua: &Lua, id: InstanceId) -> mlua::Result<ClassKind> {
@@ -1486,6 +1492,30 @@ pub(crate) fn model_pivot(lua: &Lua, model: InstanceId) -> mlua::Result<Option<C
     model_pivot_part(lua, model)?.map(|part| part_cframe(lua, part)).transpose()
 }
 
+fn set_parent(lua: &Lua, id: InstanceId, parent: Option<InstanceId>) -> mlua::Result<()> {
+    let mut tree = host(lua).tree.borrow_mut();
+    tree.set_parent(id, parent).map_err(|err| {
+        let name = |i: Option<InstanceId>| i.and_then(|i| tree.name(i).ok()).unwrap_or("NULL");
+        match err {
+            TreeError::ParentLocked(_) => mlua::Error::runtime(format!(
+                "The Parent property of {} is locked, current parent: {}, new parent {}",
+                name(Some(id)),
+                name(tree.parent(id).ok().flatten()),
+                name(parent)
+            )),
+            TreeError::WouldCycle { .. } if parent == Some(id) => {
+                mlua::Error::runtime(format!("Attempt to set {} as its own parent", name(Some(id))))
+            }
+            TreeError::WouldCycle { .. } => mlua::Error::runtime(format!(
+                "Attempt to set parent of {} to {} would result in circular reference",
+                name(Some(id)),
+                name(parent)
+            )),
+            err => tree_err(err),
+        }
+    })
+}
+
 /// A model's pivot starts where the first part put in it is.
 fn note_first_part(lua: &Lua, child: InstanceId, parent: Option<InstanceId>) -> mlua::Result<()> {
     let Some(model) = parent else { return Ok(()) };
@@ -1562,6 +1592,9 @@ impl UserData for LuaInstance {
         });
         methods.add_method(IS_A, |lua, this, name: String| is_a(lua, this.0, &name));
         methods.add_method(IS_DESCENDANT_OF, |lua, this, other: Value| {
+            if other.is_nil() {
+                return Ok(true);
+            }
             let other = as_instance(&other)
                 .ok_or_else(|| mlua::Error::runtime("IsDescendantOf expects an Instance"))?;
             host(lua).tree.borrow().is_descendant_of(this.0, other).map_err(tree_err)
@@ -1629,7 +1662,7 @@ impl UserData for LuaInstance {
                 .and_then(|c| host(lua).tree.borrow().service(c));
             match service {
                 Some(id) => Ok(Value::UserData(push_instance(lua, id)?)),
-                None => Err(mlua::Error::runtime(format!("{name} is not a valid service name"))),
+                None => Err(mlua::Error::runtime(format!("'{name}' is not a valid Service name"))),
             }
         });
         methods.add_method(names::methods::GET_PLAYERS, |lua, this, ()| {
@@ -1875,7 +1908,9 @@ impl UserData for LuaInstance {
             let key = key.to_str()?;
             let key: &str = &key;
             if key == CLASS_NAME {
-                return Err(mlua::Error::runtime("ClassName can't be changed"));
+                return Err(mlua::Error::runtime(
+                    "Unable to assign property ClassName. Property is read only",
+                ));
             }
             if key == PARENT {
                 let parent = match &value {
@@ -1885,7 +1920,7 @@ impl UserData for LuaInstance {
                     // back as being in it.
                     Value::Table(_) => {
                         host(lua).fast.stand_in_parents.set(true);
-                        host(lua).tree.borrow_mut().set_parent(id, None).map_err(tree_err)?;
+                        set_parent(lua, id, None)?;
                         return stand_in_parents(lua)?.raw_set(id.to_bits().to_string(), value);
                     }
                     other => Some(
@@ -1895,7 +1930,7 @@ impl UserData for LuaInstance {
                 };
                 stand_in_parents(lua)?.raw_set(id.to_bits().to_string(), Value::Nil)?;
                 note_first_part(lua, id, parent)?;
-                return host(lua).tree.borrow_mut().set_parent(id, parent).map_err(tree_err);
+                return set_parent(lua, id, parent);
             }
             let class = class_of(lua, id)?;
             if key == names::PART_CFRAME && has_cframe(class) {
@@ -1919,7 +1954,7 @@ impl UserData for LuaInstance {
             };
             let value = property_from_lua(property, &value).ok_or_else(|| {
                 mlua::Error::runtime(format!(
-                    "{key} expects a {}, got a {}",
+                    "Unable to assign property {key}. {} expected, got {}",
                     names::value_kind_name(property.expected_kind()),
                     value.type_name()
                 ))
@@ -1975,7 +2010,7 @@ struct RunService;
 
 impl UserData for RunService {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
-        fields.add_meta_field(mlua::MetaMethod::Type, "Instance");
+        fields.add_meta_field(mlua::MetaMethod::Type, crate::names::INSTANCE_TYPE_NAME);
         fields.add_field_method_get(names::services::HEARTBEAT, |_, _| Ok(Signal(SignalKind::Heartbeat)));
         fields.add_field_method_get(names::services::STEPPED, |_, _| Ok(Signal(SignalKind::Stepped)));
         fields.add_field_method_get(names::services::RENDER_STEPPED, |_, _| {
@@ -2247,7 +2282,7 @@ struct TweenService;
 
 impl UserData for TweenService {
     fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
-        fields.add_meta_field(mlua::MetaMethod::Type, "Instance");
+        fields.add_meta_field(mlua::MetaMethod::Type, crate::names::INSTANCE_TYPE_NAME);
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
@@ -2636,6 +2671,7 @@ impl UserData for Signal {
                     owner: host.current_owner.get(),
                     handler,
                     once: false,
+                    since: host.tree.borrow().changes_made(),
                 });
                 Ok(ConnectionHandle(id))
             });
@@ -2653,6 +2689,7 @@ impl UserData for Signal {
                 owner: host.current_owner.get(),
                 handler,
                 once: true,
+                since: host.tree.borrow().changes_made(),
             });
             Ok(ConnectionHandle(id))
         });
@@ -2691,6 +2728,7 @@ impl UserData for ConnectionHandle {
 }
 
 /// A handler to run.
+#[derive(Clone)]
 struct Handler {
     script: Rc<str>,
     /// The instance the script belongs to.
@@ -2698,6 +2736,7 @@ struct Handler {
     func: Function,
     /// Where its script's running time is added up.
     time: Rc<ScriptTime>,
+    since: u64,
 }
 
 /// A signal's handlers, as of the tree's `destroys`th destroyed instance.
@@ -2739,6 +2778,7 @@ fn handlers_of(host: &Host, lua: &Lua, signal: SignalKind) -> Option<(Rc<[Handle
                 owner: c.owner,
                 func,
                 time: time_of(host, &c.script),
+                since: c.since,
             }),
             Err(err) => host
                 .errors
@@ -2778,7 +2818,7 @@ fn run_handlers(lua: &Lua, host: &Host, handlers: &[Handler], args: &MultiValue)
     // Each handler's time runs from the end of the one before.
     let mut clock = Instant::now();
     let mut renew = clock;
-    for Handler { script, owner, func: handler, time } in handlers {
+    for Handler { script, owner, func: handler, time, .. } in handlers {
         let next = spare.take().or_else(|| {
             let mut pool = host.spare_threads.borrow_mut();
             std::iter::from_fn(|| pool.pop()).find(Thread::is_finished)
@@ -2830,12 +2870,20 @@ fn run_handlers(lua: &Lua, host: &Host, handlers: &[Handler], args: &MultiValue)
 }
 
 pub(crate) fn fire(lua: &Lua, signal: SignalKind, args: impl Fn() -> mlua::Result<MultiValue>) {
+    fire_change(lua, u64::MAX, signal, args);
+}
+
+/// Fires `signal` for the tree's `at`th change, to what was connected by then.
+fn fire_change(lua: &Lua, at: u64, signal: SignalKind, args: impl Fn() -> mlua::Result<MultiValue>) {
     // Snapshot handlers first: a handler may connect or disconnect others.
     let host = host(lua);
-    let Some((handlers, once)) = handlers_of(host, lua, signal) else { return };
+    let Some((mut handlers, once)) = handlers_of(host, lua, signal) else { return };
+    if handlers.iter().any(|h| h.since > at) {
+        handlers = handlers.iter().filter(|h| h.since <= at).cloned().collect();
+    }
     // One-shot connections are gone once they have fired.
     if once {
-        let spent = host.connections.borrow_mut().take_once(signal);
+        let spent = host.connections.borrow_mut().take_once(signal, at);
         for conn in spent {
             let _ = lua.remove_registry_value(conn.handler);
         }
@@ -3319,8 +3367,8 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         })?,
     )?;
     let load_module = lua.create_function(|lua, module: Value| {
-        let id =
-            as_instance(&module).ok_or_else(|| mlua::Error::runtime("require expects a ModuleScript"))?;
+        let id = as_instance(&module)
+            .ok_or_else(|| mlua::Error::runtime("Attempted to call require with invalid argument(s)."))?;
         let (class, name, source, built_in) = {
             let host = host(lua);
             let tree = host.tree.borrow();
@@ -3340,11 +3388,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
             return crate::lenient::player_module(lua, kind);
         }
         if class != ClassKind::ModuleScript {
-            return Err(mlua::Error::runtime(format!(
-                "require expects a {}, got a {}",
-                names::class_name(ClassKind::ModuleScript),
-                names::class_name(class)
-            )));
+            return Err(mlua::Error::runtime("Attempted to call require with invalid argument(s)."));
         }
         let env = script_env(lua, Some(id))?;
         load_script(lua, &name, &source.unwrap_or_default(), env, true, Some(id))
@@ -4218,8 +4262,12 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
     let watched = |id: &InstanceId| host.connections.borrow().is_watched(id);
     let heard_at =
         |id: InstanceId, signal: fn(InstanceId) -> SignalKind| host.connections.borrow().is_heard(id, signal);
+    let first = host.tree.borrow().changes_taken().saturating_sub(changes.len() as u64);
+    let at = Cell::new(first);
     let with_instance = |signal: SignalKind, id: InstanceId| {
-        fire(lua, signal, || Ok(std::iter::once(Value::UserData(push_instance(lua, id)?)).collect()));
+        fire_change(lua, at.get(), signal, || {
+            Ok(std::iter::once(Value::UserData(push_instance(lua, id)?)).collect())
+        });
     };
     // Changes are heard after the fact, against the tree as it is now: a
     // folder parented and then filled in the same frame already holds its
@@ -4234,7 +4282,8 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
             *moves_left.entry(*id).or_default() += 1;
         }
     }
-    for change in changes {
+    for (i, change) in changes.iter().enumerate() {
+        at.set(first + i as u64);
         match change {
             Change::PropertyChanged { id, property } if watched(id) => {
                 let name = names::property_name(*property);
@@ -4245,21 +4294,23 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
                     let fired =
                         name == "Value" && heard.get_mut(id).filter(|n| **n > 0).map(|n| *n -= 1).is_some();
                     if name == "Value" && !fired {
-                        fire(lua, SignalKind::Changed(*id), || {
+                        fire_change(lua, at.get(), SignalKind::Changed(*id), || {
                             let object = push_instance(lua, *id)?;
                             Ok(std::iter::once(object.get::<Value>(name)?).collect())
                         });
                     }
                 } else {
-                    fire(lua, SignalKind::Changed(*id), || {
+                    fire_change(lua, at.get(), SignalKind::Changed(*id), || {
                         Ok(std::iter::once(Value::String(lua.create_string(name)?)).collect())
                     });
                 }
-                fire(lua, SignalKind::PropertyChanged(*id, *property), || Ok(MultiValue::new()));
+                fire_change(lua, at.get(), SignalKind::PropertyChanged(*id, *property), || {
+                    Ok(MultiValue::new())
+                });
                 if *property == Property::Health {
                     let health = host.tree.borrow().get_number(*id, Property::Health);
                     if let Some(health) = health {
-                        fire(lua, SignalKind::HealthChanged(*id), || {
+                        fire_change(lua, at.get(), SignalKind::HealthChanged(*id), || {
                             Ok(std::iter::once(Value::Number(health)).collect())
                         });
                     }
@@ -4330,7 +4381,7 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
                     }
                 };
                 for item in listening {
-                    fire(lua, SignalKind::AncestryChanged(item), || {
+                    fire_change(lua, at.get(), SignalKind::AncestryChanged(item), || {
                         let parent = match new_parent {
                             Some(p) => Value::UserData(push_instance(lua, *p)?),
                             None => Value::Nil,
@@ -4363,10 +4414,10 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
                         (tree.class(*id) == Ok(ClassKind::Tool), held(old_parent), held(new_parent))
                     };
                     if is_tool && from && !to {
-                        fire(lua, SignalKind::ToolUnequipped(*id), || Ok(MultiValue::new()));
+                        fire_change(lua, at.get(), SignalKind::ToolUnequipped(*id), || Ok(MultiValue::new()));
                     }
                     if is_tool && to && !from {
-                        fire(lua, SignalKind::ToolEquipped(*id), || {
+                        fire_change(lua, at.get(), SignalKind::ToolEquipped(*id), || {
                             Ok(std::iter::once(Value::UserData(lua.create_userdata(crate::items::Mouse)?))
                                 .collect())
                         });
@@ -4374,42 +4425,26 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
                 }
             }
             Change::AttributeChanged { id, name } if watched(id) => {
-                fire(lua, SignalKind::AttributeChanged(*id), || {
+                fire_change(lua, at.get(), SignalKind::AttributeChanged(*id), || {
                     Ok(std::iter::once(Value::String(lua.create_string(name)?)).collect())
                 });
                 if let Some(n) = interned(lua, name) {
-                    fire(lua, SignalKind::AttributeNamedChanged(*id, n), || Ok(MultiValue::new()));
+                    fire_change(lua, at.get(), SignalKind::AttributeNamedChanged(*id, n), || {
+                        Ok(MultiValue::new())
+                    });
                 }
             }
-            Change::TagAdded { id, tag } if tags_heard || sets_heard => {
-                tag_set(tag, true);
+            Change::TagHere { id, tag, here } if tags_heard || sets_heard => {
+                tag_set(tag, *here);
                 if let Some(n) = interned(lua, tag).filter(|_| tags_heard) {
-                    with_instance(SignalKind::TagAdded(n), *id);
+                    with_instance(
+                        if *here { SignalKind::TagAdded(n) } else { SignalKind::TagRemoved(n) },
+                        *id,
+                    );
                 }
             }
-            Change::TagRemoved { id, tag } if tags_heard || sets_heard => {
-                tag_set(tag, false);
-                if let Some(n) = interned(lua, tag).filter(|_| tags_heard) {
-                    with_instance(SignalKind::TagRemoved(n), *id);
-                }
-            }
-            Change::Destroyed(id) if watched(id) || tags_heard || sets_heard => {
-                if watched(id) {
-                    fire(lua, SignalKind::Destroying(*id), || Ok(MultiValue::new()));
-                }
-                if !tags_heard && !sets_heard {
-                    continue;
-                }
-                let tags = host.tree.borrow().tags(*id).map(|t| t.to_vec()).unwrap_or_default();
-                for tag in &tags {
-                    tag_set(tag, false);
-                }
-                if !tags_heard {
-                    continue;
-                }
-                for n in tags.iter().filter_map(|t| interned(lua, t)) {
-                    with_instance(SignalKind::TagRemoved(n), *id);
-                }
+            Change::Destroyed(id) if watched(id) => {
+                fire_change(lua, at.get(), SignalKind::Destroying(*id), || Ok(MultiValue::new()));
             }
             _ => {}
         }

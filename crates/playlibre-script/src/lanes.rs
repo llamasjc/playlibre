@@ -234,7 +234,7 @@ pub(crate) fn post_signal(lua: &Lua, signal: SignalKind, first: Option<InstanceI
     if host(lua).lanes.pool.borrow().is_empty() && !host(lua).lanes.is_lane() {
         return;
     }
-    if let Ok(args) = crate::net::encode_args(args) {
+    if let Ok(args) = crate::net::encode_args(lua, args) {
         let from = host(lua).lanes.index.get();
         post(lua, Mail::Signal { signal, from, first, args });
     }
@@ -460,7 +460,7 @@ pub(crate) fn finish(main: &Lua, dt: f64) -> Vec<ScriptError> {
 pub(crate) fn send_message(lua: &Lua, actor: Value, topic: String, args: MultiValue) -> mlua::Result<()> {
     let actor = crate::bindings::as_instance(&actor)
         .ok_or_else(|| mlua::Error::runtime("SendMessage must be called on an Actor"))?;
-    let args = crate::net::encode_args(&args)
+    let args = crate::net::encode_args(lua, &args)
         .map_err(|e| mlua::Error::runtime(format!("SendMessage can't send that: {e}")))?;
     post(lua, Mail::Actor { actor, topic, args });
     Ok(())

@@ -149,3 +149,42 @@ fn server_time_follows_the_servers_clock_on_a_client() {
     run(&client, "print(math.abs(workspace:GetServerTimeNow() - os.time()) < 1.1)");
     assert_eq!(printed(&client), vec!["true"]);
 }
+
+#[test]
+fn fonts_and_times_cross_and_mixed_tables_keep_their_list() {
+    let (server, client, player, _) = pair();
+    run(
+        &server,
+        r#"
+        game.ReplicatedStorage.Say.OnServerEvent:Connect(function(_, font, info, when, mixed)
+            print(typeof(font), font == Font.fromEnum(Enum.Font.Gotham))
+            print(typeof(info), info.Time, typeof(when), when.UnixTimestamp)
+            print(#mixed, mixed[2], mixed.k)
+        end)
+        "#,
+    );
+    run(
+        &client,
+        r#"
+        game.ReplicatedStorage.Say:FireServer(
+            Font.fromEnum(Enum.Font.Gotham), TweenInfo.new(3), DateTime.fromUnixTimestamp(5), { "a", "b", k = "c" })
+        "#,
+    );
+    pass(&client, &server, player);
+    assert_eq!(printed(&server), ["Font true", "TweenInfo 3 DateTime 5", "2 b nil"]);
+}
+
+#[test]
+fn loops_in_sent_tables_are_told_at_once() {
+    let (_, client, ..) = pair();
+    run(
+        &client,
+        r#"
+        local all = {}
+        for i = 1, 40 do all[i] = {} end
+        for _, one in all do one.a, one.b, one.c = all[1], all[2], all[3] end
+        print(select(2, pcall(function() game.ReplicatedStorage.Say:FireServer(all) end)))
+        "#,
+    );
+    assert_eq!(printed(&client), ["tables cannot be cyclic"]);
+}

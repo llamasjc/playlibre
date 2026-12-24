@@ -103,6 +103,43 @@ where
     }
 }
 
+// PlayLibre: the message a script sees when it catches `err`. `None` for errors that aren't the script's.
+#[cfg(feature = "luau")]
+pub(crate) fn script_error_text(err: &Error) -> Option<String> {
+    let text = match err {
+        Error::RuntimeError(text) => text.clone(),
+        Error::SyntaxError { message, .. } => message.clone(),
+        Error::CallbackError { cause, .. } => return script_error_text(cause),
+        Error::BadArgument { to, pos, cause, .. } => match &**cause {
+            Error::FromLuaConversionError { from, to: wanted, .. } => {
+                let (method, name) = match to.as_deref().and_then(|t| t.rsplit_once('.')) {
+                    Some((_, name)) => (true, name),
+                    None => (false, to.as_deref().unwrap_or("?")),
+                };
+                let n = if method { pos.saturating_sub(1) } else { *pos };
+                if *from == "nil" {
+                    format!("Argument {n} missing or nil")
+                } else {
+                    let wanted = match wanted.as_str() {
+                        "String" | "&str" => "string",
+                        "f32" | "f64" | "i32" | "i64" | "u32" | "u64" | "usize" => "number",
+                        other => other,
+                    };
+                    format!("invalid argument #{n} to '{name}' ({wanted} expected, got {from})")
+                }
+            }
+            _ => return script_error_text(cause),
+        },
+        Error::FromLuaConversionError { .. } | Error::ExternalError(_) => err.to_string(),
+        _ => return None,
+    };
+    // One that comes from a function the callback ran.
+    match text.find("\nstack traceback:") {
+        Some(end) => Some(text[..end].to_owned()),
+        None => Some(text),
+    }
+}
+
 // Pops an error off of the stack and returns it. The specific behavior depends on the type of the
 // error at the top of the stack:
 //   1) If the error is actually a panic, this will continue the panic.

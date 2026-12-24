@@ -156,7 +156,7 @@ pub(crate) fn new_index(
 /// Luau halves of the invoke methods: the caller waits until a callback is
 /// set, then calls it in its own thread, so the callback may wait too.
 const INVOKE_PRELUDE: &str = r#"
-    local get, local_player, check_player, send, poll, reply, mark = ...
+    local get, local_player, check_player, send, poll, reply, mark, copy = ...
     local yield = coroutine.yield
     local function await(self, name)
         while true do
@@ -179,7 +179,7 @@ const INVOKE_PRELUDE: &str = r#"
             end
         end
         local cb = await(self, "OnServerInvoke")
-        return cb(local_player(), ...)
+        return copy(cb(local_player(), copy(...)))
     end
     local serve = function(self, call, player, ...)
         local cb = await(self, "OnServerInvoke")
@@ -188,11 +188,11 @@ const INVOKE_PRELUDE: &str = r#"
     local invoke_client = function(self, player, ...)
         check_player(player)
         local cb = await(self, "OnClientInvoke")
-        return cb(...)
+        return copy(cb(copy(...)))
     end
     local invoke = function(self, ...)
         local cb = await(self, "OnInvoke")
-        return cb(...)
+        return copy(cb(copy(...)))
     end
     return invoke_server, invoke_client, invoke, serve
 "#;
@@ -241,18 +241,19 @@ fn url_encode(text: &str) -> String {
 
 impl UserData for HttpService {
     fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
-        fields.add_meta_field(mlua::MetaMethod::Type, "Instance");
+        fields.add_meta_field(mlua::MetaMethod::Type, crate::names::INSTANCE_TYPE_NAME);
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         crate::lenient::add_service_members(m, "HttpService");
         m.add_method(http::JSON_ENCODE, |_, _, value: Value| {
-            let json = crate::services::to_json(&value, 0)?;
+            let json =
+                crate::services::to_json(&value, 0).map_err(|_| runtime_err("Can't convert to JSON"))?;
             serde_json::to_string(&json).map_err(|e| runtime_err(e.to_string()))
         });
         m.add_method(http::JSON_DECODE, |lua, _, text: String| {
             let json: serde_json::Value =
-                serde_json::from_str(&text).map_err(|e| runtime_err(format!("can't decode JSON: {e}")))?;
+                serde_json::from_str(&text).map_err(|_| runtime_err("Can't parse JSON"))?;
             crate::services::from_json(lua, &json)
         });
         m.add_method(http::GENERATE_GUID, |_, _, braces: Option<bool>| {
@@ -426,10 +427,17 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     })?;
     let (send, poll, reply) =
         (crate::net::send_invoke_fn(lua)?, crate::net::poll_invoke_fn(lua)?, crate::net::reply_fn(lua)?);
-    let (server, client, bindable, serve): (Function, Function, Function, Function) = lua
-        .load(INVOKE_PRELUDE)
-        .set_name("=playlibre")
-        .call((get, local_player, check_player, send, poll, reply, crate::bindings::wait_mark()))?;
+    let (server, client, bindable, serve): (Function, Function, Function, Function) =
+        lua.load(INVOKE_PRELUDE).set_name("=playlibre").call((
+            get,
+            local_player,
+            check_player,
+            send,
+            poll,
+            reply,
+            crate::bindings::wait_mark(),
+            lua.create_function(crate::net::copy_args)?,
+        ))?;
     lua.set_named_registry_value(INVOKE_SERVE_FN, serve)?;
     lua.set_named_registry_value(INVOKE_SERVER_FN, server)?;
     lua.set_named_registry_value(INVOKE_CLIENT_FN, client)?;

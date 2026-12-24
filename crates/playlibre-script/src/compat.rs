@@ -1105,6 +1105,12 @@ pub(crate) fn get_service(lua: &Lua, name: &str) -> mlua::Result<Option<Value>> 
         return Ok(Some(Value::Table(t)));
     }
     let service = make_service(lua, name)?;
+    let meta = match service.metatable() {
+        Some(meta) => meta,
+        None => lua.create_table()?,
+    };
+    meta.raw_set("__typeof", crate::names::INSTANCE_TYPE_NAME)?;
+    service.set_metatable(Some(meta))?;
     cache.set(name, service.clone())?;
     Ok(Some(Value::Table(service)))
 }

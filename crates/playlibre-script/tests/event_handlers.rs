@@ -78,7 +78,10 @@ fn connections_changed_by_a_handler_count_from_the_next_event() {
         "#,
     );
     assert!(pump(&rt).is_empty());
-    assert_eq!(printed(&rt), ["once A", "second A", "new B"]);
+    assert_eq!(printed(&rt), ["once A", "second A"]);
+    run(&rt, r#"local f = Instance.new("Folder") f.Name = "C" f.Parent = workspace"#);
+    assert!(pump(&rt).is_empty());
+    assert_eq!(printed(&rt), ["new C"]);
 }
 
 #[test]

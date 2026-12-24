@@ -169,11 +169,16 @@ fn handler_errors_are_reported_not_fatal() {
 fn friendly_errors() {
     let rt = runtime();
     let err = |src: &str| rt.run("bad", src).unwrap_err().message;
-    assert!(err(r#"Instance.new("Spaceship")"#).contains("Spaceship is not a valid class name"));
+    assert!(
+        err(r#"Instance.new("Spaceship")"#).contains("Unable to create an Instance of type \"Spaceship\"")
+    );
     assert!(err(r#"Instance.new("Workspace")"#).contains("Workspace cannot be created"));
-    assert!(err(r#"workspace.Parent = nil"#).contains("Parent property is locked"));
+    assert!(err(r#"workspace.Parent = nil"#).contains("The Parent property of Workspace is locked"));
     assert!(err(r#"local _ = workspace.Nope"#).contains("Nope is not a valid member of Workspace"));
-    assert!(err(r#"Instance.new("Part").Position = 5"#).contains("Position expects a Vector3"));
+    assert!(
+        err(r#"Instance.new("Part").Position = 5"#)
+            .contains("Unable to assign property Position. Vector3 expected, got number")
+    );
     assert!(
         err(r#"Instance.new("Folder").Position = Vector3.zero"#)
             .contains("Position is not a valid member of Folder")
@@ -182,7 +187,7 @@ fn friendly_errors() {
         local a = Instance.new("Folder"); local b = Instance.new("Folder", a)
         a.Parent = b
     "#;
-    assert!(err(cycle).contains("cycle"));
+    assert!(err(cycle).contains("circular reference"));
 }
 
 #[test]
@@ -443,7 +448,7 @@ fn modules_run_once_and_can_wait() {
     let out = printed(&rt);
     assert_eq!(out[0], "42 true", "the second require reuses the first result");
     assert!(out[1].contains("exactly one value"), "{}", out[1]);
-    assert!(out[2].contains("ModuleScript"), "{}", out[2]);
+    assert!(out[2].contains("invalid argument"), "{}", out[2]);
 }
 
 #[test]
@@ -798,7 +803,7 @@ fn data_stores_save_and_load() {
     // GetAsync, UpdateAsync and RemoveAsync also give the key's info.
     assert_eq!(&out[..4], ["nil nil", "15 1", "30 DataStoreKeyInfo", "30 DataStoreKeyInfo"]);
     assert_eq!(out[4], "1 nil nil");
-    assert!(out[5].starts_with("false") && out[5].contains("can't be saved"), "{out:?}");
+    assert!(out[5].starts_with("false") && out[5].contains("104: Cannot store"), "{out:?}");
 
     // A new runtime sees what the first one saved.
     let saved = rt.save_data();
