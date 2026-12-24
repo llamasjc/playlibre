@@ -22,6 +22,14 @@ pub fn set_folders(folders: Vec<PathBuf>) {
 
 /// The picture called `name`, ready to draw, and its size in pixels.
 pub fn texture(ctx: &egui::Context, name: &str) -> Option<(egui::TextureId, egui::Vec2)> {
+    texture_sampled(ctx, name, false)
+}
+
+pub fn texture_sampled(
+    ctx: &egui::Context,
+    name: &str,
+    pixelated: bool,
+) -> Option<(egui::TextureId, egui::Vec2)> {
     let name = name.trim();
     if name.is_empty() {
         return None;
@@ -40,10 +48,13 @@ pub fn texture(ctx: &egui::Context, name: &str) -> Option<(egui::TextureId, egui
             pictures::Forget::Nothing => {}
         }
         SEEN.set(seen);
-        let slot = loaded.entry(name.to_owned()).or_insert_with(|| {
+        let key = if pixelated { format!("{name}\u{1}pixelated") } else { name.to_owned() };
+        let slot = loaded.entry(key).or_insert_with(|| {
             let (size, pixels) = pictures::decode_png(&pictures::bytes_for(name)?)?;
             let picture = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
-            let handle = ctx.load_texture(format!("image:{name}"), picture, egui::TextureOptions::LINEAR);
+            let options =
+                if pixelated { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
+            let handle = ctx.load_texture(format!("image:{name}"), picture, options);
             Some((handle, egui::vec2(size[0] as f32, size[1] as f32)))
         });
         slot.as_ref().map(|(handle, size)| (handle.id(), *size))
@@ -105,7 +116,7 @@ pub fn placement(
     }
     let fit = (rect.width() / size.x).min(rect.height() / size.y);
     match scale {
-        ScaleType::Stretch => (rect, full),
+        ScaleType::Stretch | ScaleType::Slice | ScaleType::Tile => (rect, full),
         ScaleType::Fit => (egui::Rect::from_center_size(rect.center(), size * fit), full),
         ScaleType::Crop => {
             // Cover the box; show the middle of the picture.

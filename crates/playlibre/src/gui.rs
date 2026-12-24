@@ -1012,6 +1012,7 @@ fn fonts_key(ctx: &egui::Context) -> u64 {
     use std::hash::{BuildHasher, Hash, Hasher};
     ctx.fonts(|f| {
         let mut h = foldhash::fast::FixedState::with_seed(0xf0).build_hasher();
+        crate::rich_text::set_faces(crate::theme::has_faces(&f.definitions().families));
         for (name, data) in &f.definitions().font_data {
             name.hash(&mut h);
             (std::sync::Arc::as_ptr(data) as usize).hash(&mut h);
@@ -1197,8 +1198,15 @@ fn constrained_now(tree: &InstanceTree, id: InstanceId, size: Vec2, k: f32) -> V
     size = Vec2::new(size.x * own, size.y * own);
     if let Some(aspect) = child_of_class(tree, id, ClassKind::UIAspectRatioConstraint) {
         let ratio = tree.get_number(aspect, Property::AspectRatio).unwrap_or(1.0).max(0.001) as f32;
-        // Shrink whichever side is too long.
-        if size.x > size.y * ratio {
+        let scales_with_parent = extra_enum(tree, aspect, "AspectType") == Some(1);
+        let height_rules = extra_enum(tree, aspect, "DominantAxis") == Some(1);
+        if scales_with_parent {
+            if height_rules {
+                size.x = size.y * ratio;
+            } else {
+                size.y = size.x / ratio;
+            }
+        } else if size.x > size.y * ratio {
             size.x = size.y * ratio;
         } else {
             size.y = size.x / ratio;
@@ -1214,16 +1222,125 @@ thread_local! {
 
 /// Has the thread the game steps on measure text as this one does.
 pub(crate) fn share_text_context() -> Box<dyn FnOnce() + Send> {
-    let (context, fonts) = (TEXT_CONTEXT.with_borrow(Clone::clone), FONTS.get());
+    let (context, fonts, faces) =
+        (TEXT_CONTEXT.with_borrow(Clone::clone), FONTS.get(), crate::rich_text::faces());
     Box::new(move || {
         TEXT_CONTEXT.set(context);
         FONTS.set(fonts);
+        crate::rich_text::set_faces(faces);
     })
 }
 
 /// How wide and tall `text` is at `size` points, wrapped at `width`: laid
 /// out with the drawing fonts while drawing, or estimated otherwise.
 fn measure_text(text: &str, size: f32, width: f32, rich: Option<f32>) -> (f32, f32) {
+    measure_text_in(text, size, width, rich, TextLook::default())
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct TextLook {
+    face: crate::rich_text::Face,
+    line: f32,
+}
+
+impl Default for TextLook {
+    fn default() -> Self {
+        TextLook { face: crate::rich_text::Face::default(), line: 1.0 }
+    }
+}
+
+fn text_look(tree: &InstanceTree, id: InstanceId) -> TextLook {
+    let line = extra_number(tree, id, "LineHeight").filter(|n| n.is_finite()).unwrap_or(1.0).clamp(1.0, 3.0);
+    TextLook { face: face_of(tree, id), line }
+}
+
+fn face_of(tree: &InstanceTree, id: InstanceId) -> crate::rich_text::Face {
+    if let Some(PropertyValue::String(t)) = extra(tree, id, "playlibre.face")
+        && let Some(f) = face_from_text(t)
+    {
+        return f;
+    }
+    if let Some(PropertyValue::String(t)) = extra(tree, id, "FontFace")
+        && let Some(f) = t
+            .strip_prefix(playlibre_instance::RICH_ATTRIBUTE)
+            .and_then(|t| t.strip_prefix("Font "))
+            .and_then(face_from_text)
+    {
+        return f;
+    }
+    if let Some(n) = extra_number(tree, id, "Font")
+        && let Some(name) = playlibre_script::reflection::enum_item("TextLabel", "Font", n as u32)
+    {
+        return face_from_name(name);
+    }
+    crate::rich_text::Face::default()
+}
+
+const HEAVY_FAMILIES: [&str; 4] = ["fredoka", "luckiest", "bangers", "denkone"];
+
+fn mono_family(family: &str) -> bool {
+    family.contains("mono") || family.contains("code")
+}
+
+fn face_from_text(text: &str) -> Option<crate::rich_text::Face> {
+    let mut parts = text.splitn(3, ' ');
+    let weight = match parts.next()? {
+        "Thin" => 100,
+        "ExtraLight" => 200,
+        "Light" => 300,
+        "Regular" => 400,
+        "Medium" => 500,
+        "SemiBold" => 600,
+        "Bold" => 700,
+        "ExtraBold" => 800,
+        "Heavy" => 900,
+        _ => return None,
+    };
+    let italic = parts.next()? == "Italic";
+    let family = parts.next().unwrap_or_default().to_ascii_lowercase();
+    let family = family.rsplit('/').next().unwrap_or_default();
+    let weight = if HEAVY_FAMILIES.iter().any(|h| family.contains(h)) { weight.max(700) } else { weight };
+    Some(crate::rich_text::Face::weighing(weight, mono_family(family), italic))
+}
+
+fn face_from_name(name: &str) -> crate::rich_text::Face {
+    let lower = name.to_ascii_lowercase();
+    let weight = if HEAVY_FAMILIES.iter().any(|h| lower.contains(h))
+        || ["bold", "black", "heavy"].iter().any(|w| lower.ends_with(w))
+    {
+        700
+    } else if lower.ends_with("semibold") || lower.ends_with("medium") {
+        600
+    } else if lower.ends_with("light") {
+        300
+    } else {
+        400
+    };
+    crate::rich_text::Face::weighing(weight, mono_family(&lower), lower.ends_with("italic"))
+}
+
+fn text_job(
+    text: &str,
+    size: f32,
+    look: TextLook,
+    colour: Color32,
+    width: f32,
+    rich: Option<f32>,
+) -> egui::text::LayoutJob {
+    let mut job = match rich {
+        Some(k) => crate::rich_text::job(text, size, look.face, colour, width, k),
+        None => crate::rich_text::plain_job(text, size, look.face, colour, width),
+    };
+    if look.line > 1.0 {
+        for s in &mut job.sections {
+            let row = s.format.font_id.size * 1.2;
+            s.format.line_height = Some(row * look.line);
+        }
+    }
+    job
+}
+
+fn measure_text_in(text: &str, size: f32, width: f32, rich: Option<f32>, look: TextLook) -> (f32, f32) {
     if text.is_empty() {
         return (0.0, 0.0);
     }
@@ -1235,22 +1352,17 @@ fn measure_text(text: &str, size: f32, width: f32, rich: Option<f32>) -> (f32, f
                 use std::hash::{BuildHasher, Hash, Hasher};
                 let mut h = foldhash::fast::FixedState::with_seed(0x51ce).build_hasher();
                 text.hash(&mut h);
-                [size, width, rich.unwrap_or(-1.0), ctx.pixels_per_point()].map(f32::to_bits).hash(&mut h);
+                [size, width, rich.unwrap_or(-1.0), ctx.pixels_per_point(), look.line]
+                    .map(f32::to_bits)
+                    .hash(&mut h);
+                look.face.hash(&mut h);
                 FONTS.get().hash(&mut h);
                 h.finish()
             };
             if let Some(found) = MEASURED.with_borrow(|m| m.get(&key).copied()) {
                 return found;
             }
-            let job = match rich {
-                Some(k) => crate::rich_text::job(text, size, Color32::WHITE, width, k),
-                None => egui::text::LayoutJob::simple(
-                    text.to_owned(),
-                    crate::rich_text::font(size),
-                    Color32::WHITE,
-                    width,
-                ),
-            };
+            let job = text_job(text, size, look, Color32::WHITE, width, rich);
             let galley = ctx.fonts_mut(|f| f.layout_job(job));
             let found = (galley.size().x, galley.size().y);
             MEASURED.with_borrow_mut(|m| {
@@ -1322,7 +1434,8 @@ fn automatic(tree: &InstanceTree, id: InstanceId, size: Vec2, k: f32) -> Vec2 {
         // grows downwards by as many lines as it wraps to, as on the reference platform.
         let wraps = tree.get_bool(id, Property::TextWrapped) == Some(true) && !grow_x;
         let width = if wraps { inner.width().max(1.0) } else { f32::INFINITY };
-        let (w, h) = measure_text(&text, text_size, width, is_rich(tree, id).then_some(k));
+        let (w, h) =
+            measure_text_in(&text, text_size, width, is_rich(tree, id).then_some(k), text_look(tree, id));
         extent.x = extent.x.max(inner.min.x + w + pad_right);
         extent.y = extent.y.max(inner.min.y + h + pad_bottom);
     }
@@ -1593,10 +1706,10 @@ fn draw_text(
         Some(2) if !scaled && !rich => Truncate::SplitWord,
         _ => Truncate::No,
     };
+    let look = text_look(tree, id);
     let lay_text = |text: &str, size: f32| {
         let width = if wrapped { rect.width().max(1.0) } else { f32::INFINITY };
-        let mut job =
-            egui::text::LayoutJob::simple(text.to_owned(), crate::rich_text::font(size), colour, width);
+        let mut job = text_job(text, size, look, colour, width, None);
         job.halign = halign;
         painter.layout_job(job)
     };
@@ -1611,11 +1724,7 @@ fn draw_text(
     };
     let lay = |size: f32| {
         let width = if wrapped || scaled { rect.width().max(1.0) } else { f32::INFINITY };
-        let mut job = if rich {
-            crate::rich_text::job(&text, size, colour, width, scale)
-        } else {
-            egui::text::LayoutJob::simple(text.clone(), crate::rich_text::font(size), colour, width)
-        };
+        let mut job = text_job(&text, size, look, colour, width, rich.then_some(scale));
         job.halign = halign;
         painter.layout_job(job)
     };
@@ -1635,7 +1744,8 @@ fn draw_text(
             for v in [rect.width(), rect.height(), least, most, scale] {
                 v.to_bits().hash(&mut h);
             }
-            (rich, wrapped).hash(&mut h);
+            (rich, wrapped, look.face).hash(&mut h);
+            look.line.to_bits().hash(&mut h);
             h.finish()
         };
         let lo = FITS.with_borrow(|f| f.get(&key).copied()).unwrap_or_else(|| {
@@ -1742,6 +1852,7 @@ fn stroke_of(tree: &InstanceTree, id: InstanceId) -> Option<(Color32, f32)> {
 
 /// An image label's or button's picture, tinted and scaled as it says.
 /// Draws an image object's picture: round when it has a UI corner.
+#[allow(clippy::too_many_arguments)]
 fn draw_image(
     painter: &egui::Painter,
     tree: &InstanceTree,
@@ -1750,6 +1861,7 @@ fn draw_image(
     round: f32,
     darker: bool,
     hovered: bool,
+    k: f32,
 ) {
     let mut name = match action_image(tree, id) {
         Some(image) => image,
@@ -1762,7 +1874,8 @@ fn draw_image(
     {
         name = hover.clone();
     }
-    let found = crate::images::texture(painter.ctx(), &name);
+    let pixelated = extra_enum(tree, id, "ResampleMode") == Some(1);
+    let found = crate::images::texture_sampled(painter.ctx(), &name, pixelated);
     crate::gui_pieces::note_look(|| crate::gui_pieces::Look::Picture(name, found));
     let Some((texture, picture)) = found else { return };
     let scale = match tree.get_enum(id, Property::ScaleType) {
@@ -1770,11 +1883,6 @@ fn draw_image(
         _ => playlibre_instance::ScaleType::Stretch,
     };
     let (shown, size) = image_rect(tree, id, picture);
-    let (at, uv) = crate::images::placement(rect, size, scale);
-    let uv = Rect::from_min_max(
-        shown.min + uv.min.to_vec2() * shown.size(),
-        shown.min + uv.max.to_vec2() * shown.size(),
-    );
     let mut tint = tree
         .get_color(id, Property::ImageColor)
         .or_else(|| extra_color(tree, id, "ImageColor3"))
@@ -1788,6 +1896,37 @@ fn draw_image(
         return;
     }
     let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    match scale {
+        playlibre_instance::ScaleType::Slice => {
+            let centre =
+                extra(tree, id, "SliceCenter").and_then(|v| playlibre_instance::rich_numbers(v, "Rect"));
+            let slice_scale = extra_number(tree, id, "SliceScale").unwrap_or(1.0);
+            let quads = sliced(rect, shown, size, centre.as_deref(), slice_scale * k);
+            painter.add(quads_mesh(texture, &quads, color(tint, alpha)));
+            return;
+        }
+        playlibre_instance::ScaleType::Tile => {
+            let tile = res2(
+                extra(tree, id, "TileSize")
+                    .and_then(|v| match v {
+                        PropertyValue::UDim2(u) => Some(*u),
+                        _ => None,
+                    })
+                    .unwrap_or(UDim2::new(1.0, 0.0, 1.0, 0.0)),
+                Vec2::new(rect.width(), rect.height()),
+                k,
+            );
+            let quads = tiled(rect, shown, egui::vec2(tile.x, tile.y));
+            painter.add(quads_mesh(texture, &quads, color(tint, alpha)));
+            return;
+        }
+        _ => {}
+    }
+    let (at, uv) = crate::images::placement(rect, size, scale);
+    let uv = Rect::from_min_max(
+        shown.min + uv.min.to_vec2() * shown.size(),
+        shown.min + uv.max.to_vec2() * shown.size(),
+    );
     if round <= 0.0 {
         painter.image(texture, at, uv, color(tint, alpha));
         return;
@@ -1825,6 +1964,76 @@ fn draw_image(
         mesh.indices.extend([0, 1 + i, 1 + (i + 1) % n]);
     }
     painter.add(egui::Shape::mesh(mesh));
+}
+
+fn sliced(
+    rect: Rect,
+    shown: Rect,
+    size: egui::Vec2,
+    centre: Option<&[f32]>,
+    scale: f32,
+) -> Vec<(Rect, Rect)> {
+    let whole = vec![(rect, shown)];
+    let Some(&[x0, y0, x1, y1]) = centre else { return whole };
+    if size.x <= 0.0 || size.y <= 0.0 || [x0, y0, x1, y1, scale].iter().any(|n| !n.is_finite()) {
+        return whole;
+    }
+    let (x0, y0) = (x0.clamp(0.0, size.x), y0.clamp(0.0, size.y));
+    let (x1, y1) = (x1.clamp(x0, size.x), y1.clamp(y0, size.y));
+    let scale = scale.max(0.0);
+    let edges = |near: f32, far: f32, room: f32| {
+        let (near, far) = (near * scale, far * scale);
+        let fit = if near + far > room && near + far > 0.0 { room / (near + far) } else { 1.0 };
+        (near * fit, far * fit)
+    };
+    let (left, right) = edges(x0, size.x - x1, rect.width());
+    let (top, bottom) = edges(y0, size.y - y1, rect.height());
+    let xs = [rect.min.x, rect.min.x + left, rect.max.x - right, rect.max.x];
+    let ys = [rect.min.y, rect.min.y + top, rect.max.y - bottom, rect.max.y];
+    let us = [0.0, x0 / size.x, x1 / size.x, 1.0].map(|u| shown.min.x + u * shown.width());
+    let vs = [0.0, y0 / size.y, y1 / size.y, 1.0].map(|v| shown.min.y + v * shown.height());
+    let mut out = Vec::with_capacity(9);
+    for j in 0..3 {
+        for i in 0..3 {
+            let at = Rect::from_min_max(Pos2::new(xs[i], ys[j]), Pos2::new(xs[i + 1], ys[j + 1]));
+            if at.width() > 0.0 && at.height() > 0.0 {
+                out.push((at, Rect::from_min_max(Pos2::new(us[i], vs[j]), Pos2::new(us[i + 1], vs[j + 1]))));
+            }
+        }
+    }
+    out
+}
+
+fn tiled(rect: Rect, shown: Rect, tile: egui::Vec2) -> Vec<(Rect, Rect)> {
+    if !(tile.x.is_finite() && tile.y.is_finite()) || tile.x < 0.5 || tile.y < 0.5 {
+        return Vec::new();
+    }
+    let across = (rect.width() / tile.x).ceil().max(0.0) as usize;
+    let down = (rect.height() / tile.y).ceil().max(0.0) as usize;
+    if across.saturating_mul(down) > 16_384 {
+        return vec![(rect, shown)];
+    }
+    let mut out = Vec::with_capacity(across * down);
+    for j in 0..down {
+        for i in 0..across {
+            let min = rect.min + egui::vec2(i as f32 * tile.x, j as f32 * tile.y);
+            let at = Rect::from_min_size(min, tile);
+            let cut = at.intersect(rect);
+            let f0 = (cut.min - at.min) / tile;
+            let f1 = (cut.max - at.min) / tile;
+            let uv = Rect::from_min_max(shown.min + f0 * shown.size(), shown.min + f1 * shown.size());
+            out.push((cut, uv));
+        }
+    }
+    out
+}
+
+fn quads_mesh(texture: egui::TextureId, quads: &[(Rect, Rect)], tint: Color32) -> egui::Shape {
+    let mut mesh = egui::Mesh::with_texture(texture);
+    for (at, uv) in quads {
+        mesh.add_rect_with_uv(*at, *uv, tint);
+    }
+    egui::Shape::mesh(mesh)
 }
 
 /// The picture an input action label shows instead of its text, if any.
@@ -2074,6 +2283,7 @@ fn draw_child(
                 round,
                 class == ClassKind::ImageButton && hovered,
                 class == ClassKind::ImageButton && hovered,
+                k,
             );
         }
         let size = tree.get_number(child, Property::TextSize).unwrap_or(14.0).max(1.0) as f32 * k;
@@ -3178,6 +3388,60 @@ pub fn hotbar(ui: &egui::Ui, tree: &InstanceTree, tools: &[(InstanceId, bool)]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sliced_and_tiled_pictures() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 40.0));
+        let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        let quads = sliced(rect, whole, egui::vec2(32.0, 32.0), Some(&[8.0, 8.0, 24.0, 24.0]), 1.0);
+        assert_eq!(quads.len(), 9);
+        assert_eq!(quads[0].0, Rect::from_min_size(Pos2::ZERO, egui::vec2(8.0, 8.0)));
+        assert_eq!(quads[0].1, Rect::from_min_max(Pos2::ZERO, Pos2::new(0.25, 0.25)));
+        assert_eq!(quads[4].0, Rect::from_min_max(Pos2::new(8.0, 8.0), Pos2::new(92.0, 32.0)));
+        let small = Rect::from_min_size(Pos2::ZERO, egui::vec2(8.0, 8.0));
+        let quads = sliced(small, whole, egui::vec2(32.0, 32.0), Some(&[8.0, 8.0, 24.0, 24.0]), 1.0);
+        assert_eq!(quads[0].0, Rect::from_min_size(Pos2::ZERO, egui::vec2(4.0, 4.0)));
+        assert_eq!(sliced(rect, whole, egui::vec2(32.0, 32.0), None, 1.0), vec![(rect, whole)]);
+        let tiles = tiled(rect, whole, egui::vec2(30.0, 30.0));
+        assert_eq!(tiles.len(), 8);
+        let last = tiles.last().unwrap();
+        assert_eq!(last.0, Rect::from_min_max(Pos2::new(90.0, 30.0), Pos2::new(100.0, 40.0)));
+        assert!((last.1.max.x - 1.0 / 3.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fonts_pick_the_nearest_cut() {
+        use crate::rich_text::{Face, Weight};
+        assert_eq!(face_from_name("GothamBold").weight, Weight::Bold);
+        assert_eq!(face_from_name("SourceSansLight").weight, Weight::Light);
+        assert_eq!(face_from_name("FredokaOne").weight, Weight::Bold);
+        assert!(face_from_name("Code").mono);
+        assert!(face_from_name("SourceSansItalic").italic);
+        assert_eq!(face_from_name("Gotham"), Face::default());
+        let f = face_from_text("SemiBold Normal rbxasset://fonts/families/GothamSSm.json").unwrap();
+        assert_eq!(f.weight, Weight::Semibold);
+        assert!(face_from_text("Regular Normal rbxasset://fonts/families/RobotoMono.json").unwrap().mono);
+        assert_eq!(
+            face_from_text("Regular Normal rbxasset://fonts/families/LuckiestGuy.json").unwrap().weight,
+            Weight::Bold
+        );
+    }
+
+    #[test]
+    fn aspect_ratios_can_follow_one_side() {
+        let mut tree = InstanceTree::new();
+        let root = tree.root();
+        let screen = gui(&mut tree, ClassKind::ScreenGui, root, "S");
+        let frame = gui(&mut tree, ClassKind::Frame, screen, "F");
+        let aspect = tree.create(ClassKind::UIAspectRatioConstraint, "A").unwrap();
+        tree.set_parent(aspect, Some(frame)).unwrap();
+        set(&mut tree, aspect, Property::AspectRatio, PropertyValue::Number(2.0));
+        assert_eq!(constrained_now(&tree, frame, Vec2::new(200.0, 50.0), 1.0), Vec2::new(100.0, 50.0));
+        tree.set_extra(aspect, "AspectType", Some(PropertyValue::Number(1.0))).unwrap();
+        assert_eq!(constrained_now(&tree, frame, Vec2::new(200.0, 50.0), 1.0), Vec2::new(200.0, 100.0));
+        tree.set_extra(aspect, "DominantAxis", Some(PropertyValue::Number(1.0))).unwrap();
+        assert_eq!(constrained_now(&tree, frame, Vec2::new(200.0, 50.0), 1.0), Vec2::new(100.0, 50.0));
+    }
 
     #[test]
     fn typewriter_text_and_text_cut_short() {

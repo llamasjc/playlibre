@@ -63,6 +63,10 @@ const DISPLAY: &str = "display";
 const DISPLAY_BOLD: &str = "display-bold";
 const LIGHT: &str = "light";
 
+pub fn has_faces(families: &std::collections::BTreeMap<FontFamily, Vec<String>>) -> bool {
+    [DISPLAY, DISPLAY_BOLD, LIGHT].iter().all(|n| families.contains_key(&FontFamily::Name((*n).into())))
+}
+
 /// The semibold cut, for headings, tabs and buttons.
 pub fn display(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(DISPLAY.into()))

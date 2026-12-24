@@ -309,6 +309,8 @@ pub enum ScaleType {
     Fit,
     /// Covering the box, keeping its shape; the overhang is cut off.
     Crop,
+    Slice,
+    Tile,
 }
 
 /// Where a press is in its life: just down, held and moving, or let go.
@@ -768,6 +770,8 @@ impl EnumKind {
                 E::ScaleType(ScaleType::Stretch),
                 E::ScaleType(ScaleType::Fit),
                 E::ScaleType(ScaleType::Crop),
+                E::ScaleType(ScaleType::Slice),
+                E::ScaleType(ScaleType::Tile),
             ],
             EnumKind::ActuatorType => &[
                 E::ActuatorType(ActuatorType::None),
@@ -1048,6 +1052,8 @@ impl EnumValue {
                 ScaleType::Stretch => "stretch",
                 ScaleType::Fit => "fit",
                 ScaleType::Crop => "crop",
+                ScaleType::Slice => "slice",
+                ScaleType::Tile => "tile",
             },
             EnumValue::ActuatorType(a) => match a {
                 ActuatorType::None => "none",
