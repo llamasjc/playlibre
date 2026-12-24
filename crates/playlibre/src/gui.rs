@@ -4,6 +4,7 @@
 //! starter GUIs are shown as a preview so they can be laid out and selected.
 
 use bevy_egui::egui::{self, Align2, Color32, Pos2, Rect, Stroke, StrokeKind};
+use playlibre_instance::curves;
 use playlibre_instance::{
     ClassKind, Color3, InstanceId, InstanceTree, Property, PropertyValue, UDim, UDim2, Vec2, Vec3,
 };
@@ -544,7 +545,8 @@ fn arrange_now(
         let parent_size = Vec2::new(rect.width(), rect.height());
         let cell = res2(udim2(tree, grid, Property::CellSize), parent_size, k);
         let gap = res2(udim2(tree, grid, Property::CellPadding), parent_size, k);
-        let (cw, ch) = (cell.x.max(0.0), cell.y.max(0.0));
+        let cell = at_ratio(tree, grid, Vec2::new(cell.x.max(0.0), cell.y.max(0.0)), parent_size);
+        let (cw, ch) = (cell.x, cell.y);
         let rows_first = tree.get_enum(grid, Property::FillDirection)
             != Some(playlibre_instance::EnumValue::FillDirection(
                 playlibre_instance::FillDirection::Vertical,
@@ -603,7 +605,7 @@ fn arrange_now(
     let sized: Vec<(InstanceId, ClassKind, egui::Vec2)> = items
         .into_iter()
         .map(|(c, class)| {
-            let size = constrained(tree, c, size_in(tree, c, parent_size, k), k);
+            let size = constrained(tree, c, size_in(tree, c, parent_size, k), parent_size, k);
             (c, class, egui::vec2(size.x.max(0.0), size.y.max(0.0)))
         })
         .collect();
@@ -932,9 +934,9 @@ impl Flow {
 
 /// A GUI object's size after its UI scale, size constraint and aspect
 /// ratio constraint.
-fn constrained(tree: &InstanceTree, id: InstanceId, size: Vec2, k: f32) -> Vec2 {
-    let Some(print) = print_of(id) else { return constrained_now(tree, id, size, k) };
-    let key = (id, print, [size.x.to_bits(), size.y.to_bits(), k.to_bits()]);
+fn constrained(tree: &InstanceTree, id: InstanceId, size: Vec2, parent: Vec2, k: f32) -> Vec2 {
+    let Some(print) = print_of(id) else { return constrained_now(tree, id, size, parent, k) };
+    let key = (id, print, [size.x, size.y, parent.x, parent.y, k].map(f32::to_bits));
     let found = MEMO.with_borrow_mut(|m| {
         let pass = m.pass;
         m.sizes.get_mut(&key).map(|(s, used)| {
@@ -945,7 +947,7 @@ fn constrained(tree: &InstanceTree, id: InstanceId, size: Vec2, k: f32) -> Vec2 
     if let Some(s) = found {
         return s;
     }
-    let s = constrained_now(tree, id, size, k);
+    let s = constrained_now(tree, id, size, parent, k);
     MEMO.with_borrow_mut(|m| {
         let pass = m.pass;
         m.sizes.insert(key, (s, pass));
@@ -986,7 +988,7 @@ struct Memo {
     /// Which tree the prints are of (its address), and how far into its
     /// touched and moved logs they had read.
     synced: Option<(usize, usize, usize)>,
-    sizes: foldhash::HashMap<(InstanceId, u64, [u32; 3]), (Vec2, u64)>,
+    sizes: foldhash::HashMap<(InstanceId, u64, [u32; 5]), (Vec2, u64)>,
     arranged: foldhash::HashMap<ArrangeKey, (Placed, u64)>,
     unseen: foldhash::HashMap<(InstanceId, u64, [u32; 3]), (Unseen, u64)>,
 }
@@ -1185,7 +1187,23 @@ pub(crate) fn print_of(id: InstanceId) -> Option<u64> {
     MEMO.with_borrow(|m| m.prints.get(&id).copied())
 }
 
-fn constrained_now(tree: &InstanceTree, id: InstanceId, size: Vec2, k: f32) -> Vec2 {
+/// `size` at the ratio an aspect ratio constraint inside `id` asks for. It
+/// fits inside `size` itself or, with ScaleWithParentSize, inside `parent`;
+/// its DominantAxis keeps its length where the other then fits.
+fn at_ratio(tree: &InstanceTree, id: InstanceId, size: Vec2, parent: Vec2) -> Vec2 {
+    let Some(aspect) = child_of_class(tree, id, ClassKind::UIAspectRatioConstraint) else { return size };
+    let ratio = tree.get_number(aspect, Property::AspectRatio).unwrap_or(1.0).max(0.001) as f32;
+    let most = if extra_enum(tree, aspect, "AspectType") == Some(1) { parent } else { size };
+    if extra_enum(tree, aspect, "DominantAxis") == Some(1) {
+        let y = size.y.min(most.y);
+        if y * ratio <= most.x { Vec2::new(y * ratio, y) } else { Vec2::new(most.x, most.x / ratio) }
+    } else {
+        let x = size.x.min(most.x);
+        if x / ratio <= most.y { Vec2::new(x, x / ratio) } else { Vec2::new(most.y * ratio, most.y) }
+    }
+}
+
+fn constrained_now(tree: &InstanceTree, id: InstanceId, size: Vec2, parent: Vec2, k: f32) -> Vec2 {
     let mut size = automatic(tree, id, size, k);
     if let Some(limits) = child_of_class(tree, id, ClassKind::UISizeConstraint) {
         let lo = vec2(tree, limits, Property::MinSize);
@@ -1196,23 +1214,7 @@ fn constrained_now(tree: &InstanceTree, id: InstanceId, size: Vec2, k: f32) -> V
     }
     let own = own_scale(tree, id);
     size = Vec2::new(size.x * own, size.y * own);
-    if let Some(aspect) = child_of_class(tree, id, ClassKind::UIAspectRatioConstraint) {
-        let ratio = tree.get_number(aspect, Property::AspectRatio).unwrap_or(1.0).max(0.001) as f32;
-        let scales_with_parent = extra_enum(tree, aspect, "AspectType") == Some(1);
-        let height_rules = extra_enum(tree, aspect, "DominantAxis") == Some(1);
-        if scales_with_parent {
-            if height_rules {
-                size.x = size.y * ratio;
-            } else {
-                size.y = size.x / ratio;
-            }
-        } else if size.x > size.y * ratio {
-            size.x = size.y * ratio;
-        } else {
-            size.y = size.x / ratio;
-        }
-    }
-    size
+    at_ratio(tree, id, size, Vec2::new(parent.x * own, parent.y * own))
 }
 
 thread_local! {
@@ -1480,7 +1482,7 @@ fn list_content(
     let sizes: Vec<egui::Vec2> = items
         .iter()
         .map(|(c, _)| {
-            let s = constrained(tree, *c, size_in(tree, *c, parent, k), k);
+            let s = constrained(tree, *c, size_in(tree, *c, parent, k), parent, k);
             egui::vec2(s.x.max(0.0), s.y.max(0.0))
         })
         .collect();
@@ -1490,7 +1492,7 @@ fn list_content(
 /// Where a GUI object sits inside its parent's rectangle.
 pub fn layout(tree: &InstanceTree, id: InstanceId, parent: Rect, k: f32) -> Rect {
     let parent_size = Vec2::new(parent.width(), parent.height());
-    let size = constrained(tree, id, size_in(tree, id, parent_size, k), k);
+    let size = constrained(tree, id, size_in(tree, id, parent_size, k), parent_size, k);
     let pos = res2(udim2(tree, id, Property::GuiPosition), parent_size, k);
     let anchor = vec2(tree, id, Property::AnchorPoint);
     let min = Pos2::new(parent.min.x + pos.x - anchor.x * size.x, parent.min.y + pos.y - anchor.y * size.y);
@@ -2228,11 +2230,13 @@ fn draw_child(
     if reach.intersects(painter.clip_rect()) {
         add(None, &mut reaches);
         let round = rounding(tree, child, r, k);
+        let gradient = gradient_of(tree, child);
+        let next_shape = || painter.ctx().graphics_mut(|g| g.entry(painter.layer_id()).next_idx());
         let alpha = 1.0 - tree.get_number(child, Property::BackgroundTransparency).unwrap_or(0.0) as f32;
         // A solid frame over the whole screen hides the 3D view (see `COVER`).
         if alpha >= 0.999
             && group.is_none_or(|(_, fade)| fade >= 0.999)
-            && gradient_of(tree, child).is_none_or(|g| g.transparency.0.max(g.transparency.1) < 0.001)
+            && gradient.as_ref().is_none_or(Gradient::solid)
             && r.expand(1.0).contains_rect(COVER.get().0)
             && painter.clip_rect().expand(1.0).contains_rect(COVER.get().0)
         {
@@ -2246,11 +2250,10 @@ fn draw_child(
             shadow.draw_behind(painter, r, round);
         }
         if alpha > 0.0 {
-            match gradient_of(tree, child) {
-                Some(g) => fill_gradient(painter, r, round, background, alpha, &g),
-                None => {
-                    painter.rect_filled(r, round, color(background, alpha));
-                }
+            let start = gradient.as_ref().map(|_| next_shape());
+            painter.rect_filled(r, round, color(background, alpha));
+            if let Some((g, start)) = gradient.as_ref().zip(start) {
+                gradient_since(painter, start, r, g);
             }
         }
         if border > 0.0 && alpha > 0.0 {
@@ -2264,7 +2267,12 @@ fn draw_child(
         let (boxed, side) = stroke_mode(tree, child);
         let on_text = is_text(class) && !boxed;
         if let Some((c, width)) = stroke.filter(|_| !on_text) {
+            let over = child_of_class(tree, child, ClassKind::UIStroke).and_then(|s| gradient_of(tree, s));
+            let start = over.as_ref().map(|_| next_shape());
             painter.rect_stroke(r, round, Stroke::new(width, c), side);
+            if let Some((g, start)) = over.as_ref().zip(start) {
+                gradient_since(painter, start, r, g);
+            }
         }
         if class == ClassKind::Frame && crate::viewport_frame::is_viewport(tree, child) {
             crate::viewport_frame::draw(painter, tree, child, r);
@@ -2273,6 +2281,7 @@ fn draw_child(
             crate::gui_pieces::note_moving();
             crate::video_frame::draw(painter, tree, child, r);
         }
+        let content = gradient.as_ref().map(|_| next_shape());
         let action_image = class == ClassKind::TextLabel && action_image(tree, child).is_some();
         if matches!(class, ClassKind::ImageLabel | ClassKind::ImageButton) || action_image {
             draw_image(
@@ -2326,6 +2335,9 @@ fn draw_child(
                 );
             }
             draw_text(painter, r, tree, child, inner, text, size, color(text_color, text_alpha), outline, k);
+        }
+        if let Some((g, start)) = gradient.as_ref().zip(content) {
+            gradient_since(painter, start, r, g);
         }
         if boxes.navigated == Some(child) {
             // A light ring with a dark edge, seen on any background.
@@ -2736,14 +2748,16 @@ fn rounded_outline(rect: Rect, radius: f32) -> Vec<Pos2> {
     out
 }
 
-/// A gradient over a GUI object's background: its two end colours and
-/// transparencies, which way it runs (degrees clockwise) and its shift.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// A gradient over a GUI object: its colours and transparencies from start
+/// to end, which way it runs (degrees clockwise), its shift and how much of
+/// the object it spans.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Gradient {
-    pub colours: (Color3, Color3),
-    pub transparency: (f32, f32),
+    pub colours: Vec<(f32, Color3)>,
+    pub transparency: Vec<(f32, f32)>,
     pub rotation: f32,
     pub offset: Vec2,
+    pub scale: f32,
 }
 
 /// The enabled UIGradient inside `id`, if there is one.
@@ -2755,14 +2769,23 @@ pub fn gradient_of(tree: &InstanceTree, id: InstanceId) -> Option<Gradient> {
     let c = |p| tree.get_color(g, p).unwrap_or(Color3::WHITE);
     let n = |p| tree.get_number(g, p).unwrap_or(0.0) as f32;
     Some(Gradient {
-        colours: (c(Property::GradientColor0), c(Property::GradientColor1)),
-        transparency: (n(Property::GradientTransparency0), n(Property::GradientTransparency1)),
+        colours: curves::colour_sequence(tree, g, "Color")
+            .unwrap_or_else(|| vec![(0.0, c(Property::GradientColor0)), (1.0, c(Property::GradientColor1))]),
+        transparency: curves::number_sequence(tree, g, "Transparency").unwrap_or_else(|| {
+            vec![(0.0, n(Property::GradientTransparency0)), (1.0, n(Property::GradientTransparency1))]
+        }),
         rotation: n(Property::GradientRotation),
         offset: vec2(tree, g, Property::GradientOffset),
+        scale: extra_number(tree, g, "Scale").unwrap_or(1.0).max(0.001),
     })
 }
 
 impl Gradient {
+    /// Whether nothing of it is see-through.
+    fn solid(&self) -> bool {
+        self.transparency.iter().all(|t| t.1 < 0.001)
+    }
+
     /// How far along the gradient (0 at its start, 1 at its end) a point
     /// in `rect` is. Turned, it still runs corner to corner.
     pub fn along(&self, rect: Rect, at: Pos2) -> f32 {
@@ -2773,35 +2796,115 @@ impl Gradient {
         if half <= 0.0 {
             return 0.0;
         }
-        (((at - centre).dot(dir) / half + 1.0) / 2.0).clamp(0.0, 1.0)
+        ((at - centre).dot(dir) / (half * self.scale) + 1.0) / 2.0
+    }
+
+    /// Where along it the colour or transparency turns a corner.
+    fn corners(&self) -> Vec<f32> {
+        let mut all: Vec<f32> =
+            self.colours.iter().map(|c| c.0).chain(self.transparency.iter().map(|t| t.0)).collect();
+        all.sort_by(f32::total_cmp);
+        all.dedup_by(|a, b| (*a - *b).abs() < 1e-5);
+        all
     }
 
     /// The colour multiplier and opacity at `t` along it.
     pub fn at(&self, t: f32) -> (Color3, f32) {
-        let colour = self.colours.0.lerp(self.colours.1, t);
-        let transparency = self.transparency.0 + (self.transparency.1 - self.transparency.0) * t;
-        (colour, (1.0 - transparency).clamp(0.0, 1.0))
+        let transparency = curves::number_at(&self.transparency, t);
+        (curves::colour_at(&self.colours, t), (1.0 - transparency).clamp(0.0, 1.0))
     }
 }
 
-/// Fills `rect` (with rounded corners) in `base` tinted by a gradient.
-fn fill_gradient(painter: &egui::Painter, rect: Rect, round: f32, base: Color3, alpha: f32, g: &Gradient) {
+/// Tints everything drawn on `painter`'s layer since `start` by a gradient
+/// over `rect`.
+fn gradient_since(painter: &egui::Painter, start: egui::layers::ShapeIdx, rect: Rect, g: &Gradient) {
     let ctx = painter.ctx();
-    let shape = egui::epaint::ClippedShape {
-        clip_rect: painter.clip_rect(),
-        shape: egui::Shape::rect_filled(rect, round, Color32::WHITE),
-    };
-    for primitive in ctx.tessellate(vec![shape], ctx.pixels_per_point()) {
-        let egui::epaint::Primitive::Mesh(mut mesh) = primitive.primitive else { continue };
-        for v in &mut mesh.vertices {
-            let (tint, opacity) = g.at(g.along(rect, v.pos));
-            // The edge's softening comes through as the vertex's own alpha.
-            let edge = v.color.a() as f32 / 255.0;
-            let c = Color3::new(base.r * tint.r, base.g * tint.g, base.b * tint.b);
-            v.color = color(c, alpha * opacity * edge);
+    let font_size = ctx.fonts(|f| f.font_image_size());
+    let mut tess = egui::epaint::Tessellator::new(
+        ctx.pixels_per_point(),
+        ctx.tessellation_options(|o| *o),
+        font_size,
+        Vec::new(),
+    );
+    let corners = g.corners();
+    ctx.graphics_mut(|layers| {
+        let list = layers.entry(painter.layer_id());
+        for i in start.0..list.next_idx().0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                if matches!(s.shape, egui::Shape::Callback(_) | egui::Shape::Noop) {
+                    return;
+                }
+                let mut mesh = egui::Mesh::default();
+                tess.tessellate_shape(std::mem::replace(&mut s.shape, egui::Shape::Noop), &mut mesh);
+                for t in &corners {
+                    split_mesh(&mut mesh, |p| g.along(rect, p) - t);
+                }
+                for v in &mut mesh.vertices {
+                    let (tint, opacity) = g.at(g.along(rect, v.pos));
+                    let by = |c: u8, k: f32| (f32::from(c) * k.clamp(0.0, 1.0) * opacity).round() as u8;
+                    let c = v.color;
+                    v.color = Color32::from_rgba_premultiplied(
+                        by(c.r(), tint.r),
+                        by(c.g(), tint.g),
+                        by(c.b(), tint.b),
+                        by(c.a(), 1.0),
+                    );
+                }
+                s.shape = egui::Shape::mesh(mesh);
+            });
         }
-        painter.add(egui::Shape::mesh(mesh));
+    });
+}
+
+/// Cuts the triangles that `side` is zero across in two along that line.
+fn split_mesh(mesh: &mut egui::Mesh, side: impl Fn(Pos2) -> f32) {
+    let sides: Vec<f32> = mesh.vertices.iter().map(|v| side(v.pos)).collect();
+    let crosses = |a: f32, b: f32| a.min(b) < -1e-4 && a.max(b) > 1e-4;
+    let whole = std::mem::take(&mut mesh.indices);
+    let mut indices = Vec::with_capacity(whole.len());
+    for t in whole.chunks_exact(3) {
+        let s = [0, 1, 2].map(|i| sides[t[i] as usize]);
+        if !(crosses(s[0], s[1]) || crosses(s[1], s[2]) || crosses(s[2], s[0])) {
+            indices.extend_from_slice(t);
+            continue;
+        }
+        let mut parts: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+        for i in 0..3 {
+            let (a, b) = (i, (i + 1) % 3);
+            if s[a] <= 1e-4 {
+                parts[0].push(t[a]);
+            }
+            if s[a] >= -1e-4 {
+                parts[1].push(t[a]);
+            }
+            if crosses(s[a], s[b]) {
+                let k = s[a] / (s[a] - s[b]);
+                let (p, q) = (mesh.vertices[t[a] as usize], mesh.vertices[t[b] as usize]);
+                let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * k).round() as u8;
+                let (c, d) = (p.color, q.color);
+                let color = Color32::from_rgba_premultiplied(
+                    mix(c.r(), d.r()),
+                    mix(c.g(), d.g()),
+                    mix(c.b(), d.b()),
+                    mix(c.a(), d.a()),
+                );
+                let new = mesh.vertices.len() as u32;
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: p.pos.lerp(q.pos, k),
+                    uv: p.uv.lerp(q.uv, k),
+                    color,
+                });
+                parts[0].push(new);
+                parts[1].push(new);
+            }
+        }
+        for part in parts {
+            for i in 2..part.len() {
+                indices.extend([part[0], part[i - 1], part[i]]);
+            }
+        }
     }
+    mesh.indices = indices;
 }
 
 /// Draws a proximity prompt bubble centred at `at`: the key to press, what
@@ -2966,6 +3069,7 @@ pub fn billboards(
     let now = millis(ui.ctx());
     sizes_on(tree);
     crate::gui_pieces::begin_hanging(ui.ctx());
+    let player = player_gui.and_then(|g| tree.parent(g).ok().flatten()).map(|p| PropertyValue::Ref(Some(p)));
     let mut boards = tree.descendants_of_class(tree.workspace(), ClassKind::BillboardGui);
     if let Some(root) = player_gui {
         boards.extend(player_boards(tree, root));
@@ -2987,8 +3091,25 @@ pub fn billboards(
             Some(&PropertyValue::Vec3(v)) => v,
             _ => Vec3::default(),
         };
-        let offset = tree.get_vec3(board, Property::StudsOffset).unwrap_or_default();
-        let at = pos + offset + world_offset;
+        if player.is_some() && tree.get_extra(board, "PlayerToHideFrom").ok().flatten() == player {
+            continue;
+        }
+        let kept = |name| match extra(tree, board, name) {
+            Some(&PropertyValue::Vec3(v)) if v != Vec3::ZERO => Some(v),
+            _ => None,
+        };
+        let axes = [gt.right(), gt.up(), gt.back()].map(|d| Vec3::new(d.x, d.y, d.z));
+        let mut offset = tree.get_vec3(board, Property::StudsOffset).unwrap_or_default();
+        let mut world_offset = world_offset;
+        if let Some(by) = kept("ExtentsOffset") {
+            let half = axes.map(|axis| extent_along(tree, part, axis));
+            offset = offset + Vec3::new(by.x * half[0], by.y * half[1], by.z * half[2]);
+        }
+        if let Some(by) = kept("ExtentsOffsetWorldSpace") {
+            let half = UNITS.map(|axis| extent_along(tree, part, axis));
+            world_offset = world_offset + Vec3::new(by.x * half[0], by.y * half[1], by.z * half[2]);
+        }
+        let at = pos + axes[0] * offset.x + axes[1] * offset.y + axes[2] * offset.z + world_offset;
         let hangs = BVec3::new(at.x, at.y, at.z);
         let world = hangs + crate::kept_gui::lag(part);
         let distance = (world - eye).length();
@@ -3056,6 +3177,30 @@ pub fn billboards(
     }
     sizes_off();
     hit
+}
+
+const UNITS: [Vec3; 3] = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+
+/// How far `part`, or the parts in a model, reach from the middle along `axis`.
+fn extent_along(tree: &InstanceTree, part: InstanceId, axis: Vec3) -> f32 {
+    let reach = |p: InstanceId| {
+        let half = tree.get_vec3(p, Property::Size)? * 0.5;
+        let turn = playlibre_instance::Rotation::from_orientation(tree.get_vec3(p, Property::Orientation)?);
+        let along = turn.transpose().apply(axis);
+        Some((along.x * half.x).abs() + (along.y * half.y).abs() + (along.z * half.z).abs())
+    };
+    if let Some(one) = reach(part) {
+        return one;
+    }
+    let mut span: Option<(f32, f32)> = None;
+    for p in tree.descendants(part).unwrap_or_default() {
+        if let (Some(half), Some(at)) = (reach(p), tree.get_vec3(p, Property::Position)) {
+            let at = at.dot(axis);
+            let (lo, hi) = span.unwrap_or((f32::INFINITY, f32::NEG_INFINITY));
+            span = Some((lo.min(at - half), hi.max(at + half)));
+        }
+    }
+    span.map_or(0.0, |(lo, hi)| (hi - lo) / 2.0)
 }
 
 /// Where a billboard on `anchor` sits: a part's position, or the middle of
@@ -3436,11 +3581,20 @@ mod tests {
         let aspect = tree.create(ClassKind::UIAspectRatioConstraint, "A").unwrap();
         tree.set_parent(aspect, Some(frame)).unwrap();
         set(&mut tree, aspect, Property::AspectRatio, PropertyValue::Number(2.0));
-        assert_eq!(constrained_now(&tree, frame, Vec2::new(200.0, 50.0), 1.0), Vec2::new(100.0, 50.0));
+        assert_eq!(
+            constrained_now(&tree, frame, Vec2::new(200.0, 50.0), Vec2::new(400.0, 400.0), 1.0),
+            Vec2::new(100.0, 50.0)
+        );
         tree.set_extra(aspect, "AspectType", Some(PropertyValue::Number(1.0))).unwrap();
-        assert_eq!(constrained_now(&tree, frame, Vec2::new(200.0, 50.0), 1.0), Vec2::new(200.0, 100.0));
+        assert_eq!(
+            constrained_now(&tree, frame, Vec2::new(200.0, 50.0), Vec2::new(400.0, 400.0), 1.0),
+            Vec2::new(200.0, 100.0)
+        );
         tree.set_extra(aspect, "DominantAxis", Some(PropertyValue::Number(1.0))).unwrap();
-        assert_eq!(constrained_now(&tree, frame, Vec2::new(200.0, 50.0), 1.0), Vec2::new(100.0, 50.0));
+        assert_eq!(
+            constrained_now(&tree, frame, Vec2::new(200.0, 50.0), Vec2::new(400.0, 400.0), 1.0),
+            Vec2::new(100.0, 50.0)
+        );
     }
 
     #[test]
@@ -3488,6 +3642,57 @@ mod tests {
         set(&mut tree, spot, Property::Position, PropertyValue::Vec3(Vec3::new(0.0, 3.0, 0.0)));
         let at = anchor_position(&tree, spot).unwrap();
         assert_eq!((at.x, at.y, at.z), (0.0, 5.0, 0.0));
+    }
+
+    #[test]
+    fn aspect_ratios_fill_the_parent_or_keep_to_the_size() {
+        let mut tree = InstanceTree::new();
+        let root = tree.root();
+        let screen = gui(&mut tree, ClassKind::ScreenGui, root, "Screen");
+        let frame = gui(&mut tree, ClassKind::Frame, screen, "Frame");
+        let aspect = gui(&mut tree, ClassKind::UIAspectRatioConstraint, frame, "Aspect");
+        set(&mut tree, aspect, Property::AspectRatio, PropertyValue::Number(2.0));
+        let (size, parent) = (Vec2::new(100.0, 100.0), Vec2::new(300.0, 300.0));
+        let now = |tree: &InstanceTree| {
+            let s = at_ratio(tree, frame, size, parent);
+            (s.x, s.y)
+        };
+        assert_eq!(now(&tree), (100.0, 50.0));
+        tree.set_extra(aspect, "AspectType", Some(PropertyValue::Number(1.0))).unwrap();
+        assert_eq!(now(&tree), (100.0, 50.0));
+        tree.set_extra(aspect, "DominantAxis", Some(PropertyValue::Number(1.0))).unwrap();
+        assert_eq!(now(&tree), (200.0, 100.0));
+    }
+
+    #[test]
+    fn meshes_split_along_a_line() {
+        let mut mesh = egui::Mesh::default();
+        mesh.add_colored_rect(Rect::from_min_max(Pos2::ZERO, Pos2::new(10.0, 10.0)), egui::Color32::WHITE);
+        split_mesh(&mut mesh, |p| p.x - 4.0);
+        for t in mesh.indices.chunks_exact(3) {
+            let xs = [0, 1, 2].map(|i| mesh.vertices[t[i] as usize].pos.x);
+            assert!(xs.iter().all(|x| *x <= 4.001) || xs.iter().all(|x| *x >= 3.999), "{xs:?}");
+        }
+        let area: f32 = mesh
+            .indices
+            .chunks_exact(3)
+            .map(|t| {
+                let [a, b, c] = [0, 1, 2].map(|i| mesh.vertices[t[i] as usize].pos);
+                ((b - a).x * (c - a).y - (b - a).y * (c - a).x).abs() / 2.0
+            })
+            .sum();
+        assert!((area - 100.0).abs() < 0.01, "{area}");
+    }
+
+    #[test]
+    fn turned_parts_reach_as_far_as_their_corners() {
+        let mut tree = InstanceTree::new();
+        let ws = tree.workspace();
+        let part = gui(&mut tree, ClassKind::Part, ws, "Part");
+        set(&mut tree, part, Property::Size, PropertyValue::Vec3(Vec3::new(2.0, 4.0, 6.0)));
+        assert!((extent_along(&tree, part, Vec3::new(0.0, 1.0, 0.0)) - 2.0).abs() < 1e-3);
+        set(&mut tree, part, Property::Orientation, PropertyValue::Vec3(Vec3::new(0.0, 0.0, 90.0)));
+        assert!((extent_along(&tree, part, Vec3::new(1.0, 0.0, 0.0)) - 2.0).abs() < 1e-3);
     }
 
     #[test]
@@ -3794,10 +3999,11 @@ mod tests {
     #[test]
     fn a_gradient_runs_from_its_start_colour_to_its_end_colour() {
         let g = Gradient {
-            colours: (Color3::new(1.0, 0.0, 0.0), Color3::new(0.0, 0.0, 1.0)),
-            transparency: (0.0, 1.0),
+            colours: vec![(0.0, Color3::new(1.0, 0.0, 0.0)), (1.0, Color3::new(0.0, 0.0, 1.0))],
+            transparency: vec![(0.0, 0.0), (1.0, 1.0)],
             rotation: 0.0,
             offset: Vec2::ZERO,
+            scale: 1.0,
         };
         let r = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 100.0));
         assert_eq!(g.along(r, Pos2::new(0.0, 50.0)), 0.0);

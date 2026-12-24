@@ -16,6 +16,7 @@
 
 pub mod animation;
 pub mod csg;
+pub mod curves;
 mod enums;
 pub mod geometry;
 pub mod lens;
