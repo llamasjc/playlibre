@@ -310,6 +310,13 @@ async function init(gpu) {
       /* WebGL 2 below */
     }
   }
+  $('game').getContext('webgl2', {
+    antialias: false,
+    depth: false,
+    stencil: false,
+    powerPreference: 'high-performance',
+    desynchronized: true,
+  });
   const [web, wasm, url] = await fetchPlayer('playlibre_web');
   await web.default({ module_or_path: wasm });
   startWorker(url, wasm);
