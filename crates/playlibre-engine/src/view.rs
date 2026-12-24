@@ -2122,6 +2122,8 @@ pub struct CameraRig {
     /// Follow mode: how long the way behind the character has been clear
     /// (see [`crate::camera::steady`]).
     pub clear_for: f32,
+    pub rise: f32,
+    pub ground: Option<(InstanceId, f32)>,
     /// Follow mode: a script has taken the camera over (`CameraType.Scriptable`).
     pub scripted: bool,
     /// Follow mode: the position and orientation last given to scripts.
@@ -2142,6 +2144,8 @@ impl Default for CameraRig {
             shown: d,
             following: None,
             clear_for: 0.0,
+            rise: 0.0,
+            ground: None,
             scripted: false,
             told: None,
             fly_speed: 30.0,
@@ -4701,7 +4705,12 @@ fn place_follow(
         rig.yaw = ease_angle(rig.yaw, camera::behind(yaw), CHASE_RATE, dt);
     }
     rig.distance = camera::ease(rig.distance, rig.zoom, dt);
-    let focus = to_bevy(followed.position) + Vec3::Y * camera::FOCUS_HEIGHT;
+    let grounded = physics.filter(|p| p.is_grounded(followed.root));
+    let was = rig.ground.filter(|(root, _)| *root == followed.root && grounded.is_some()).map(|(_, y)| y);
+    let rise_speed = grounded.map_or(0.0, |p| p.velocity(followed.root).y);
+    rig.rise = camera::rise(rig.rise, was, followed.position.y, rise_speed, dt);
+    rig.ground = grounded.map(|_| (followed.root, followed.position.y));
+    let focus = to_bevy(followed.position) + Vec3::Y * (camera::FOCUS_HEIGHT + rig.rise);
     transform.rotation = rig.rotation();
     let back = -transform.forward().as_vec3();
     let free = camera::unblocked(

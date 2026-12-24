@@ -949,6 +949,7 @@ pub fn walk_pose(swing: f32, sitting: bool) -> playlibre_instance::animation::Po
 pub const STRIDE_PER_STUD: f32 = 0.9;
 /// The most radians of stride a second: faster, the legs flicker.
 const MOST_STRIDE_RATE: f32 = 30.0;
+const MOST_STRIDE_STEP: f32 = 0.7;
 
 /// How far the legs swing from straight down, `phase` radians into a stride.
 pub fn swing_for(phase: f32) -> f32 {
@@ -960,7 +961,7 @@ pub fn swing_for(phase: f32) -> f32 {
 pub fn stride_after(stride: f32, moved: f32, dt: f32) -> f32 {
     use std::f32::consts::{PI, TAU};
     if moved > 0.5 * dt {
-        return (stride + (moved * STRIDE_PER_STUD).min(MOST_STRIDE_RATE * dt)) % TAU;
+        return (stride + (moved * STRIDE_PER_STUD).min(MOST_STRIDE_RATE * dt).min(MOST_STRIDE_STEP)) % TAU;
     }
     let rest = (stride / PI).round() * PI;
     let eased = stride + (rest - stride) * (1.0 - (-12.0 * dt).exp());
@@ -1659,6 +1660,8 @@ mod tests {
         assert!(fast <= MOST_STRIDE_RATE / 30.0 + 1e-4, "{fast}");
         let walk = stride_after(0.0, 16.0 / 60.0, 1.0 / 60.0);
         assert!((walk - 16.0 / 60.0 * STRIDE_PER_STUD).abs() < 1e-4);
+        let slow = stride_after(0.0, 26.0 / 15.0, 1.0 / 15.0);
+        assert!(slow <= MOST_STRIDE_STEP + 1e-4, "{slow}");
     }
 
     #[test]

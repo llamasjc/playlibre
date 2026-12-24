@@ -50,6 +50,16 @@ pub fn ease(distance: f32, wanted: f32, dt: f32) -> f32 {
     distance + (wanted - distance) * (1.0 - (-14.0 * dt).exp())
 }
 
+const RISE_RATE: f32 = 20.0;
+const MOST_RISE: f32 = 3.0;
+
+pub fn rise(rise: f32, was: Option<f32>, now: f32, speed: f32, dt: f32) -> f32 {
+    let off = was.map_or(0.0, |was| now - was - speed * dt);
+    let rise = if off.abs() <= MOST_RISE { rise - off } else { 0.0 };
+    let rise = rise * (-RISE_RATE * dt).exp();
+    if rise.abs() < 1e-3 { 0.0 } else { rise.clamp(-MOST_RISE, MOST_RISE) }
+}
+
 /// How long the way behind the character must stay clear before a camera
 /// a wall pulled in eases back out (seconds).
 pub const CLEAR_HOLD: f32 = 0.25;
@@ -143,6 +153,24 @@ pub fn behind(character_yaw: f32) -> f32 {
 mod tests {
     use super::*;
     use playlibre_instance::{ClassKind, PropertyValue};
+
+    #[test]
+    fn steps_up_are_eased_at_any_frame_rate() {
+        for fps in [15.0f32, 30.0, 60.0, 144.0] {
+            let dt = 1.0 / fps;
+            let mut rise = super::rise(0.0, Some(0.0), 0.8, 0.0, dt);
+            assert!(rise < -0.1 && rise > -0.8, "{fps}: {rise}");
+            let mut t = dt;
+            while t < 0.4 {
+                rise = super::rise(rise, Some(0.8), 0.8, 0.0, dt);
+                t += dt;
+            }
+            assert_eq!(rise, 0.0, "{fps}");
+        }
+        assert_eq!(super::rise(0.0, Some(0.0), 1.0, 30.0, 1.0 / 30.0), 0.0);
+        assert_eq!(super::rise(-0.5, Some(0.0), 40.0, 0.0, 1.0 / 30.0), 0.0);
+        assert_eq!(super::rise(0.0, None, 0.8, 0.0, 1.0 / 30.0), 0.0);
+    }
 
     #[test]
     fn zoom_moves_a_share_and_snaps_into_first_person() {

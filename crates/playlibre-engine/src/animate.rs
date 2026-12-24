@@ -38,6 +38,7 @@ const FALL_AFTER: f32 = 0.2;
 const WALK_RATE: f32 = 14.5;
 /// The fastest a walk plays: faster, its steps blur into a flicker.
 const MOST_WALK_SPEED: f32 = 3.0;
+const MOST_WALK_STEP: f32 = 0.1;
 /// Walking speeds that start and stop a walk: apart, so a speed that
 /// wobbles around one doesn't flick between walking and standing.
 const WALK_FROM: f32 = 0.5;
@@ -170,7 +171,8 @@ impl Moves {
             Move::Climb => f.rise / CLIMB_RATE,
             _ => 1.0,
         };
-        self.time += f.dt * rate;
+        let step = f.dt * rate;
+        self.time += if self.now == Move::Walk { step.min(MOST_WALK_STEP) } else { step };
     }
 
     fn shown(&self) -> f32 {
