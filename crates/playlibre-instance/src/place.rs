@@ -38,7 +38,7 @@ pub enum PlaceError {
 pub fn value_to_json(value: &PropertyValue) -> Value {
     match value {
         PropertyValue::Bool(b) => json!(b),
-        PropertyValue::Number(n) => json!(n),
+        PropertyValue::Number(n) => endless(*n).map_or_else(|| json!(n), |word| json!(word)),
         PropertyValue::String(s) => json!(s),
         PropertyValue::Vec3(v) => floats(&[v.x, v.y, v.z]),
         PropertyValue::Color3(c) => floats(&[c.r, c.g, c.b]),
@@ -70,9 +70,8 @@ pub fn write_value(out: &mut Vec<u8>, value: &PropertyValue) {
 /// [`attribute_to_json`] written straight out as JSON text.
 pub fn write_attribute(out: &mut Vec<u8>, value: &PropertyValue) {
     match value {
-        PropertyValue::Bool(_) | PropertyValue::Number(_) | PropertyValue::String(_) => {
-            write_value(out, value)
-        }
+        PropertyValue::Bool(_) | PropertyValue::String(_) => write_value(out, value),
+        PropertyValue::Number(n) if endless(*n).is_none() => write_value(out, value),
         other => {
             out.extend_from_slice(b"{\"kind\":");
             write_str(out, other.kind_name());
@@ -88,11 +87,63 @@ pub fn write_str(out: &mut Vec<u8>, text: &str) {
     let _ = serde_json::to_writer(&mut *out, text);
 }
 
+/// JSON has no number without an end, but games use them (a force with no
+/// limit is `math.huge`), so they are written as these words.
+fn endless(n: f64) -> Option<&'static str> {
+    if n == f64::INFINITY {
+        Some("inf")
+    } else if n == f64::NEG_INFINITY {
+        Some("-inf")
+    } else {
+        None
+    }
+}
+
+/// The number a word written for one without an end stands for.
+pub fn endless_from_word(word: &str) -> Option<f64> {
+    match word {
+        "inf" => Some(f64::INFINITY),
+        "-inf" => Some(f64::NEG_INFINITY),
+        _ => None,
+    }
+}
+
+/// Whether `property` may hold a number without an end. Where a part or a
+/// joint is and how big a part is may not: physics can't work with that.
+pub fn may_be_endless(property: Property) -> bool {
+    !matches!(
+        property,
+        Property::Position
+            | Property::Orientation
+            | Property::Size
+            | Property::C0Position
+            | Property::C0Orientation
+            | Property::C1Position
+            | Property::C1Orientation
+    )
+}
+
+fn number(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| endless_from_word(value.as_str()?))
+}
+
+/// A number that isn't finite: a word for one without an end, else `null`.
+fn write_not_finite(out: &mut Vec<u8>, n: f64) {
+    match endless(n) {
+        Some(word) => {
+            out.push(b'"');
+            out.extend_from_slice(word.as_bytes());
+            out.push(b'"');
+        }
+        None => out.extend_from_slice(b"null"),
+    }
+}
+
 fn write_f64(out: &mut Vec<u8>, n: f64) {
     if n.is_finite() {
         out.extend_from_slice(ryu::Buffer::new().format_finite(n).as_bytes());
     } else {
-        out.extend_from_slice(b"null");
+        write_not_finite(out, n);
     }
 }
 
@@ -106,7 +157,7 @@ fn write_floats(out: &mut Vec<u8>, xs: &[f32]) {
         if x.is_finite() {
             out.extend_from_slice(buffer.format_finite(*x).as_bytes());
         } else {
-            out.extend_from_slice(b"null");
+            write_not_finite(out, f64::from(*x));
         }
     }
     out.push(b']');
@@ -121,7 +172,7 @@ fn floats(xs: &[f32]) -> Value {
 
 fn short_f32(x: f32) -> Value {
     if !x.is_finite() {
-        return Value::Null;
+        return endless(f64::from(x)).map_or(Value::Null, |word| json!(word));
     }
     // Whole numbers (sizes, most positions in built worlds) print short already.
     if x.fract() == 0.0 {
@@ -137,7 +188,7 @@ fn triple(value: &Value) -> Option<[f32; 3]> {
     if arr.len() != 3 {
         return None;
     }
-    Some([arr[0].as_f64()? as f32, arr[1].as_f64()? as f32, arr[2].as_f64()? as f32])
+    Some([number(&arr[0])? as f32, number(&arr[1])? as f32, number(&arr[2])? as f32])
 }
 
 /// Reads a value of `property`'s kind back from [`value_to_json`]'s JSON.
@@ -145,9 +196,18 @@ pub fn value_from_json(property: Property, value: &Value) -> Option<PropertyValu
     if let Some(kind) = property.enum_kind() {
         return kind.from_file_name(value.as_str()?).map(PropertyValue::Enum);
     }
-    Some(match property.expected_kind() {
+    let value = value_of_kind(property.expected_kind(), value)?;
+    let ends = match &value {
+        PropertyValue::Vec3(v) => v.x.is_finite() && v.y.is_finite() && v.z.is_finite(),
+        _ => true,
+    };
+    (ends || may_be_endless(property)).then_some(value)
+}
+
+fn value_of_kind(kind: &str, value: &Value) -> Option<PropertyValue> {
+    Some(match kind {
         "bool" => PropertyValue::Bool(value.as_bool()?),
-        "number" => PropertyValue::Number(value.as_f64()?),
+        "number" => PropertyValue::Number(number(value)?),
         "string" => PropertyValue::String(value.as_str()?.to_owned()),
         "Vec3" => {
             let [x, y, z] = triple(value)?;
@@ -159,16 +219,16 @@ pub fn value_from_json(property: Property, value: &Value) -> Option<PropertyValu
         }
         "Vec2" => {
             let arr = value.as_array().filter(|a| a.len() == 2)?;
-            PropertyValue::Vec2(crate::Vec2::new(arr[0].as_f64()? as f32, arr[1].as_f64()? as f32))
+            PropertyValue::Vec2(crate::Vec2::new(number(&arr[0])? as f32, number(&arr[1])? as f32))
         }
         "UDim2" => {
             let arr = value.as_array().filter(|a| a.len() == 4)?;
-            let n = |i: usize| arr[i].as_f64().map(|v| v as f32);
+            let n = |i: usize| number(&arr[i]).map(|v| v as f32);
             PropertyValue::UDim2(crate::UDim2::new(n(0)?, n(1)?, n(2)?, n(3)?))
         }
         "UDim" => {
             let arr = value.as_array().filter(|a| a.len() == 2)?;
-            PropertyValue::UDim(crate::UDim::new(arr[0].as_f64()? as f32, arr[1].as_f64()? as f32))
+            PropertyValue::UDim(crate::UDim::new(number(&arr[0])? as f32, number(&arr[1])? as f32))
         }
         _ => return None,
     })
@@ -179,7 +239,8 @@ pub fn value_from_json(property: Property, value: &Value) -> Option<PropertyValu
 /// Booleans, numbers and strings are saved as they are.
 pub fn attribute_to_json(value: &PropertyValue) -> Value {
     match value {
-        PropertyValue::Bool(_) | PropertyValue::Number(_) | PropertyValue::String(_) => value_to_json(value),
+        PropertyValue::Bool(_) | PropertyValue::String(_) => value_to_json(value),
+        PropertyValue::Number(n) if endless(*n).is_none() => value_to_json(value),
         other => json!({ "kind": other.kind_name(), "value": value_to_json(other) }),
     }
 }
@@ -191,13 +252,10 @@ pub fn attribute_from_json(value: &Value) -> Option<PropertyValue> {
         Value::String(s) => PropertyValue::String(s.clone()),
         Value::Object(obj) => {
             let raw = obj.get("value")?;
-            let as_kind = |property: Property| value_from_json(property, raw);
             match obj.get("kind")?.as_str()? {
-                "Vec3" => as_kind(Property::Position)?,
-                "Color3" => as_kind(Property::Color)?,
-                "Vec2" => as_kind(Property::AnchorPoint)?,
-                "UDim2" => as_kind(Property::GuiSize)?,
-                "UDim" => as_kind(Property::Padding)?,
+                // A string on its own would read back as one, whatever it says.
+                "number" => PropertyValue::Number(number(raw)?),
+                kind @ ("Vec3" | "Color3" | "Vec2" | "UDim2" | "UDim") => value_of_kind(kind, raw)?,
                 _ => return None,
             }
         }
@@ -497,6 +555,8 @@ mod tests {
             (Property::Source, PropertyValue::String("print(\"hi\")\n\t\u{1F600}".into())),
             (Property::Position, PropertyValue::Vec3(Vec3::new(1.37, -0.0, 1e-9))),
             (Property::Position, PropertyValue::Vec3(Vec3::new(3e30, 2.0, f32::INFINITY))),
+            (Property::BodyMaxForce, PropertyValue::Vec3(Vec3::new(f32::INFINITY, 0.5, f32::NEG_INFINITY))),
+            (Property::MaxForce, PropertyValue::Number(f64::INFINITY)),
             (Property::Color, PropertyValue::Color3(Color3::new(0.1, 0.5, 1.0))),
             (Property::Material, PropertyValue::Enum(crate::EnumValue::Material(crate::Material::Neon))),
         ];
