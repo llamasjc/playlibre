@@ -1951,6 +1951,34 @@ impl Physics {
         &self.blends
     }
 
+    /// How to draw a walking character `id` the player steers: ahead of
+    /// its last tick by as much as that tick moved it across the ground,
+    /// while still walking that way, so the frames until the next tick show
+    /// where it is going rather than where it was. Up and down, and anything
+    /// not walking, is drawn as [`blends`](Self::blends) has it.
+    pub fn steered(&self, id: InstanceId) -> Option<Blend> {
+        let b = *self.blends.get(&id)?;
+        let moved = Vec3::new(b.after.0.x - b.before.0.x, 0.0, b.after.0.z - b.before.0.z);
+        let v = self.velocity(id);
+        let walking = Vec3::new(v.x, 0.0, v.z);
+        let ahead = if walking.length() > 0.1 && walking.dot(moved) > 0.0 { moved } else { Vec3::ZERO };
+        let at = b.after.0;
+        Some(Blend {
+            before: (Vec3::new(at.x, b.before.0.y, at.z), b.after.1),
+            after: (Vec3::new(at.x + ahead.x, at.y, at.z + ahead.z), b.after.1),
+        })
+    }
+
+    /// [`shown_offset`](Self::shown_offset) for a character the player steers (see [`steered`](Self::steered)).
+    pub fn steered_offset(&self, tree: &InstanceTree, id: InstanceId) -> Vec3 {
+        let (Some(real), Some(b)) = (self.blends.get(&id), self.steered(id)) else { return Vec3::ZERO };
+        if tree.get_vec3(id, Property::Position) != Some(real.after.0) {
+            return Vec3::ZERO;
+        }
+        let (pos, _) = b.at(self.blend_amount());
+        pos - real.after.0
+    }
+
     /// Parts welded to `root`, which go wherever it goes.
     pub fn welded_to(&self) -> impl Iterator<Item = (InstanceId, InstanceId)> + '_ {
         self.welded.iter().map(|(member, (root, _))| (*member, *root))
@@ -2677,6 +2705,22 @@ mod tests {
         physics.take_timing();
         physics.step(&mut tree, 1.0);
         assert_eq!(physics.take_timing().steps, MOST_TICKS / MOST_JOINED);
+    }
+
+    #[test]
+    fn a_steered_part_is_drawn_ahead_across_the_ground() {
+        let mut tree = InstanceTree::new();
+        let ball = add_part(&mut tree, "Crate", Vec3::new(0.0, 30.0, 0.0), Vec3::new(2.0, 2.0, 2.0), false);
+        let mut physics = Physics::default();
+        physics.step(&mut tree, TICK);
+        physics.set_velocity(ball, Vec3::new(16.0, 0.0, 0.0));
+        physics.step(&mut tree, TICK);
+        physics.step(&mut tree, TICK * 0.5);
+        let ahead = physics.steered_offset(&tree, ball);
+        assert!(ahead.x > 0.05 && ahead.y > 0.0, "{ahead:?}");
+        assert!(physics.shown_offset(&tree, ball).x < 0.0);
+        physics.set_velocity(ball, Vec3::ZERO);
+        assert_eq!(physics.steered_offset(&tree, ball).x, 0.0);
     }
 
     #[test]

@@ -655,13 +655,16 @@ fn blend_moving(
         for (member, root) in physics.welded_to() {
             members.entry(root).or_default().push(member);
         }
+        let steered = engine.session.as_ref().and_then(|s| s.shown().character()).map(|c| c.root);
         for (&id, blend) in physics.blends() {
             // Moved since by something else (a script): drawn where it is.
             if tree.get_vec3(id, Property::Position) != Some(blend.after.0) {
                 continue;
             }
+            let after = to_bevy(blend.after.0);
+            let blend = &if Some(id) == steered { physics.steered(id).unwrap_or(*blend) } else { *blend };
             let (shown, turn) = blend.at(a);
-            let (shown, after) = (to_bevy(shown), to_bevy(blend.after.0));
+            let shown = to_bevy(shown);
             group.clear();
             group.push(id);
             group.extend(members.get(&id).into_iter().flatten().copied());
@@ -688,6 +691,7 @@ fn blend_moving(
                     blend: *blend,
                     offset: pos - after,
                     rotation,
+                    placed: pos,
                 });
                 let translation = shown + turn * (pos - after);
                 let rotation = turn * rotation;
@@ -2536,11 +2540,11 @@ impl GraphicsQuality {
     /// Whether edges are smoothed with MSAA, which draws each pixel four
     /// times; otherwise they are smoothed after drawing (SMAA or FXAA).
     pub fn msaa(&self) -> bool {
-        self.look() >= 8 && !self.smoothing_dropped && !self.ambient_occlusion() && !self.temporal()
+        self.look() >= 8 && !self.smoothing_dropped && !self.ambient_occlusion()
     }
 
     pub fn smaa(&self) -> bool {
-        self.smoothing() && !self.msaa() && !self.temporal() && !self.phone && !WEB && self.look() >= 6
+        self.smoothing() && !self.msaa() && !self.phone && !WEB && self.look() >= 6
     }
 
     pub fn upscaled(&self) -> bool {
@@ -2549,10 +2553,6 @@ impl GraphicsQuality {
 
     pub fn set_upscaled(&mut self, upscaled: bool) {
         self.upscaled = upscaled;
-    }
-
-    pub fn temporal(&self) -> bool {
-        self.upscaled && !self.auto && !self.software && !WEB && self.look() >= 3
     }
 
     pub fn sharpen(&self) -> bool {
@@ -2734,17 +2734,15 @@ fn auto_quality(
             bevy::core_pipeline::oit::resolve::is_oit_supported(&adapter, &device, false)
         });
     let msaa = if quality.msaa() && !oit { Msaa::Sample4 } else { Msaa::Off };
-    let temporal = quality.temporal();
     let smaa = quality.smaa() || (oit && quality.msaa());
     let finish = crate::finish::Finish {
-        smooth: quality.smoothing() && !quality.msaa() && !temporal && !smaa,
-        sharpness: match (quality.sharpen(), temporal) {
-            (false, _) if quality.msaa() || !quality.smoothing() || WEBGL => 0,
-            (false, _) => 25,
-            (true, true) => 60,
-            (true, false) => 40,
+        smooth: quality.smoothing() && !quality.msaa() && !smaa,
+        sharpness: match quality.sharpen() {
+            false if quality.msaa() || !quality.smoothing() || WEBGL => 0,
+            false => 25,
+            true => 40,
         },
-        denoise: quality.sharpen() && !temporal,
+        denoise: quality.sharpen(),
     };
     for (entity, mut projection, mut samples, mut camera) in &mut cameras {
         if let Projection::Perspective(p) = &mut *projection {
@@ -2762,17 +2760,7 @@ fn auto_quality(
         } else {
             entity.remove::<(bevy::pbr::ScreenSpaceAmbientOcclusion, bevy::core_pipeline::prepass::NormalPrepass)>();
         }
-        if temporal {
-            entity.insert(bevy::anti_alias::taa::TemporalAntiAliasing::default());
-        } else {
-            entity.remove::<(
-                bevy::anti_alias::taa::TemporalAntiAliasing,
-                bevy::render::camera::TemporalJitter,
-                bevy::render::camera::MipBias,
-                bevy::core_pipeline::prepass::MotionVectorPrepass,
-            )>();
-        }
-        if !temporal && !quality.ambient_occlusion() {
+        if !quality.ambient_occlusion() {
             entity.remove::<bevy::core_pipeline::prepass::DepthPrepass>();
         }
         if oit {
@@ -4678,9 +4666,13 @@ fn follow_camera(
         let offset = character
             .map_or(Default::default(), |c| crate::character::camera_offset(&tree, c.humanoid, root));
         // (Where the root is drawn, between physics ticks.)
-        let between = session
-            .filter(|_| !motion.aside)
-            .map_or(Default::default(), |s| s.physics().shown_offset(&tree, root));
+        let between = session.filter(|_| !motion.aside).map_or(Default::default(), |s| {
+            if character.is_some_and(|c| c.root == root) {
+                s.physics().steered_offset(&tree, root)
+            } else {
+                s.physics().shown_offset(&tree, root)
+            }
+        });
         let position = tree.get_vec3(root, Property::Position)? + offset + between;
         let yaw = tree.get_vec3(root, Property::Orientation).unwrap_or_default().y;
         let model = character.map(|c| c.model);
@@ -6515,17 +6507,14 @@ mod tests {
     }
 
     #[test]
-    fn upscaled_views_are_smoothed_over_frames_and_sharpened() {
+    fn upscaled_views_are_sharpened() {
         let mut phone = GraphicsQuality::new(false, 8).phone();
-        assert!(!phone.temporal() && !phone.sharpen() && phone.msaa());
+        assert!(!phone.sharpen() && phone.msaa());
         phone.set_upscaled(true);
-        assert!(phone.temporal() && phone.sharpen() && !phone.msaa());
+        assert!(phone.sharpen() && phone.msaa());
         let mut low = GraphicsQuality::new(false, 2);
         low.set_upscaled(true);
-        assert!(!low.temporal() && low.sharpen());
-        let mut auto = GraphicsQuality::new(true, 8);
-        auto.set_upscaled(true);
-        assert!(!auto.temporal() && auto.sharpen());
+        assert!(low.sharpen());
     }
 
     #[test]
