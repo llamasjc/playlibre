@@ -651,6 +651,17 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    layer.set(
+        "move_along",
+        lua.create_function(|lua, (humanoid, way): (Value, Value)| {
+            if let (Some(id), Some(way)) =
+                (crate::bindings::as_instance(&humanoid), crate::bindings::as_vector3(&way))
+            {
+                crate::world::move_along(lua, id, way);
+            }
+            Ok(())
+        })?,
+    )?;
     // The part a humanoid walks after (see `MoveTo`).
     layer.set(
         "walk_to_part",

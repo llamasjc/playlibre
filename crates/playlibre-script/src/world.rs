@@ -15,6 +15,15 @@ use crate::bindings::{
 use crate::names::{self, extras, methods};
 use crate::types::LuaVector2;
 
+/// What a script asked a humanoid to do.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MoveRequest {
+    /// Walk to a point.
+    To(Vec3),
+    /// Walk this way: across the ground, and up or down when swimming.
+    Along(Vec3),
+}
+
 /// A change to a part's velocity that a script asked for.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VelocityRequest {
@@ -80,8 +89,10 @@ pub(crate) struct WorldState {
     pub(crate) core_gui_seen: Vec<(String, u64, bool)>,
     /// Where the player's own controls point, in world space.
     pub(crate) move_input: Vec3,
-    /// Humanoids asked to walk somewhere (or to stop, with `None`).
-    moves: Vec<(InstanceId, Option<Vec3>)>,
+    /// The humanoid of the player here, and which way it was told to go.
+    pub(crate) heading: Option<(InstanceId, Vec3)>,
+    /// Humanoids asked to walk somewhere.
+    moves: Vec<(InstanceId, MoveRequest)>,
     /// Players whose character scripts asked to (re)spawn.
     loads: Vec<InstanceId>,
     /// Players `Kick` removed, and why.
@@ -542,7 +553,7 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
             let _ = tree.set_extra(this.0, WALK_TO_PART, part);
             let _ = tree.set_extra(this.0, WALK_OFFSET, offset);
         }
-        host(lua).world.borrow_mut().moves.push((this.0, Some(at)));
+        host(lua).world.borrow_mut().moves.push((this.0, MoveRequest::To(at)));
         Ok(())
     });
     m.add_method(methods::LOAD_CHARACTER, |lua, this, ()| {
@@ -793,8 +804,24 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
 
 // Host entry points.
 
-pub(crate) fn take_move_requests(lua: &Lua) -> Vec<(InstanceId, Option<Vec3>)> {
+pub(crate) fn take_move_requests(lua: &Lua) -> Vec<(InstanceId, MoveRequest)> {
     std::mem::take(&mut host(lua).world.borrow_mut().moves)
+}
+
+/// `Humanoid:Move` with a direction in world space.
+pub(crate) fn move_along(lua: &Lua, humanoid: InstanceId, way: Vec3) {
+    if ![way.x, way.y, way.z].iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let flat = Vec3::new(way.x, 0.0, way.z);
+    let much = way.length().min(1.0);
+    let flat = if flat.length() < 1e-3 { Vec3::ZERO } else { flat.normalize_or_zero() * much };
+    let mut world = host(lua).world.borrow_mut();
+    if let Some((_, heading)) = world.heading.as_mut().filter(|(own, _)| *own == humanoid) {
+        *heading = flat;
+    }
+    let up = way.y.clamp(-1.0, 1.0);
+    world.moves.push((humanoid, MoveRequest::Along(Vec3::new(flat.x, up, flat.z))));
 }
 
 pub(crate) fn take_break_requests(lua: &Lua) -> Vec<InstanceId> {

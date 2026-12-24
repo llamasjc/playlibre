@@ -1919,3 +1919,96 @@ fn destroyed_instances_are_freed_bit_by_bit_unless_a_script_holds_them() {
     assert!(left.iter().any(|id| tree.borrow().name(*id) == Ok("Kept")), "a script holds this one");
     assert!(most > 0 && most <= 100, "never many in one step, but {most}");
 }
+
+const TOP_DOWN: &str = r#"
+    local RunService = game:GetService("RunService")
+    local player = game.Players.LocalPlayer
+    local camera = workspace.CurrentCamera
+    local STEP = math.pi / 4
+    RunService:BindToRenderStep("Snap", Enum.RenderPriority.Input.Value + 1, function()
+        local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+        if not hum then return end
+        local way = hum.MoveDirection
+        workspace:SetAttribute("Way", way)
+        if way.Magnitude < 0.05 then return end
+        local a = math.round(math.atan2(way.Z, way.X) / STEP) * STEP
+        hum:Move(Vector3.new(math.cos(a), 0, math.sin(a)), false)
+    end)
+    RunService:BindToRenderStep("Camera", Enum.RenderPriority.Camera.Value, function()
+        camera.CameraType = Enum.CameraType.Scriptable
+        local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+        if not root then return end
+        local at = root.Position
+        camera.CFrame = CFrame.lookAt(at + Vector3.yAxis * 20, at + Vector3.xAxis * 0.04, Vector3.xAxis)
+    end)
+"#;
+
+#[test]
+fn a_game_that_snaps_the_way_you_walk_follows_the_keys() {
+    let mut tree = world();
+    let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    let id = tree.create(ClassKind::LocalScript, "TopDown").unwrap();
+    tree.set_parent(id, Some(starter)).unwrap();
+    tree.set(id, Property::Source, PropertyValue::String(TOP_DOWN.into())).unwrap();
+    let mut session = start_on(tree, true).unwrap();
+    let root = session.character().unwrap().root;
+    let tree = session.runtime().tree().clone();
+    let at = || tree.borrow().get_vec3(root, Property::Position).unwrap();
+    let go = |session: &mut playlibre_engine::PlaySession, frames: usize, x: f32, z: f32| {
+        let input = CharacterInput { move_dir: Vec3::new(x, 0.0, z), ..Default::default() };
+        let from = at();
+        (0..frames).for_each(|_| session.step(DT, input));
+        let to = at();
+        Vec3::new(to.x - from.x, 0.0, to.z - from.z)
+    };
+    go(&mut session, 30, 0.0, 0.0);
+    go(&mut session, 15, 1.0, 0.0);
+    let east = go(&mut session, 15, 1.0, 0.0);
+    assert!((east.x - 4.0).abs() < 0.2 && east.z.abs() < 0.05, "{east:?}");
+    go(&mut session, 15, 0.0, 0.0);
+    let still = go(&mut session, 30, 0.0, 0.0);
+    assert!(still.x.abs() + still.z.abs() < 0.05, "stops when the keys are let go: {still:?}");
+    go(&mut session, 1, 0.0, 1.0);
+    let way = tree.borrow().get_attribute(tree.borrow().workspace(), "Way").unwrap();
+    assert_eq!(way, Some(PropertyValue::Vec3(Vec3::new(0.0, 0.0, 1.0))), "scripts see the keys at once");
+    go(&mut session, 10, 0.0, 1.0);
+    let d = std::f32::consts::FRAC_1_SQRT_2;
+    go(&mut session, 10, d, -d);
+    let north_east = go(&mut session, 15, d, -d);
+    assert!((north_east.x - 2.83).abs() < 0.2 && (north_east.z + 2.83).abs() < 0.2, "{north_east:?}");
+}
+
+#[test]
+fn move_lasts_a_frame_with_the_controls_on_and_until_told_otherwise_with_them_off() {
+    let mut session = start_on(world(), true).unwrap();
+    let root = session.character().unwrap().root;
+    let tree = session.runtime().tree().clone();
+    let x = || tree.borrow().get_vec3(root, Property::Position).unwrap().x;
+    let run = |session: &playlibre_engine::PlaySession, source: &str| {
+        session.runtime().run("test", source).unwrap();
+    };
+    let wait = |session: &mut playlibre_engine::PlaySession, frames| {
+        (0..frames).for_each(|_| session.step(DT, CharacterInput::default()));
+    };
+    wait(&mut session, 30);
+    let start = x();
+    run(&session, "game.Players.LocalPlayer:Move(Vector3.xAxis)");
+    wait(&mut session, 60);
+    assert!((x() - start).abs() < 1.0, "{}", x() - start);
+    let start = x();
+    run(
+        &session,
+        "local me = game.Players.LocalPlayer
+         require(me.PlayerScripts.PlayerModule):GetControls():Disable()
+         me:Move(Vector3.new(0.5, 0, 0))
+         print(me.Character.Humanoid.MoveDirection.X)",
+    );
+    wait(&mut session, 120);
+    let half = x() - start;
+    assert!((half - 16.0).abs() < 0.8, "{half}");
+    run(&session, "game.Players.LocalPlayer:Move(Vector3.zero)");
+    wait(&mut session, 15);
+    let start = x();
+    wait(&mut session, 30);
+    assert!((x() - start).abs() < 0.05);
+}

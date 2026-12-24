@@ -4,7 +4,7 @@ use playlibre_instance::{
     ClassKind, EnumValue, InstanceId, InstanceTree, KeyCode, Property, PropertyValue, Rotation, Vec3,
 };
 use playlibre_script::{
-    MouseRay, NetRole, OutputLevel, ScriptRuntime, SharedTree, UserInput, VelocityRequest, names,
+    MouseRay, MoveRequest, NetRole, OutputLevel, ScriptRuntime, SharedTree, UserInput, VelocityRequest, names,
 };
 
 use crate::character::{Character, CharacterInput, Newest};
@@ -2326,6 +2326,12 @@ impl PlaySession {
         self.newest.as_ref().map_or(input, |newest| self.controlled(newest.get()))
     }
 
+    /// Whether the player's own controls say each step where to walk.
+    pub(crate) fn controls_steer(&self) -> bool {
+        let modes = self.movement_modes();
+        self.controls.0 && !modes.keys_off && !modes.touch_off
+    }
+
     fn controlled(&self, mut input: CharacterInput) -> CharacterInput {
         let (walk, jump) = self.controls;
         if !walk {
@@ -2346,6 +2352,16 @@ impl PlaySession {
         let flat = Vec3::new(input.move_dir.x, 0.0, input.move_dir.z);
         self.controls = self.runtime.player_controls(flat);
         let input = self.controlled(input);
+        self.runtime.set_heading(self.character().map(|c| {
+            let told = input.move_dir;
+            let way = if told.x != 0.0 || told.z != 0.0 {
+                told
+            } else {
+                let pos = self.runtime.tree().borrow().get_vec3(c.root, Property::Position);
+                self.npcs.input_for(c.humanoid, pos.unwrap_or_default()).move_dir
+            };
+            (c.humanoid, Vec3::new(way.x, 0.0, way.z))
+        }));
         match self.runtime.net_role() {
             NetRole::Client => {
                 self.client_step(dt, input);
@@ -2588,9 +2604,16 @@ impl PlaySession {
             }
         }
         let mut walks_ended = Vec::new();
-        for (humanoid, target) in self.runtime.take_move_requests() {
-            walks_ended.extend(self.npcs.request(humanoid, target).map(|h| (h, false)));
+        let mut asked = std::collections::HashSet::new();
+        for (humanoid, request) in self.runtime.take_move_requests() {
+            if matches!(request, MoveRequest::Along(_)) {
+                asked.insert(humanoid);
+            } else {
+                asked.remove(&humanoid);
+            }
+            walks_ended.extend(self.npcs.ask(humanoid, request).map(|h| (h, false)));
         }
+        let steers = self.controls_steer();
         self.npcs.follow_parts(&tree.borrow());
         let local = self.local();
         let input = self.newest_input(input);
@@ -2603,15 +2626,11 @@ impl PlaySession {
         let mut seat_changes = Vec::new();
         let (result, died) = {
             let mut tree = tree.borrow_mut();
-            for (avatar, input) in self.avatars.iter().zip(inputs.iter_mut()) {
-                // A player's own character walks where MoveTo sends it until they steer.
+            for (i, (avatar, input)) in self.avatars.iter().zip(inputs.iter_mut()).enumerate() {
                 if let Some(c) = avatar.character.filter(|c| !c.is_dead(&tree)) {
-                    let steering = input.move_dir.x != 0.0 || input.move_dir.z != 0.0;
-                    if steering {
-                        walks_ended.extend(self.npcs.request(c.humanoid, None).map(|h| (h, false)));
-                    } else if let Some(pos) = tree.get_vec3(c.root, Property::Position) {
-                        input.move_dir = self.npcs.input_for(c.humanoid, pos).move_dir;
-                    }
+                    let pos = tree.get_vec3(c.root, Property::Position);
+                    let by = (asked.contains(&c.humanoid), steers || Some(i) != local);
+                    walks_ended.extend(self.npcs.steer(c.humanoid, pos, input, by).map(|h| (h, false)));
                     if tree.get_bool(c.humanoid, Property::Jump) == Some(true) {
                         input.jump = true;
                         let _ = tree.set(c.humanoid, Property::Jump, PropertyValue::Bool(false));

@@ -297,10 +297,18 @@ pub fn pad_buttons<'a>(
     out
 }
 
+/// The way across the ground that is ahead for a camera turned by `turn`,
+/// also when it looks straight down.
+pub fn ahead(turn: Quat) -> Vec3 {
+    let (look, right) = (turn * Vec3::NEG_Z, turn * Vec3::X);
+    let flat = Vec3::new(look.x, 0.0, look.z);
+    let flat = if flat.length() < 1e-3 { Vec3::new(right.z, 0.0, -right.x) } else { flat };
+    flat.try_normalize().unwrap_or(Vec3::NEG_Z)
+}
+
 /// A walking direction on the ground from a stick push (x right, y
-/// forwards) and where the camera faces.
-pub fn walk_direction(stick: Vec2, camera_forward: Vec3) -> Vec3 {
-    let forward = Vec3::new(camera_forward.x, 0.0, camera_forward.z).try_normalize().unwrap_or(Vec3::NEG_Z);
+/// forwards) and which way is [`ahead`].
+pub fn walk_direction(stick: Vec2, forward: Vec3) -> Vec3 {
     let right = Vec3::new(-forward.z, 0.0, forward.x);
     forward * stick.y + right * stick.x
 }
@@ -365,9 +373,11 @@ mod tests {
 
     #[test]
     fn the_stick_walks_the_way_the_camera_faces() {
-        let east = walk_direction(Vec2::new(0.0, 1.0), Vec3::new(1.0, -0.5, 0.0));
+        let east = walk_direction(Vec2::new(0.0, 1.0), ahead(Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::X)));
         assert!((east - Vec3::X).length() < 1e-5, "{east}");
         let right_of_north = walk_direction(Vec2::new(1.0, 0.0), Vec3::NEG_Z);
         assert!((right_of_north - Vec3::X).length() < 1e-5, "{right_of_north}");
+        let down = Quat::from_euler(EulerRot::YXZ, -90f32.to_radians(), -90f32.to_radians(), 0.0);
+        assert!((ahead(down) - Vec3::X).length() < 1e-3, "{}", ahead(down));
     }
 }

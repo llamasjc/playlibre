@@ -6930,17 +6930,17 @@ impl PlaySession {
         joined.own_model = Some(c.model);
         let mut input = input;
         let mut walks_ended = Vec::new();
-        for (humanoid, target) in requests {
+        let mut asked = false;
+        for (humanoid, request) in requests {
             if humanoid == c.humanoid {
-                walks_ended.extend(self.npcs.request(humanoid, target).map(|h| (h, false)));
+                asked = matches!(request, playlibre_script::MoveRequest::Along(_));
+                walks_ended.extend(self.npcs.ask(humanoid, request).map(|h| (h, false)));
             }
         }
         self.npcs.follow_parts(&tree.borrow());
-        if input.move_dir.x != 0.0 || input.move_dir.z != 0.0 {
-            walks_ended.extend(self.npcs.request(c.humanoid, None).map(|h| (h, false)));
-        } else if let Some(pos) = tree.borrow().get_vec3(c.root, Property::Position) {
-            input.move_dir = self.npcs.input_for(c.humanoid, pos).move_dir;
-        }
+        let pos = tree.borrow().get_vec3(c.root, Property::Position);
+        let by = (asked, self.controls_steer());
+        walks_ended.extend(self.npcs.steer(c.humanoid, pos, &mut input, by).map(|h| (h, false)));
         self.runtime.watch_moves(Some(c.root));
         let mut warped = self.runtime.take_watched_moved();
         if let Some((pos, yaw, v)) = joined.carry_on.take() {

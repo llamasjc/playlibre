@@ -379,6 +379,17 @@ mod tests {
         end)
     "#;
 
+    const TOP_DOWN: &str = r#"
+        local root = game.Players.LocalPlayer.Character.HumanoidRootPart
+        local cam, base = workspace.CurrentCamera, root.Position.Y
+        cam.CameraType = Enum.CameraType.Scriptable
+        game:GetService("RunService"):BindToRenderStep("Top", 200, function(dt)
+            base += (root.Position.Y - base) * (1 - math.exp(-8 * dt))
+            local at = Vector3.new(root.Position.X, base, root.Position.Z)
+            cam.CFrame = CFrame.lookAt(at + Vector3.yAxis * 20, at + Vector3.xAxis * 0.04, Vector3.xAxis)
+        end)
+    "#;
+
     fn run(app: &mut App, source: &str) {
         let mut engine = app.world_mut().non_send_mut::<EngineState>();
         let session = engine.session.as_mut().unwrap();
@@ -472,7 +483,7 @@ mod tests {
 
     #[test]
     fn a_camera_scripts_move_goes_with_the_character() {
-        for (script, slack) in [(LOOK, 0.01), (SHAKE, 0.05)] {
+        for (script, slack) in [(LOOK, 0.01), (SHAKE, 0.05), (TOP_DOWN, 0.01)] {
             for every in [1.0 / 60.0, 1.0 / 144.0, 1.0 / 400.0] {
                 let mut app = walking(every);
                 run(&mut app, script);

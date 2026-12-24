@@ -674,6 +674,9 @@ fn worked_out(
             Some(Read::Vector(crate::world::spin_in(host, tree, id)))
         }
         b"MoveDirection" if class == ClassKind::Humanoid => {
+            if let Some((_, way)) = host.world.borrow().heading.filter(|(own, _)| *own == id) {
+                return Some(Read::Vector(way));
+            }
             let model = tree.parent(id).ok()?;
             let root = model.and_then(|m| tree.find_first_child(m, names::character::ROOT_PART).ok()?);
             let v = root.map_or(Vec3::ZERO, |root| crate::world::velocity_in(host, tree, root));

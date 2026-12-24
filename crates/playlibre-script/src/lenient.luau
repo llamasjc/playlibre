@@ -951,6 +951,18 @@ add(props, "Humanoid", {
 	TargetPoint = Vector3.zero,
 	CollisionType = "HumanoidCollisionType.InnerBox",
 })
+-- Ahead and right across the ground, as the camera looks.
+function L.camera_ways()
+	local cam = workspace.CurrentCamera
+	local cf = cam and cam.CFrame or CFrame.identity
+	local flat = Vector3.new(cf.LookVector.X, 0, cf.LookVector.Z)
+	if flat.Magnitude < 1e-3 then
+		flat = Vector3.new(cf.RightVector.Z, 0, -cf.RightVector.X)
+	end
+	flat = if flat.Magnitude > 1e-3 then flat.Unit else Vector3.new(0, 0, -1)
+	return flat, Vector3.new(-flat.Z, 0, flat.X)
+end
+
 add(getters, "Humanoid", {
 	RootPart = function(self)
 		return root_part(self.Parent)
@@ -1040,19 +1052,11 @@ add(methods, "Humanoid", {
 		return not e or e[state] ~= false
 	end,
 	Move = function(self, direction, relative)
-		local root = root_part(self.Parent)
-		if not root then
-			return
+		if relative then
+			local ahead, right = L.camera_ways()
+			direction = right * direction.X - ahead * direction.Z + Vector3.yAxis * direction.Y
 		end
-		if relative and workspace.CurrentCamera then
-			direction = workspace.CurrentCamera.CFrame:VectorToWorldSpace(direction)
-		end
-		local flat = Vector3.new(direction.X, 0, direction.Z)
-		if flat.Magnitude < 1e-3 then
-			self:MoveTo(root.Position)
-		else
-			self:MoveTo(root.Position + flat.Unit * 8)
-		end
+		L.move_along(self, direction)
 	end,
 	GetMoveVelocity = function(self)
 		local root = root_part(self.Parent)
@@ -10767,12 +10771,8 @@ function L.player_module(kind)
 		end
 		function controls:GetMoveVector()
 			local d = L.move_input()
-			local cam = workspace.CurrentCamera
-			local look = cam and cam.CFrame.LookVector or Vector3.new(0, 0, -1)
-			local flat = Vector3.new(look.X, 0, look.Z)
-			flat = if flat.Magnitude > 1e-3 then flat.Unit else Vector3.new(0, 0, -1)
-			local right = Vector3.new(-flat.Z, 0, flat.X)
-			return Vector3.new(d:Dot(right), 0, -d:Dot(flat))
+			local ahead, right = L.camera_ways()
+			return Vector3.new(d:Dot(right), 0, -d:Dot(ahead))
 		end
 		function controls:GetActiveController()
 			return {

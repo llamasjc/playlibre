@@ -102,7 +102,7 @@ pub use net::{
 };
 pub use sound::LocalSound;
 pub use world::{
-    BadgeInfo, DragGoal, GameIdentity, JoinData, PassInfo, ProductInfo, ReceiptInfo, Teleport,
+    BadgeInfo, DragGoal, GameIdentity, JoinData, MoveRequest, PassInfo, ProductInfo, ReceiptInfo, Teleport,
     VelocityRequest,
 };
 
@@ -1499,10 +1499,15 @@ impl ScriptRuntime {
         self.each(|lua| world::explosion_hit(lua, explosion, part, distance))
     }
 
-    /// Takes the walks scripts asked humanoids for since the last call:
-    /// a point to walk to, or `None` to stop.
-    pub fn take_move_requests(&self) -> Vec<(InstanceId, Option<playlibre_instance::Vec3>)> {
+    /// Takes the walks scripts asked humanoids for since the last call.
+    pub fn take_move_requests(&self) -> Vec<(InstanceId, MoveRequest)> {
         world::take_move_requests(&self.lua)
+    }
+
+    /// Tells scripts which way the humanoid of the player here is told to go
+    /// (`MoveDirection`).
+    pub fn set_heading(&self, heading: Option<(InstanceId, playlibre_instance::Vec3)>) {
+        bindings::host(&self.lua).world.borrow_mut().heading = heading;
     }
 
     /// Fires a humanoid's `MoveToFinished` with whether it got there.

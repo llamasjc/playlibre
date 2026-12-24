@@ -933,7 +933,11 @@ pub(crate) fn index(lua: &Lua, id: InstanceId, class: ClassKind, key: &str) -> m
         }
         DISTRIBUTED_GAME_TIME if class == ClassKind::Workspace => Value::Number(clock(lua)),
         MOVE_DIRECTION if class == ClassKind::Humanoid => {
-            crate::bindings::vector_value(move_direction(humanoid_velocity(lua, id) - ground_under(lua, id)))
+            let told = host(lua).world.borrow().heading.filter(|(own, _)| *own == id);
+            crate::bindings::vector_value(match told {
+                Some((_, way)) => way,
+                None => move_direction(humanoid_velocity(lua, id) - ground_under(lua, id)),
+            })
         }
         DISPLAY_NAME if class == ClassKind::Humanoid => {
             let host = host(lua);

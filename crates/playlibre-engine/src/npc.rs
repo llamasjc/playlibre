@@ -8,7 +8,7 @@ use bevy::platform::collections::{HashMap, HashSet};
 use bevy::tasks::{ComputeTaskPool, ParallelSliceMut};
 
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Rotation, Vec3};
-use playlibre_script::names;
+use playlibre_script::{MoveRequest, names};
 
 use crate::character::{Body, CharacterInput, Limbs, drive};
 use crate::physics::Physics;
@@ -111,6 +111,8 @@ fn plan_rigs(tree: &InstanceTree, mut moves: &mut [Move]) -> Vec<Option<crate::c
 #[derive(Debug, Default)]
 pub struct Npcs {
     walks: HashMap<InstanceId, Walk>,
+    /// The way scripts keep humanoids going (`Move`).
+    ways: HashMap<InstanceId, Vec3>,
     dead: HashSet<InstanceId>,
     bodies: HashMap<InstanceId, Walker>,
 }
@@ -129,11 +131,53 @@ impl Npcs {
     /// Starts (or with `None`, stops) a walk. Returns the humanoid if a walk
     /// it was already on was cut short, so its finish event can fire.
     pub fn request(&mut self, humanoid: InstanceId, target: Option<Vec3>) -> Option<InstanceId> {
+        self.ways.remove(&humanoid);
         let replaced = match target {
             Some(target) => self.walks.insert(humanoid, Walk { target, elapsed: 0.0 }),
             None => self.walks.remove(&humanoid),
         };
         replaced.map(|_| humanoid)
+    }
+
+    /// What a script asked `humanoid` to do. Returns it if that cut a walk
+    /// short.
+    pub fn ask(&mut self, humanoid: InstanceId, asked: MoveRequest) -> Option<InstanceId> {
+        match asked {
+            MoveRequest::To(at) => self.request(humanoid, Some(at)),
+            MoveRequest::Along(way) => {
+                let cut = self.request(humanoid, None);
+                self.ways.insert(humanoid, way);
+                cut
+            }
+        }
+    }
+
+    /// Points a player's `input` where scripts have its character go. The
+    /// controls take over from a `Move` in the next step, if they are `on`,
+    /// and from a `MoveTo` when they steer. `asked`: scripts called `Move`
+    /// in this step. Returns the humanoid if that cut a walk short.
+    pub fn steer(
+        &mut self,
+        humanoid: InstanceId,
+        pos: Option<Vec3>,
+        input: &mut CharacterInput,
+        (asked, on): (bool, bool),
+    ) -> Option<InstanceId> {
+        let steering = input.move_dir.x != 0.0 || input.move_dir.z != 0.0;
+        if asked && let Some(&way) = self.ways.get(&humanoid) {
+            input.move_dir = way;
+            if on {
+                self.ways.remove(&humanoid);
+            }
+            return None;
+        }
+        if steering {
+            return self.request(humanoid, None);
+        }
+        if let Some(pos) = pos {
+            input.move_dir = self.input_for(humanoid, pos).move_dir;
+        }
+        None
     }
 
     /// Moves the end of each walk started with `MoveTo(point, part)` to
@@ -163,6 +207,9 @@ impl Npcs {
 
     /// Input that walks `humanoid` (whose root is at `pos`) toward its target.
     pub fn input_for(&self, humanoid: InstanceId, pos: Vec3) -> CharacterInput {
+        if let Some(&move_dir) = self.ways.get(&humanoid) {
+            return CharacterInput { move_dir, ..Default::default() };
+        }
         match self.walks.get(&humanoid) {
             Some(walk) => {
                 CharacterInput { move_dir: toward(pos, walk.target).0, jump: false, ..Default::default() }
@@ -337,6 +384,7 @@ impl Npcs {
         }
         // Humanoids that were destroyed never finish.
         self.walks.retain(|h, _| tree.exists(*h) && !tree.is_destroyed(*h).unwrap_or(true));
+        self.ways.retain(|h, _| tree.exists(*h) && !tree.is_destroyed(*h).unwrap_or(true));
         done
     }
 }

@@ -4677,7 +4677,8 @@ pub(crate) struct Walking(pub Option<Walk>);
 impl Walk {
     pub fn input(&self, pressed: impl Fn(KeyCode) -> bool, turn: Quat) -> CharacterInput {
         let look = turn * Vec3::NEG_Z;
-        let walk = crate::devices::walk_direction(self.stick, look);
+        let forward = crate::devices::ahead(turn);
+        let walk = crate::devices::walk_direction(self.stick, forward);
         let mut input = CharacterInput {
             move_dir: playlibre_instance::Vec3::new(walk.x, 0.0, walk.z),
             jump: self.jump,
@@ -4689,8 +4690,7 @@ impl Walk {
         // Swimming goes where the camera looks: up or down as well.
         let tilt = |input: &mut CharacterInput| {
             let flat = Vec3::new(input.move_dir.x, 0.0, input.move_dir.z);
-            let ahead = Vec3::new(look.x, 0.0, look.z).normalize_or_zero();
-            input.move_dir.y = (look.y * flat.dot(ahead)).clamp(-1.0, 1.0);
+            input.move_dir.y = (look.y * flat.dot(forward)).clamp(-1.0, 1.0);
         };
         tilt(&mut input);
         if !self.keys {
@@ -4700,7 +4700,6 @@ impl Walk {
         let navigating = crate::devices::gui_navigating();
         let pressed = |key: KeyCode| pressed(key) && !(navigating && ARROWS.iter().any(|(k, _)| *k == key));
         // Relative to where the camera looks, flattened onto the ground.
-        let forward = Vec3::new(look.x, 0.0, look.z).try_normalize().unwrap_or(Vec3::NEG_Z);
         let right = Vec3::new(-forward.z, 0.0, forward.x);
         let axis = |plus: [KeyCode; 2], minus: [KeyCode; 2]| {
             (plus.iter().any(|k| pressed(*k)) as i32 - minus.iter().any(|k| pressed(*k)) as i32) as f32
