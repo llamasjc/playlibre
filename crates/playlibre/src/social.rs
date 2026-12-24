@@ -72,6 +72,10 @@ pub struct Social {
     pub next_game: Option<GameRef>,
     /// The game a teleport is joining a server of (one that isn't listed).
     pub teleporting: Option<GameRef>,
+    /// The join code and server id the Hub found for Play.
+    pub found: Option<(String, Option<String>)>,
+    /// The server joined, when it isn't listed.
+    pub server_id: Option<String>,
     /// This player's server id while they host.
     pub hosting: Option<String>,
     /// The listed server this player joined, while they are in it.
@@ -231,6 +235,7 @@ impl Platform {
         if social.was_playing && !playing {
             social.joined = None;
             social.next_game = None;
+            social.server_id = None;
         }
         social.was_playing = playing;
         if picked {
@@ -363,7 +368,7 @@ impl Platform {
             (
                 Some(next.as_ref().map_or_else(|| "a game".to_owned(), |g| g.title.clone())),
                 next.and_then(|g| g.game_id),
-                social.hosting.clone(),
+                social.server_id.clone().or_else(|| social.hosting.clone()),
             )
         };
         let state = (true, game.clone(), server_id.clone(), self.hub_address.clone());
@@ -438,6 +443,7 @@ impl Platform {
             Pick::Play(game) | Pick::Host(game) | Pick::Edit(game) => {
                 self.social.next_game = Some(game_ref(game));
                 self.social.joined = None;
+                self.social.server_id = None;
             }
             Pick::Join { code, .. } => {
                 let code = code.trim();
@@ -454,6 +460,8 @@ impl Platform {
                     .chain(party)
                     .find(|s| s.code.trim() == code)
                     .cloned();
+                let found = self.social.found.take().filter(|(c, _)| c.trim() == code);
+                self.social.server_id = found.and_then(|(_, id)| id).filter(|_| listed.is_none());
                 let teleporting = self.social.teleporting.take();
                 self.social.next_game = listed
                     .as_ref()

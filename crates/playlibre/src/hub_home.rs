@@ -656,10 +656,17 @@ fn press_play(state: &mut HomeState, platform: &mut Platform, entry: &Entry, nam
 fn found(state: &mut HomeState, platform: &mut Platform, list: &[Entry], name: &str) -> Option<Pick> {
     let answer = platform.take_found()?;
     let key = state.finding_for.take()?;
+    let entry = list.iter().find(|e| e.key == key);
     if let Some(code) = answer {
+        if let Some(entry) = entry
+            && platform.social.teleporting.is_none()
+        {
+            platform.social.teleporting =
+                Some(crate::social::GameRef { title: entry.title.clone(), game_id: Some(entry.key.clone()) });
+        }
         return Some(Pick::Join { code, name: name.to_owned() });
     }
-    let entry = list.iter().find(|e| e.key == key)?;
+    let entry = entry?;
     match best_server(platform, &entry.servers) {
         Some(server) => Some(Pick::Join { code: server.code.clone(), name: name.to_owned() }),
         None => host(entry, platform),

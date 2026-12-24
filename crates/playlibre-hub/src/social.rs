@@ -513,14 +513,27 @@ pub(crate) async fn list_friends(
                 .map_err(internal)?,
             _ => None,
         };
+        let game_id = game_id.filter(|_| in_app);
+        let game = match in_app {
+            true => game
+                .clone()
+                .filter(|g| g != "a game")
+                .or_else(|| server.as_ref().map(|s| s.game.clone()).filter(|g| !g.is_empty()))
+                .or_else(|| {
+                    let id = game_id.as_deref()?;
+                    db.query_row("SELECT title FROM games WHERE game_id = ?1", params![id], |r| r.get(0)).ok()
+                })
+                .or(game),
+            false => None,
+        };
         friends.push(Friend {
             player_id,
             number: number as u64,
             name,
             look: serde_json::from_str(&look).unwrap_or(serde_json::Value::Null),
             online,
-            game: game.filter(|_| in_app),
-            game_id: game_id.filter(|_| in_app),
+            game,
+            game_id,
             server,
             last_online_secs_ago: last_seen.map(|t| now - t),
         });

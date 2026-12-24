@@ -130,7 +130,7 @@ pub struct Platform {
     /// Play, asking the Hub for one of its own servers: the game's title,
     /// and the join code once there is one (`None`: the Hub runs none).
     finding: Option<String>,
-    found: Slot<Option<String>>,
+    found: Slot<Option<(String, Option<String>)>>,
     stop_finding: Arc<std::sync::atomic::AtomicBool>,
     /// Why the Hub couldn't find a server, shown on the game's page.
     pub find_error: Option<String>,
@@ -2623,7 +2623,9 @@ impl Platform {
                 }
                 match client.play(&request) {
                     Ok(None) => break Ok(None),
-                    Ok(Some(answer)) if answer.code.is_some() => break Ok(answer.code),
+                    Ok(Some(answer)) if answer.code.is_some() => {
+                        break Ok(answer.code.map(|c| (c, answer.server_id)));
+                    }
                     Ok(Some(_)) if started.elapsed() > Duration::from_secs(90) => {
                         break Err("The server took too long to start. Try again in a minute.".to_owned());
                     }
@@ -2654,7 +2656,10 @@ impl Platform {
         let result = self.found.lock().unwrap().take()?;
         self.finding = None;
         match result {
-            Ok(code) => Some(code),
+            Ok(found) => {
+                self.social.found = found.clone();
+                Some(found.map(|(code, _)| code))
+            }
             Err(e) => {
                 self.find_error = Some(e);
                 None

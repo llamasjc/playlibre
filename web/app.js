@@ -2054,6 +2054,7 @@ function user() {
     }
   }
   const days = Math.floor(p.joined_secs_ago / 86400);
+  const friend = f?.friends.find((x) => x.player_id === p.player_id && x.online && x.game);
   return [
     back,
     el('div', { class: 'hello' },
@@ -2061,6 +2062,8 @@ function user() {
       el('div', {},
         el('h1', {}, p.name, ' ', p.badge && badge(p.badge), ' ', p.admin && el('span', { class: 'tag admin' }, 'Admin'), ' ', p.verified && el('span', { class: 'tag verified' }, 'Verified'), ' ', p.hat_maker && el('span', { class: 'tag verified' }, 'Hat-Maker')),
         el('div', { class: 'soft' }, `#${p.number ?? 0} · `, days < 1 ? 'Joined today' : `Joined ${ago(p.joined_secs_ago)}`),
+        friend && el('div', { style: 'margin-top:8px' }, el('span', { style: 'color:var(--link)' }, `Playing ${friend.game}${friend.server ? ` on ${friend.server.name}` : ''} `),
+          friend.server && el('button', { class: 'btn go small', disabled: full(friend.server), onclick: () => joinServer(friend.server) }, icon(ICON.signIn), 'Join')),
         (action || (session && !isMe)) && el('div', { style: 'margin-top:8px' }, action, ' ',
           session && !isMe && p.games.length > 0 && followButton('creator', p.player_id, p.name), ' ',
           session && !isMe && el('button', { class: 'chip', title: 'Report', onclick: () => startReport('player', p.player_id, p.name) }, icon(ICON.flag)))),
