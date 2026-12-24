@@ -1070,6 +1070,8 @@ pub fn enum_item_name(value: EnumValue) -> &'static str {
             ScaleType::Stretch => "Stretch",
             ScaleType::Fit => "Fit",
             ScaleType::Crop => "Crop",
+            ScaleType::Slice => "Slice",
+            ScaleType::Tile => "Tile",
         },
         EnumValue::FillDirection(d) => match d {
             FillDirection::Vertical => "Vertical",

@@ -1250,16 +1250,24 @@ add(props, "GuiObject", {
 	BottomImage = "",
 	ScrollingEnabled = true,
 })
+local function keep_face(self, f)
+	if type(f) == "table" and f.Weight and f.Style then
+		L.keep(self, "playlibre.face", f.Weight.Name .. " " .. f.Style.Name .. " " .. tostring(f.Family))
+	end
+end
 add(setters, "GuiObject", {
-	Font = function(_, v, s)
+	Font = function(self, v, s)
 		if type(v) == "string" then
 			v = Enum.Font[v]
 		end
 		s.values.Font = v
 		s.values.FontFace = nil
+		local ok, f = pcall(Font.fromEnum, v)
+		keep_face(self, ok and f or nil)
 	end,
-	FontFace = function(_, v, s)
+	FontFace = function(self, v, s)
 		s.values.FontFace = v
+		keep_face(self, v)
 		local family = type(v) == "table" and tostring(v.Family) or ""
 		local name = string.match(family, "([^/]+)$") or ""
 		name = string.gsub(name, "%.json$", "")

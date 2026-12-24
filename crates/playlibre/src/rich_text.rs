@@ -17,21 +17,87 @@ struct Style {
     strike: bool,
     upper: bool,
     small_caps: bool,
-    bold: bool,
+    face: Face,
     mark: Option<Color32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
+pub enum Weight {
+    Light,
+    #[default]
+    Regular,
+    Semibold,
+    Bold,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
+pub struct Face {
+    pub weight: Weight,
+    pub mono: bool,
+    pub italic: bool,
+}
+
+impl Face {
+    pub fn weighing(n: u32, mono: bool, italic: bool) -> Face {
+        let weight = match n {
+            0..=349 => Weight::Light,
+            350..=549 => Weight::Regular,
+            550..=649 => Weight::Semibold,
+            _ => Weight::Bold,
+        };
+        Face { weight, mono, italic }
+    }
+
+    fn bolder(self) -> Face {
+        Face { weight: Weight::Bold, ..self }
+    }
+}
+
+thread_local! {
+    static FACES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_faces(on: bool) {
+    FACES.set(on);
+}
+
+pub fn faces() -> bool {
+    FACES.get()
 }
 
 /// A font at `size` points, rounded to whole points: every size used keeps
 /// its own letters in the font texture, and once that fills up all text is
 /// drawn again from scratch, which blanks the screen for a frame.
-pub fn font(size: f32) -> FontId {
-    FontId::proportional(size.round().max(1.0))
+pub fn face_font(size: f32, face: Face) -> FontId {
+    let size = size.round().max(1.0);
+    if face.mono {
+        return FontId::monospace(size);
+    }
+    if !FACES.get() {
+        return FontId::proportional(size);
+    }
+    match face.weight {
+        Weight::Regular => FontId::proportional(size),
+        Weight::Light => crate::theme::light(size),
+        Weight::Semibold => crate::theme::display(size),
+        Weight::Bold => crate::theme::display_bold(size),
+    }
+}
+
+pub fn plain_job(text: &str, size: f32, face: Face, colour: Color32, width: f32) -> LayoutJob {
+    let mut job = LayoutJob::simple(text.to_owned(), face_font(size, face), colour, width);
+    if face.italic {
+        for s in &mut job.sections {
+            s.format.italics = true;
+        }
+    }
+    job
 }
 
 /// Text laid out with its tags read: `text` at `size` in `colour`, wrapped
 /// at `width`; `scale` is how many screen points a GUI pixel is (for sizes
 /// the tags give).
-pub fn job(text: &str, size: f32, colour: Color32, width: f32, scale: f32) -> LayoutJob {
+pub fn job(text: &str, size: f32, face: Face, colour: Color32, width: f32, scale: f32) -> LayoutJob {
     let mut job = LayoutJob {
         wrap: egui::text::TextWrapping { max_width: width, ..Default::default() },
         ..Default::default()
@@ -39,12 +105,12 @@ pub fn job(text: &str, size: f32, colour: Color32, width: f32, scale: f32) -> La
     let base = Style {
         colour,
         size,
-        italics: false,
+        italics: face.italic,
         underline: false,
         strike: false,
         upper: false,
         small_caps: false,
-        bold: false,
+        face,
         mark: None,
     };
     let mut stack: Vec<(String, Style)> = Vec::new();
@@ -90,7 +156,7 @@ pub fn job(text: &str, size: f32, colour: Color32, width: f32, scale: f32) -> La
 /// `text` without its tags (for measuring and for plain uses).
 #[cfg(test)]
 fn plain(text: &str) -> String {
-    job(text, 14.0, Color32::WHITE, f32::INFINITY, 1.0).text
+    job(text, 14.0, Face::default(), Color32::WHITE, f32::INFINITY, 1.0).text
 }
 
 enum Tag {
@@ -149,7 +215,7 @@ fn known(name: &str) -> bool {
 
 fn apply(style: &mut Style, name: &str, attrs: &[(String, String)], base: Style, scale: f32) {
     match name {
-        "b" => style.bold = true,
+        "b" => style.face = style.face.bolder(),
         "i" => style.italics = true,
         "u" => style.underline = true,
         "s" => style.strike = true,
@@ -178,6 +244,28 @@ fn apply(style: &mut Style, name: &str, attrs: &[(String, String)], base: Style,
                             // Sizes are in the same units as TextSize, scaled like it.
                             style.size = (n * scale).max(1.0);
                         }
+                    }
+                    "weight" => {
+                        let v = value.trim().to_ascii_lowercase();
+                        let n = match v.as_str() {
+                            "thin" => Some(100),
+                            "extralight" => Some(200),
+                            "light" => Some(300),
+                            "regular" => Some(400),
+                            "medium" => Some(500),
+                            "semibold" => Some(600),
+                            "bold" => Some(700),
+                            "extrabold" => Some(800),
+                            "heavy" => Some(900),
+                            _ => v.parse::<u32>().ok(),
+                        };
+                        if let Some(n) = n {
+                            style.face = Face::weighing(n, style.face.mono, style.face.italic);
+                        }
+                    }
+                    "face" | "family" => {
+                        let v = value.to_ascii_lowercase();
+                        style.face.mono = v.contains("mono") || v.contains("code");
                     }
                     "transparency" => {
                         if let Ok(t) = value.trim().parse::<f32>() {
@@ -230,7 +318,7 @@ fn push(job: &mut LayoutJob, text: &str, style: Style) {
         return;
     }
     let mut format = TextFormat {
-        font_id: font(style.size),
+        font_id: face_font(style.size, style.face),
         color: style.colour,
         italics: style.italics,
         ..Default::default()
@@ -244,9 +332,8 @@ fn push(job: &mut LayoutJob, text: &str, style: Style) {
     if let Some(mark) = style.mark {
         format.background = mark;
     }
-    if style.bold {
-        // No bold face among the fonts: a slightly bigger, solid run reads as bold.
-        format.font_id = font(style.size * 1.04);
+    if style.face.weight == Weight::Bold && (style.face.mono || !FACES.get()) {
+        format.font_id = FontId::new((style.size * 1.04).round().max(1.0), format.font_id.family.clone());
     }
     if style.small_caps {
         // Lower-case letters as smaller capitals.
@@ -274,7 +361,7 @@ fn small_caps_run(job: &mut LayoutJob, run: &str, lower: bool, format: &TextForm
     }
     let mut format = format.clone();
     if lower {
-        format.font_id = font(size * 0.8);
+        format.font_id = FontId::new((size * 0.8).round().max(1.0), format.font_id.family.clone());
     }
     job.append(&run.to_uppercase(), 0.0, format);
 }
@@ -285,13 +372,14 @@ mod tests {
 
     #[test]
     fn tags_go_and_their_looks_stay() {
-        let j = job("<s>Done</s> next &lt;3", 14.0, Color32::WHITE, f32::INFINITY, 1.0);
+        let j = job("<s>Done</s> next &lt;3", 14.0, Face::default(), Color32::WHITE, f32::INFINITY, 1.0);
         assert_eq!(j.text, "Done next <3");
         assert!(j.sections[0].format.strikethrough.width > 0.0);
         assert_eq!(j.sections[1].format.strikethrough.width, 0.0);
         let j = job(
             "a<br/>b <font color=\"#ff0000\" size=\"20\">red</font><uc>x</uc>",
             14.0,
+            Face::default(),
             Color32::WHITE,
             f32::INFINITY,
             1.0,
@@ -302,5 +390,26 @@ mod tests {
         assert_eq!(plain("1 < 2 <!-- note -->ok <unknown>"), "1 < 2 ok <unknown>");
         assert_eq!(plain("✦ Play <b>✦</b>✦"), "✦ Play ✦✦");
         assert!(colour("#✦ab").is_none());
+        let j = job(
+            "a<b>b</b><font weight=\"light\">c</font>",
+            14.0,
+            Face::default(),
+            Color32::WHITE,
+            f32::INFINITY,
+            1.0,
+        );
+        assert!(j.sections[1].format.font_id.size > j.sections[0].format.font_id.size);
+        set_faces(true);
+        let j = job(
+            "a<b>b</b><font weight=\"light\">c</font>",
+            14.0,
+            Face::default(),
+            Color32::WHITE,
+            f32::INFINITY,
+            1.0,
+        );
+        assert_eq!(j.sections[1].format.font_id, crate::theme::display_bold(14.0));
+        assert_eq!(j.sections[2].format.font_id, crate::theme::light(14.0));
+        set_faces(false);
     }
 }
