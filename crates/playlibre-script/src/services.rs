@@ -8,7 +8,9 @@ use mlua::{
     Variadic,
 };
 use playlibre_instance::{
-    ClassKind, EnumKind, EnumValue, InstanceId, KeyCode, Property, RaycastFilterType, UserInputType, geometry,
+    ClassKind, EnumKind, EnumValue, InstanceId, KeyCode, Property, RaycastFilterType, UserInputType, Vec3,
+    geometry,
+    shape_cast::{self, Solid},
 };
 
 use crate::bindings::{
@@ -1296,6 +1298,96 @@ fn query_scope(lua: &Lua, id: InstanceId, member: &str) -> mlua::Result<Option<I
     Err(crate::bindings::not_a_member(lua, id, member))
 }
 
+/// Runs `with` with raycast parameters, which may be left out.
+fn with_params<T>(
+    params: Option<&Value>,
+    member: &str,
+    with: impl FnOnce(&RaycastParams) -> mlua::Result<T>,
+) -> mlua::Result<T> {
+    let wrong = || runtime_err(format!("{member} expects RaycastParams"));
+    match params {
+        None | Some(Value::Nil) => with(&RaycastParams::default()),
+        Some(Value::UserData(ud)) => with(&*ud.borrow::<RaycastParams>().map_err(|_| wrong())?),
+        Some(_) => Err(wrong()),
+    }
+}
+
+impl RaycastParams {
+    /// Whether `part` can be hit, as far as can be told without looking
+    /// through the filter.
+    fn quick(&self, tree: &playlibre_instance::InstanceTree, part: InstanceId) -> bool {
+        tree.get_bool(part, Property::CanQuery) != Some(false)
+            && (!self.more.respect_can_collide || tree.get_bool(part, Property::CanCollide) != Some(false))
+    }
+
+    /// Whether the filter lets `part` through.
+    fn keeps(&self, tree: &playlibre_instance::InstanceTree, part: InstanceId) -> bool {
+        let listed = !self.filter.is_empty() && filtered(tree, &self.filter, part);
+        let wanted = match self.filter_type {
+            RaycastFilterType::Exclude => !listed,
+            RaycastFilterType::Include => listed,
+        };
+        wanted && self.more.lets_through(tree, part)
+    }
+}
+
+/// A hit with what it hit is made of; `voxels` are the terrain's cells when
+/// it hit terrain that isn't in this tree.
+fn with_material(
+    tree: &playlibre_instance::InstanceTree,
+    hit: geometry::RayHit,
+    voxels: Option<&playlibre_instance::voxels::Voxels>,
+) -> RaycastResult {
+    let voxels = match voxels {
+        Some(v) => Ok(v),
+        None => tree.voxels(hit.part),
+    };
+    let material = match voxels {
+        // Terrain: the material of the cell the ray went into.
+        Ok(v) if !v.is_empty() => {
+            let (x, y, z) = playlibre_instance::voxels::cell_at(hit.position - hit.normal * 0.5);
+            v.get(x, y, z).map(playlibre_instance::EnumValue::Material)
+        }
+        _ => tree.get_enum(hit.part, Property::Material),
+    };
+    RaycastResult { hit, material }
+}
+
+/// `Blockcast`, `Spherecast` and `Shapecast`.
+fn workspace_shape_cast(
+    lua: &Lua,
+    scope: Option<InstanceId>,
+    shape: Solid,
+    direction: Value,
+    params: &RaycastParams,
+    member: &str,
+) -> mlua::Result<Value> {
+    let direction =
+        as_vector3(&direction).ok_or_else(|| runtime_err(format!("{member} expects a Vector3 direction")))?;
+    let server = crate::bindings::server_voxels(lua);
+    let hit = {
+        let host = host(lua);
+        let tree = host.tree.borrow();
+        let keep = |part: InstanceId| params.quick(&tree, part) && params.keeps(&tree, part);
+        match scope {
+            None => {
+                let terrain = tree.terrain().filter(|t| keep(*t)).and_then(|t| match &server {
+                    Some(v) => Some((t, &**v)),
+                    None => Some((t, tree.voxels(t).ok()?)),
+                });
+                let index = crate::bindings::part_index(host, &tree);
+                shape_cast::shape_cast(&tree, &index, terrain, &shape, direction, keep)
+            }
+            Some(scope) => {
+                let parts = tree.descendants_of_class(scope, ClassKind::Part);
+                shape_cast::cast_against(&tree, parts, &shape, direction, keep)
+            }
+        }
+        .map(|hit| with_material(&tree, hit, server.as_deref().filter(|_| Some(hit.part) == tree.terrain())))
+    };
+    hit.map_or(Ok(Value::Nil), |hit| Ok(Value::UserData(lua.create_userdata(hit)?)))
+}
+
 fn workspace_raycast(
     lua: &Lua,
     scope: Option<InstanceId>,
@@ -1306,35 +1398,23 @@ fn workspace_raycast(
     let origin = as_vector3(&origin).ok_or_else(|| runtime_err("Raycast expects a Vector3 origin"))?;
     let direction =
         as_vector3(&direction).ok_or_else(|| runtime_err("Raycast expects a Vector3 direction"))?;
-    let (given, plain);
-    let params: &RaycastParams = match &params {
-        None | Some(Value::Nil) => {
-            plain = RaycastParams::default();
-            &plain
-        }
-        Some(Value::UserData(ud)) => {
-            given = ud.borrow::<RaycastParams>().map_err(|_| runtime_err("Raycast expects RaycastParams"))?;
-            &given
-        }
-        Some(_) => return Err(runtime_err("Raycast expects RaycastParams")),
-    };
+    with_params(params.as_ref(), "Raycast", |params| cast_ray(lua, scope, origin, direction, params))
+}
+
+fn cast_ray(
+    lua: &Lua,
+    scope: Option<InstanceId>,
+    origin: Vec3,
+    direction: Vec3,
+    params: &RaycastParams,
+) -> mlua::Result<Value> {
     let server = crate::bindings::server_voxels(lua);
     let hit = {
         let host = host(lua);
         let tree = host.tree.borrow();
         let terrain = server.as_ref().and(tree.terrain());
-        let listed = |part: InstanceId| !params.filter.is_empty() && filtered(&tree, &params.filter, part);
-        let quick = |part: InstanceId| {
-            tree.get_bool(part, Property::CanQuery) != Some(false)
-                && (!params.more.respect_can_collide
-                    || tree.get_bool(part, Property::CanCollide) != Some(false))
-        };
-        let keep = |part: InstanceId| {
-            (match params.filter_type {
-                RaycastFilterType::Exclude => !listed(part),
-                RaycastFilterType::Include => listed(part),
-            }) && params.more.lets_through(&tree, part)
-        };
+        let quick = |part: InstanceId| params.quick(&tree, part);
+        let keep = |part: InstanceId| params.keeps(&tree, part);
         let hit = match scope {
             None => {
                 let mut hit = geometry::raycast_filtered(
@@ -1377,21 +1457,7 @@ fn workspace_raycast(
                     .min_by(|a, b| a.distance.total_cmp(&b.distance))
             }
         };
-        hit.map(|hit| {
-            let voxels = match &server {
-                Some(v) if Some(hit.part) == terrain => Ok(&**v),
-                _ => tree.voxels(hit.part),
-            };
-            let material = match voxels {
-                // Terrain: the material of the cell the ray went into.
-                Ok(v) if !v.is_empty() => {
-                    let (x, y, z) = playlibre_instance::voxels::cell_at(hit.position - hit.normal * 0.5);
-                    v.get(x, y, z).map(playlibre_instance::EnumValue::Material)
-                }
-                _ => tree.get_enum(hit.part, Property::Material),
-            };
-            RaycastResult { hit, material }
-        })
+        hit.map(|hit| with_material(&tree, hit, server.as_deref().filter(|_| Some(hit.part) == terrain)))
     };
     match hit {
         Some(result) => Ok(Value::UserData(lua.create_userdata(result)?)),
@@ -1467,6 +1533,46 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         |lua, this, (origin, direction, params): (Value, Value, Option<Value>)| {
             let scope = query_scope(lua, this.0, methods::RAYCAST)?;
             workspace_raycast(lua, scope, origin, direction, params)
+        },
+    );
+    m.add_method(
+        methods::BLOCKCAST,
+        |lua, this, (cframe, size, direction, params): (Value, Value, Value, Option<Value>)| {
+            let member = methods::BLOCKCAST;
+            let scope = query_scope(lua, this.0, member)?;
+            let cframe = crate::types::as_cframe(&cframe)
+                .ok_or_else(|| runtime_err(format!("{member} expects a CFrame")))?;
+            let size =
+                as_vector3(&size).ok_or_else(|| runtime_err(format!("{member} expects a Vector3 size")))?;
+            let shape = Solid::block(cframe.pos, cframe.rot, size);
+            with_params(params.as_ref(), member, |p| {
+                workspace_shape_cast(lua, scope, shape, direction, p, member)
+            })
+        },
+    );
+    m.add_method(
+        methods::SPHERECAST,
+        |lua, this, (center, radius, direction, params): (Value, f32, Value, Option<Value>)| {
+            let member = methods::SPHERECAST;
+            let scope = query_scope(lua, this.0, member)?;
+            let center = as_vector3(&center)
+                .ok_or_else(|| runtime_err(format!("{member} expects a Vector3 position")))?;
+            with_params(params.as_ref(), member, |p| {
+                workspace_shape_cast(lua, scope, Solid::ball(center, radius), direction, p, member)
+            })
+        },
+    );
+    m.add_method(
+        methods::SHAPECAST,
+        |lua, this, (part, direction, params): (Value, Value, Option<Value>)| {
+            let member = methods::SHAPECAST;
+            let scope = query_scope(lua, this.0, member)?;
+            let shape = as_instance(&part)
+                .and_then(|part| Solid::of_part(&host(lua).tree.borrow(), part))
+                .ok_or_else(|| runtime_err(format!("{member} expects a part")))?;
+            with_params(params.as_ref(), member, |p| {
+                workspace_shape_cast(lua, scope, shape, direction, p, member)
+            })
         },
     );
     m.add_method(

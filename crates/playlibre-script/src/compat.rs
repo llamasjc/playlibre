@@ -7,7 +7,10 @@
 use mlua::{Function, Lua, MetaMethod, MultiValue, Table, UserData, UserDataFields, UserDataMethods, Value};
 use playlibre_instance::{
     CFrame, ClassKind, Color3, EnumKind, EnumValue, InstanceId, InstanceTree, Property, PropertyValue,
-    Rotation, UserInputState, Vec2, Vec3, geometry, physical,
+    Rotation, UserInputState, Vec2, Vec3,
+    geometry::{self, Region, parts_in_indexed},
+    physical,
+    shape_cast::{Solid, cast_against},
 };
 
 use crate::UserInput;
@@ -699,8 +702,9 @@ fn joints_of(lua: &Lua, part: InstanceId) -> Vec<InstanceId> {
         .collect()
 }
 
-/// The world box round everything in a model: its middle and size.
-fn model_box(lua: &Lua, model: InstanceId) -> mlua::Result<Option<(Vec3, Vec3)>> {
+/// The box round everything in a model, turned as `turn`: its middle in the
+/// world and its size.
+fn model_box(lua: &Lua, model: InstanceId, turn: Rotation) -> mlua::Result<Option<(Vec3, Vec3)>> {
     let parts = {
         let host = host(lua);
         let tree = host.tree.borrow();
@@ -709,8 +713,9 @@ fn model_box(lua: &Lua, model: InstanceId) -> mlua::Result<Option<(Vec3, Vec3)>>
     };
     let mut lo = Vec3::new(f32::MAX, f32::MAX, f32::MAX);
     let mut hi = Vec3::new(f32::MIN, f32::MIN, f32::MIN);
+    let straight = CFrame::new(Vec3::ZERO, turn).inverse();
     for part in &parts {
-        let cf = part_cframe(lua, *part)?;
+        let cf = straight * part_cframe(lua, *part)?;
         let half = host(lua).tree.borrow().get_vec3(*part, Property::Size).unwrap_or_default() / 2.0;
         for i in 0..8 {
             let corner = Vec3::new(
@@ -723,7 +728,7 @@ fn model_box(lua: &Lua, model: InstanceId) -> mlua::Result<Option<(Vec3, Vec3)>>
             hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
         }
     }
-    Ok((!parts.is_empty()).then(|| ((lo + hi) / 2.0, hi - lo)))
+    Ok((!parts.is_empty()).then(|| (turn.apply((lo + hi) / 2.0), hi - lo)))
 }
 
 /// Moves every part in a model by `delta`.
@@ -746,11 +751,80 @@ fn move_model(lua: &Lua, model: InstanceId, delta: CFrame) -> mlua::Result<()> {
     Ok(())
 }
 
-/// `Model:MoveTo(position)`: moves the model so its pivot is there.
+/// `Model:MoveTo(position)`: moves the model so its pivot is there, or as
+/// far above as it takes for nothing solid to be in its way.
 pub(crate) fn model_move_to(lua: &Lua, model: InstanceId, target: Value) -> mlua::Result<()> {
     let target = as_vector3(&target).ok_or_else(|| runtime_err("MoveTo expects a Vector3"))?;
     let pivot = model_pivot(lua, model)?;
-    move_model(lua, model, CFrame::new(target - pivot.pos, Rotation::IDENTITY))
+    let mut by = target - pivot.pos;
+    if let Some((middle, size)) = model_box(lua, model, Rotation::IDENTITY)? {
+        let host = host(lua);
+        let tree = host.tree.borrow();
+        if tree.is_descendant_of(model, tree.workspace()).unwrap_or(false) {
+            by.y += room_above(host, &tree, model, middle + by, size);
+        }
+    }
+    move_model(lua, model, CFrame::new(by, Rotation::IDENTITY))
+}
+
+/// How far up a box has to go for no solid part outside `model`, and no
+/// terrain, to be in it.
+fn room_above(
+    host: &crate::bindings::Host,
+    tree: &playlibre_instance::InstanceTree,
+    model: InstanceId,
+    middle: Vec3,
+    size: Vec3,
+) -> f32 {
+    // Standing on something isn't being in it.
+    const SKIN: f32 = 0.02;
+    let half = Vec3::new(
+        (size.x / 2.0 - SKIN).max(0.001),
+        (size.y / 2.0 - SKIN).max(0.001),
+        (size.z / 2.0 - SKIN).max(0.001),
+    );
+    let index = crate::bindings::part_index(host, tree);
+    let voxels = tree.terrain().and_then(|t| tree.voxels(t).ok()).filter(|v| !v.is_empty());
+    let solid = |part: InstanceId| {
+        tree.get_bool(part, Property::CanCollide) != Some(false)
+            && !tree.is_descendant_of(part, model).unwrap_or(true)
+    };
+    let mut up = 0.0;
+    for _ in 0..200 {
+        let at = middle + Vec3::new(0.0, up, 0.0);
+        let here = Region::Box { center: at, rot: Rotation::IDENTITY, half };
+        let in_way = parts_in_indexed(tree, &index, here, usize::MAX, solid);
+        let (lo, hi) = here.bounds();
+        let mut floor = voxels
+            .map(|v| v.boxes_in(lo, hi).iter().fold(f32::MIN, |top, b| top.max(b.1.y)))
+            .unwrap_or(f32::MIN);
+        if let Some(top) = in_way
+            .iter()
+            .filter_map(|p| Region::of_part(tree, *p))
+            .map(|r| r.bounds().1.y)
+            .max_by(f32::total_cmp)
+        {
+            // Let down onto them from above: slopes are lower at the sides.
+            let above = Vec3::new(at.x, top + half.y + 1.0, at.z);
+            let falling = Solid::block(above, Rotation::IDENTITY, half * 2.0);
+            let fall = Vec3::new(0.0, lo.y - top - 1.0, 0.0);
+            floor = floor.max(match cast_against(tree, in_way, &falling, fall, |_| true) {
+                Some(hit) => top + 1.0 - hit.distance,
+                None => top,
+            });
+        }
+        if floor <= lo.y {
+            break;
+        }
+        up += floor - lo.y + SKIN;
+    }
+    up
+}
+
+/// How a model's box is turned: as its primary part, or not at all.
+fn primary_turn(lua: &Lua, model: InstanceId) -> mlua::Result<Rotation> {
+    let has_primary = host(lua).tree.borrow().get_ref(model, Property::PrimaryPart).is_some();
+    Ok(if has_primary { primary_cframe(lua, model)?.rot } else { Rotation::IDENTITY })
 }
 
 fn primary_cframe(lua: &Lua, model: InstanceId) -> mlua::Result<CFrame> {
@@ -782,12 +856,15 @@ pub(crate) fn joint_halves(class: ClassKind, key: &str) -> Option<(Property, Pro
     }
 }
 
-/// Members beyond the saved properties: `Some` when `key` is one of them.
+/// How round a new UI corner is.
+const ALL_ROUND: PropertyValue = PropertyValue::UDim(playlibre_instance::UDim { scale: 0.0, offset: 8.0 });
+
 /// An align orientation's or body gyro's `CFrame`: only its turn is kept.
 fn is_target_turn(class: ClassKind, key: &str) -> bool {
     key == "CFrame" && class.has_property(Property::TargetOrientation)
 }
 
+/// Members beyond the saved properties: `Some` when `key` is one of them.
 pub(crate) fn index(lua: &Lua, id: InstanceId, class: ClassKind, key: &str) -> mlua::Result<Option<Value>> {
     if let Some(v) = crate::effects::gradient_index(lua, id, class, key)? {
         return Ok(Some(v));
@@ -816,6 +893,14 @@ pub(crate) fn index(lua: &Lua, id: InstanceId, class: ClassKind, key: &str) -> m
     Ok(Some(match key {
         "Enabled" if crate::bindings::is_script_class(class) || class == ClassKind::ModuleScript => {
             Value::Boolean(host(lua).tree.borrow().get_bool(id, Property::Disabled) != Some(true))
+        }
+        // A corner without a radius of its own has the CornerRadius.
+        _ if class == ClassKind::UICorner && names::CORNER_RADII.contains(&key) => {
+            let host = host(lua);
+            let tree = host.tree.borrow();
+            let own = tree.get_extra(id, key).ok().flatten();
+            let radius = own.or_else(|| tree.get(id, Property::CornerRadius).ok()).unwrap_or(ALL_ROUND);
+            crate::bindings::property_to_lua(lua, radius)?
         }
         BRICK_COLOR_PROPERTY if class.is_physical() => {
             let color = host(lua).tree.borrow().get_color(id, Property::Color).unwrap_or(Color3::WHITE);
@@ -932,6 +1017,15 @@ pub(crate) fn new_index(
             host(lua).tree.borrow_mut().set(id, Property::Color, color).map_err(tree_err)?;
             Ok(true)
         }
+        // Rounds all four corners, whatever they were.
+        "CornerRadius" if class == ClassKind::UICorner => {
+            let host = host(lua);
+            let mut tree = host.tree.borrow_mut();
+            for corner in names::CORNER_RADII {
+                tree.set_extra(id, corner, None).map_err(tree_err)?;
+            }
+            Ok(false)
+        }
         _ => Ok(false),
     }
 }
@@ -1006,16 +1100,16 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
     });
     m.add_method(GET_BOUNDING_BOX, |lua, this, ()| {
         require_class(lua, this.0, ClassKind::Model, GET_BOUNDING_BOX)?;
-        match model_box(lua, this.0)? {
-            Some((middle, size)) => {
-                Ok((LuaCFrame(CFrame::new(middle, Rotation::IDENTITY)), LuaVector3(size)))
-            }
+        let turn = primary_turn(lua, this.0)?;
+        match model_box(lua, this.0, turn)? {
+            Some((middle, size)) => Ok((LuaCFrame(CFrame::new(middle, turn)), LuaVector3(size))),
             None => Ok((LuaCFrame(model_pivot(lua, this.0)?), LuaVector3(Vec3::ZERO))),
         }
     });
     m.add_method(GET_EXTENTS_SIZE, |lua, this, ()| {
         require_class(lua, this.0, ClassKind::Model, GET_EXTENTS_SIZE)?;
-        Ok(LuaVector3(model_box(lua, this.0)?.map_or(Vec3::ZERO, |b| b.1)))
+        let turn = primary_turn(lua, this.0)?;
+        Ok(LuaVector3(model_box(lua, this.0, turn)?.map_or(Vec3::ZERO, |b| b.1)))
     });
 
     m.add_method(FIND_PART_ON_RAY, |lua, this, (ray, ignore): (Value, Option<Value>)| {

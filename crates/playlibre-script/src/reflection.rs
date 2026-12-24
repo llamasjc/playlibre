@@ -141,9 +141,22 @@ pub(crate) fn default_value(lua: &Lua, class: &str, key: &str) -> mlua::Result<O
         .transpose()?
         .unwrap_or(Value::Nil);
     if value.is_nil() {
+        if let Some([x, y, z]) = axis(class, key) {
+            return call(lua, "Vector3", "new", (x, y, z)).map(Some);
+        }
         return empty_value(lua, &descriptor.properties[key].data_type).map(Some);
     }
     Ok(Some(value))
+}
+
+/// Where the axes of a constraint or a dragged thing point at first.
+fn axis(class: &str, key: &str) -> Option<[f32; 3]> {
+    Some(match key {
+        "SecondaryAxis" if class == "AlignOrientation" => [0.0, 1.0, 0.0],
+        "Axis" | "WorldAxis" => [0.0, 1.0, 0.0],
+        "PrimaryAxis" | "SecondaryAxis" | "WorldSecondaryAxis" => [1.0, 0.0, 0.0],
+        _ => return None,
+    })
 }
 
 /// What a property the database has no default for starts at: nil only for

@@ -53,6 +53,7 @@ mod services;
 mod shared_table;
 pub mod shield;
 mod sound;
+mod starts;
 mod styles;
 mod terrain;
 mod types;

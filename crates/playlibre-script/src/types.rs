@@ -34,6 +34,38 @@ pub(crate) fn nearly(a: CFrame, b: CFrame, epsilon: Option<f32>) -> bool {
     close(a.pos, b.pos) && close(a.rot.x, b.rot.x) && close(a.rot.y, b.rot.y) && close(a.rot.z, b.rot.z)
 }
 
+/// The axes a `RotationOrder` names, outermost first (XYZ is CFrame.Angles).
+fn rotation_order(lua: &Lua, order: Option<Value>) -> mlua::Result<String> {
+    let name = match order {
+        Some(Value::Nil) | None => return Ok("XYZ".to_owned()),
+        Some(v) => lua.globals().get::<mlua::Function>("tostring")?.call::<String>(v)?,
+    };
+    let order = name.rsplit('.').next().unwrap_or_default();
+    let known = ["XYZ", "XZY", "YZX", "YXZ", "ZXY", "ZYX"].contains(&order);
+    Ok(if known { order } else { "XYZ" }.to_owned())
+}
+
+/// The angles about X, Y and Z that make `rot` when applied in `order`.
+fn euler_in(rot: Rotation, order: &str) -> (f32, f32, f32) {
+    let parts = |v: Vec3| [v.x, v.y, v.z];
+    let columns = [parts(rot.x), parts(rot.y), parts(rot.z)];
+    let m = |row: usize, column: usize| columns[column][row];
+    let axis = |at: usize| usize::from(order.as_bytes()[at] - b'X');
+    let (i, j, k) = (axis(0), axis(1), axis(2));
+    let sign = if (i + 1) % 3 == j { 1.0 } else { -1.0 };
+    let middle = (sign * m(i, k)).clamp(-1.0, 1.0);
+    let mut angles = [0.0; 3];
+    angles[j] = middle.asin();
+    if middle.abs() < 0.999_999 {
+        angles[i] = (-sign * m(j, k)).atan2(m(k, k));
+        angles[k] = (-sign * m(i, j)).atan2(m(i, i));
+    } else {
+        // The first and last axis line up: the first one does all the turning.
+        angles[i] = (sign * m(k, j)).atan2(m(j, j));
+    }
+    (angles[0], angles[1], angles[2])
+}
+
 impl UserData for LuaCFrame {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         use cframe::*;
@@ -135,9 +167,13 @@ impl UserData for LuaCFrame {
             let d = this.0.rot.to_orientation();
             Ok((d.x.to_radians(), d.y.to_radians(), d.z.to_radians()))
         });
-        for name in [TO_EULER_ANGLES_XYZ, TO_EULER_ANGLES] {
-            methods.add_method(name, |_, this, ()| Ok(euler_xyz(this.0.rot)));
-        }
+        methods.add_method(TO_EULER_ANGLES_XYZ, |_, this, ()| Ok(euler_xyz(this.0.rot)));
+        methods.add_method(TO_EULER_ANGLES, |lua, this, order: Option<Value>| {
+            Ok(match rotation_order(lua, order)?.as_str() {
+                "XYZ" => euler_xyz(this.0.rot),
+                order => euler_in(this.0.rot, order),
+            })
+        });
         for name in [TO_AXIS_ANGLE, "toAxisAngle"] {
             methods.add_method(name, |_, this, ()| {
                 let [x, y, z, w] = this.0.rot.to_quat();
@@ -420,13 +456,7 @@ fn cframe_lib(lua: &Lua) -> mlua::Result<Table> {
         "fromEulerAngles",
         lua.create_function(
             |lua, (x, y, z, order): (Option<f32>, Option<f32>, Option<f32>, Option<Value>)| {
-                // The order names the axes outermost first (XYZ is CFrame.Angles).
-                let order = match order {
-                    Some(Value::Nil) | None => "XYZ".to_owned(),
-                    Some(v) => lua.globals().get::<mlua::Function>("tostring")?.call::<String>(v)?,
-                };
-                let order = order.rsplit('.').next().unwrap_or("XYZ");
-                let order = if order.len() == 3 { order } else { "XYZ" };
+                let order = rotation_order(lua, order)?;
                 let (x, y, z) = (x.unwrap_or(0.0), y.unwrap_or(0.0), z.unwrap_or(0.0));
                 let mut rot = Rotation::IDENTITY;
                 for axis in order.chars() {
@@ -604,11 +634,18 @@ impl UserData for LuaUDim {
         methods.add_meta_function(MetaMethod::Eq, |_, (a, b): (Value, Value)| {
             Ok(matches!((as_udim(&a), as_udim(&b)), (Some(a), Some(b)) if a == b))
         });
-        methods.add_meta_function(MetaMethod::Add, |_, (a, b): (Value, Value)| {
-            match (as_udim(&a), as_udim(&b)) {
-                (Some(a), Some(b)) => Ok(LuaUDim(UDim::new(a.scale + b.scale, a.offset + b.offset))),
-                _ => Err(err("UDim arithmetic needs two UDims")),
-            }
+        for (method, sign) in [(MetaMethod::Add, 1.0), (MetaMethod::Sub, -1.0)] {
+            methods.add_meta_function(method, move |_, (a, b): (Value, Value)| {
+                match (as_udim(&a), as_udim(&b)) {
+                    (Some(a), Some(b)) => {
+                        Ok(LuaUDim(UDim::new(a.scale + b.scale * sign, a.offset + b.offset * sign)))
+                    }
+                    _ => Err(err("UDim arithmetic needs two UDims")),
+                }
+            });
+        }
+        methods.add_meta_method(MetaMethod::Unm, |_, this, ()| {
+            Ok(LuaUDim(UDim::new(-this.0.scale, -this.0.offset)))
         });
     }
 }
@@ -658,6 +695,10 @@ impl UserData for LuaUDim2 {
                 a.y_scale - b.y_scale,
                 a.y_offset - b.y_offset,
             )))
+        });
+        methods.add_meta_method(MetaMethod::Unm, |_, this, ()| {
+            let u = this.0;
+            Ok(LuaUDim2(UDim2::new(-u.x_scale, -u.x_offset, -u.y_scale, -u.y_offset)))
         });
         methods.add_meta_function(MetaMethod::Eq, |_, (a, b): (Value, Value)| {
             Ok(matches!((as_udim2(&a), as_udim2(&b)), (Some(a), Some(b)) if a == b))

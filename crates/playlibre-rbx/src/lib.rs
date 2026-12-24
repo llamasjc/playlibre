@@ -995,7 +995,17 @@ impl<'a> Importer<'a> {
             let name = match moves.and_then(|m| m.get(name)).copied() {
                 Some(migrations::Moved::Address(old)) => old,
                 Some(migrations::Moved::Corner(old)) if name == "TopLeftRadius" => old,
-                Some(migrations::Moved::Corner(_)) => continue,
+                Some(migrations::Moved::Corner(_)) => {
+                    // Kept only where it isn't as round as the first corner.
+                    let first = match inst.properties.get(&"TopLeftRadius".into()) {
+                        Some(Variant::UDim(u)) => (u.scale, u.offset),
+                        _ => (0.0, 8),
+                    };
+                    if matches!(value, Variant::UDim(u) if (u.scale, u.offset) != first) {
+                        self.keep(tree, id, file_class, name, value);
+                    }
+                    continue;
+                }
                 Some(migrations::Moved::Font(old)) => {
                     self.font(tree, id, name, old, value);
                     continue;
@@ -1414,7 +1424,6 @@ fn ignored(name: &str) -> bool {
             | "ScriptGuid"
             | "LinkedSource"
             | "RunContext"
-            | "PivotOffset"
             | "WorldPivotData"
             | "ModelMeshCFrame"
             | "ModelMeshData"
@@ -1459,7 +1468,6 @@ fn unused(name: &str) -> bool {
             | "Capabilities"
             | "ScriptGuid"
             | "LinkedSource"
-            | "PivotOffset"
             | "ModelMeshCFrame"
             | "ModelMeshData"
             | "ModelMeshSize"

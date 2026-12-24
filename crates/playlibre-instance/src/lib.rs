@@ -27,6 +27,7 @@ pub mod pathfind;
 pub mod physical;
 pub mod place;
 mod property;
+pub mod shape_cast;
 pub mod skin;
 pub mod solid;
 pub mod surface;
