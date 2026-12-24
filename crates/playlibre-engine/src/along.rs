@@ -131,11 +131,7 @@ pub(crate) fn go_along(
         .drawn_between()
         .find(|(id, at, _)| *id == character.root && !motion.aside && *at == now.0)
         .map(|(.., blend)| (blend, physics.blend_amount()));
-    let root = Root {
-        seen: pose(scripted.root),
-        now: pose(now),
-        blend,
-    };
+    let root = Root { seen: pose(scripted.root), now: pose(now), blend };
     motion.root = Some(root);
 
     let (epoch, touched) = tree.touched_since(scripted.from);

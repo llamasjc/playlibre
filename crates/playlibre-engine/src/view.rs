@@ -4702,9 +4702,9 @@ pub(crate) fn follow_camera(
         let offset = character
             .map_or(Default::default(), |c| crate::character::camera_offset(&tree, c.humanoid, root));
         // (Where the root is drawn, between physics ticks.)
-        let between = session.filter(|_| !motion.aside).map_or(Default::default(), |s| {
-            s.physics().shown_offset(&tree, root)
-        });
+        let between = session
+            .filter(|_| !motion.aside)
+            .map_or(Default::default(), |s| s.physics().shown_offset(&tree, root));
         let position = tree.get_vec3(root, Property::Position)? + offset + between;
         let yaw = tree.get_vec3(root, Property::Orientation).unwrap_or_default().y;
         let model = character.map(|c| c.model);

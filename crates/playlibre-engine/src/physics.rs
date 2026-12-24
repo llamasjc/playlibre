@@ -2109,7 +2109,6 @@ impl Physics {
         self.note_grounds(tree);
     }
 
-
     /// How many seconds the next [`step`](Self::step) of `dt` will simulate.
     pub fn due(&self, dt: f32) -> f32 {
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };

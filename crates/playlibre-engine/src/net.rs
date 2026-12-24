@@ -4779,6 +4779,7 @@ impl PlaySession {
                         if warp {
                             peer.warps = peer.warps.max(warps);
                         }
+                        self.welds.note_new(&tree.borrow());
                         if let Some(back) = self.remote_move(index, &message, now) {
                             host.teleports.push(back);
                         }
@@ -6140,6 +6141,7 @@ impl PlaySession {
         let mut others = self.replicated_loose(joined, t);
         others.remove(&c.root);
         others.extend(held.iter().copied());
+        others.extend(self.welds.all_carried());
         // Other players' characters are where the host last put
         // them. Bumping into them here as well as on the host made
         // two players on one spot push each other up into the sky,
@@ -6191,6 +6193,10 @@ impl PlaySession {
         }
         self.runtime.watch_moves(Some(c.root));
         let warped = self.runtime.take_watched_moved();
+        if joined.owning && self.welds.changed_within() {
+            // What scripts welded on since comes along from the start.
+            self.welds.carry_within(&mut tree.borrow_mut(), c.model, &|id| joined.heard.get(&id).copied());
+        }
         joined.owning = {
             let mut t = tree.borrow_mut();
             let owning = !c.is_dead(&t) && t.get_ref(c.humanoid, Property::SeatPart).is_none();

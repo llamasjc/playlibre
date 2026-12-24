@@ -62,7 +62,9 @@ impl Play {
         tree.set(code, Property::Source, PropertyValue::String(source.into())).unwrap();
         tree.set_parent(code, Some(scripts)).unwrap();
         let mut app = view::headless(tree);
-        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(1.0 / f64::from(fps))));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+            1.0 / f64::from(fps),
+        )));
         for _ in 0..fps * 2 {
             app.update();
         }
@@ -145,7 +147,8 @@ fn everything_on_the_character_is_drawn_with_it() {
             before = here;
             for ((name, id), sway) in worn.iter().zip(&mut sways) {
                 // (The torso and head bob up and down with the walk.)
-                let level = if matches!(*name, "Torso" | "Head") { Vec3::new(1.0, 0.0, 1.0) } else { Vec3::ONE };
+                let level =
+                    if matches!(*name, "Torso" | "Head") { Vec3::new(1.0, 0.0, 1.0) } else { Vec3::ONE };
                 sway.note((play.drawn(*id) - here) * level);
             }
         }
@@ -169,7 +172,8 @@ fn keys_move_the_character_in_the_same_frame() {
     for fps in [60, 144, 240, 1000] {
         let mut play = Play::new(fps, "");
         let root = play.character.root;
-        for (what, input) in [("walk", walk()), ("jump", CharacterInput { jump: true, ..Default::default() })] {
+        for (what, input) in [("walk", walk()), ("jump", CharacterInput { jump: true, ..Default::default() })]
+        {
             // From different places between two ticks.
             for wait in 0..5 {
                 for _ in 0..fps + wait {
@@ -221,7 +225,10 @@ fn walks_and_jumps_go_as_far_at_any_frame_rate() {
                 break;
             }
         }
-        println!("{fps} fps: walks {walked:.2} studs, jumps {top:.2} studs, {:.3} s", air as f32 / fps as f32);
+        println!(
+            "{fps} fps: walks {walked:.2} studs, jumps {top:.2} studs, {:.3} s",
+            air as f32 / fps as f32
+        );
         seen.push((walked, top, air as f32 / fps as f32));
     }
     let same = |get: fn(&(f32, f32, f32)) -> f32, by: f32| {
@@ -377,7 +384,7 @@ fn what_the_server_welds_to_a_joined_player_stays_with_them() {
     let mut host = PlaySession::host(Rc::new(RefCell::new(baseplate())), 0, None, false).unwrap();
     let address = format!("127.0.0.1:{}", host.host_address().unwrap().port());
     let mut guest = PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &address, "Bea").unwrap();
-    let mut both = |guest: &mut PlaySession, host: &mut PlaySession, input| {
+    let both = |guest: &mut PlaySession, host: &mut PlaySession, input| {
         guest.step(DT, input);
         host.step(DT, CharacterInput::default());
         std::thread::sleep(Duration::from_millis(8));
