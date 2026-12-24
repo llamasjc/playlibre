@@ -2336,7 +2336,8 @@ fn draw_child(
     let hovered = pointer.is_some_and(|p| r.contains(p) && painter.clip_rect().contains(p));
     let takes_input = class.is_button()
         || class == ClassKind::TextBox
-        || matches!(extra(tree, child, "Active"), Some(&PropertyValue::Bool(true)));
+        || matches!(extra(tree, child, "Active"), Some(&PropertyValue::Bool(true)))
+        || playlibre_script::gui_draggable(tree, child);
     if takes_input {
         // Where it shows (nowhere when it's clipped away entirely).
         let shows = r.intersect(painter.clip_rect());

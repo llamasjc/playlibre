@@ -111,6 +111,16 @@ pub enum DragPhase {
     End,
 }
 
+impl DragPhase {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            DragPhase::Start => "start",
+            DragPhase::Move => "move",
+            DragPhase::End => "end",
+        }
+    }
+}
+
 /// What data stores hold: store, then key, then value.
 pub type SavedData =
     std::collections::BTreeMap<String, std::collections::BTreeMap<String, serde_json::Value>>;
@@ -291,6 +301,27 @@ pub struct MouseRay {
     pub direction: playlibre_instance::Vec3,
     pub x: f32,
     pub y: f32,
+}
+
+impl MouseRay {
+    /// Where the pointer is among GUI objects, as input objects tell it:
+    /// measured from below the top bar.
+    pub(crate) fn gui_point(&self, z: f32) -> playlibre_instance::Vec3 {
+        playlibre_instance::Vec3::new(self.x, self.y - GUI_INSET, z)
+    }
+}
+
+/// Whether the player can drag a GUI object: it is `Draggable`, or has a
+/// UIDragDetector that is on.
+pub fn gui_draggable(tree: &InstanceTree, object: InstanceId) -> bool {
+    use playlibre_instance::{ClassKind, Property, PropertyValue};
+    let is = |id, name: &str, value| matches!(tree.extras(id).ok().and_then(|e| e.get(name)), Some(&PropertyValue::Bool(b)) if b == value);
+    is(object, "Draggable", true)
+        || tree.children(object).unwrap_or_default().iter().any(|&c| {
+            tree.class(c) == Ok(ClassKind::Other)
+                && tree.get_str(c, Property::OtherClass) == Some("UIDragDetector")
+                && !is(c, "Enabled", false)
+        })
 }
 
 /// The space the reference platform's top bar takes at the top of the screen, in pixels:
@@ -1438,6 +1469,20 @@ impl ScriptRuntime {
             let at = [hit, origin, dir];
             if let Err(err) = lenient::drag_event(lua, detector, player, phase, part, at, key, i == 0) {
                 errors.push(ScriptError { script: "DragDetector".to_owned(), message: err.to_string() });
+            }
+            errors.extend(bindings::take_errors(lua));
+        }
+        errors
+    }
+
+    /// The player pressed on, dragged or let go of a GUI object that
+    /// [`gui_draggable`] says can be dragged, with the pointer at `at`
+    /// (pixels from the screen's corner).
+    pub fn gui_drag(&self, object: InstanceId, phase: DragPhase, at: (f32, f32)) -> Vec<ScriptError> {
+        let mut errors = Vec::new();
+        for (i, lua) in self.vms().iter().enumerate() {
+            if let Err(err) = lenient::gui_drag(lua, object, phase, at, i == 0) {
+                errors.push(ScriptError { script: "UIDragDetector".to_owned(), message: err.to_string() });
             }
             errors.extend(bindings::take_errors(lua));
         }

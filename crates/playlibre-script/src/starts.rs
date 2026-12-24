@@ -3,7 +3,9 @@
 //! start from (a new label there has text big enough to read, a new hinge
 //! motor is strong enough to turn).
 
-use playlibre_instance::{ClassKind, Color3, InstanceId, InstanceTree, Property, PropertyValue, UDim2, Vec3};
+use playlibre_instance::{
+    ClassKind, Color3, InstanceId, InstanceTree, Property, PropertyValue, UDim2, Vec2, Vec3,
+};
 
 /// What a new `class` is called, when that isn't the class's own name.
 pub(crate) fn name(class: &str) -> Option<&'static str> {
@@ -62,6 +64,11 @@ pub(crate) fn apply(tree: &mut InstanceTree, id: InstanceId, class: ClassKind) {
             }
         }
         C::AngularVelocity => set(P::MaxTorque, Number(0.0)),
+        C::AlignPosition => set(P::MaxVelocity, Number(f64::INFINITY)),
+        C::Motor6D => set(P::MaxVelocity, Number(0.0)),
+        C::UISizeConstraint => {
+            set(P::MaxSize, PropertyValue::Vec2(Vec2::new(f32::INFINITY, f32::INFINITY)));
+        }
         C::AlignOrientation => set(P::MaxTorque, Number(10_000.0)),
         C::VectorForce => set(P::Force, PropertyValue::Vec3(Vec3::new(1000.0, 0.0, 0.0))),
         C::SpringConstraint => {

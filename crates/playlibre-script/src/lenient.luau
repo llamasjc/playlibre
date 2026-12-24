@@ -644,11 +644,15 @@ local getters = {} -- group -> name -> function(self, slot)
 local setters = {} -- group -> name -> function(self, value, slot)
 local methods = {} -- group -> name -> function(self, ...)
 local signals = {} -- group -> name -> true or function(self, signal, slot) that links it up
+local enum_default = {} -- the defaults in `props` that stand for an enum item, as "Kind.Item"
 
 local function add(t, group, entries)
 	t[group] = t[group] or {}
 	for k, v in pairs(entries) do
 		t[group][k] = v
+		if t == props and type(v) == "string" and v:find("^%u%w+%.%w+$") then
+			enum_default[v] = true
+		end
 	end
 end
 
@@ -1204,9 +1208,9 @@ add(props, "GuiObject", {
 	VerticalScrollBarInset = "ScrollBarInset.None",
 	HorizontalScrollBarInset = "ScrollBarInset.None",
 	AutomaticCanvasSize = "AutomaticSize.None",
-	TopImage = "",
-	MidImage = "",
-	BottomImage = "",
+	TopImage = "rbxasset://textures/ui/Scroll/scroll-top.png",
+	MidImage = "rbxasset://textures/ui/Scroll/scroll-middle.png",
+	BottomImage = "rbxasset://textures/ui/Scroll/scroll-bottom.png",
 	ScrollingEnabled = true,
 })
 local function keep_face(self, f)
@@ -1237,31 +1241,6 @@ add(setters, "GuiObject", {
 		end
 	end,
 })
-do
-	-- A picture by address, or one a script draws (an EditableImage).
-	local set, get = {}, {}
-	for _, name in { "Image", "HoverImage", "PressedImage" } do
-		local content = name .. "Content"
-		set[content] = function(self, v, s)
-			s.values[content] = v
-			local key = type(v) == "table" and v.Object and editable_keys[v.Object]
-			if key then
-				self[name] = "editable://" .. key
-			else
-				self[name] = type(v) == "table" and v.Uri or ""
-			end
-		end
-		get[content] = function(self, s)
-			local v = s.values[content]
-			if v ~= nil then
-				return v
-			end
-			return { SourceType = "Uri", Uri = self[name] }
-		end
-	end
-	add(setters, "GuiObject", set)
-	add(getters, "GuiObject", get)
-end
 add(getters, "GuiObject", {
 	AbsoluteSize = function(self)
 		return L.drawn_size(self)
@@ -2418,7 +2397,7 @@ do
 			return screen_ray(self, x, y, depth)
 		end,
 		ScreenPointToRay = function(self, x, y, depth)
-			return screen_ray(self, x, y, depth)
+			return screen_ray(self, x, y + GUI_INSET, depth)
 		end,
 		GetRenderCFrame = function(self)
 			return self.CFrame
@@ -2582,7 +2561,7 @@ add(props, "Constraint", {
 	Attachment0 = NIL, Attachment1 = NIL, Enabled = true, Visible = false, Color = NIL,
 })
 add(props, "AlignOrientation", {
-	MaxAngularVelocity = math.huge, Mode = NIL, PrimaryAxisOnly = false, AlignType = "AlignType.Parallel",
+	MaxAngularVelocity = math.huge, Mode = NIL, PrimaryAxisOnly = false, AlignType = "AlignType.AllAxes",
 })
 add(props, "Torque", { RelativeTo = "ActuatorRelativeTo.Attachment0" })
 add(props, "RodConstraint", { LimitsEnabled = false })
@@ -4766,33 +4745,50 @@ add(setters, "MeshPart", {
 			end)
 		end
 	end,
-	TextureContent = function(self, v, s)
-		s.values.__texture = v
-		self.TextureID = picture_of(v)
-	end,
 })
 add(getters, "MeshPart", {
 	MeshContent = function(self, s)
-		return stored(s, "__mesh", { SourceType = "Uri", Uri = self.MeshId })
-	end,
-	TextureContent = function(self, s)
-		return stored(s, "__texture", { SourceType = "Uri", Uri = self.TextureID })
+		return stored(s, "__mesh", self.MeshId ~= "" and Content.fromUri(self.MeshId) or Content.none)
 	end,
 })
-for _, class in ipairs({ "Decal", "Texture" }) do
-	for _, name in ipairs({ "TextureContent", "ColorMapContent" }) do
-		add(setters, class, {
-			[name] = function(self, v, s)
-				s.values.__texture = v
-				self.Texture = picture_of(v)
-			end,
-		})
-		add(getters, class, {
-			[name] = function(self, s)
-				return stored(s, "__texture", { SourceType = "Uri", Uri = self.Texture })
-			end,
-		})
+
+-- The Content properties of each class and the older property with the
+-- same picture, sound or file as an address, which is the one that counts.
+local CONTENT = {
+	Animation = { AnimationContent = "AnimationId" },
+	Beam = { TextureContent = "Texture" },
+	ClickDetector = { CursorIconContent = "CursorIcon" },
+	Decal = { TextureContent = "Texture", ColorMapContent = "Texture" },
+	GuiObject = { ImageContent = "Image", HoverImageContent = "HoverImage", PressedImageContent = "PressedImage" },
+	MeshPart = { TextureContent = "TextureID" },
+	Pants = { PantsTemplateContent = "PantsTemplate" },
+	ParticleEmitter = { TextureContent = "Texture" },
+	ScrollingFrame = { TopImageContent = "TopImage", MidImageContent = "MidImage", BottomImageContent = "BottomImage" },
+	Shirt = { ShirtTemplateContent = "ShirtTemplate" },
+	ShirtGraphic = { TextureContent = "Graphic" },
+	Sound = { AudioContent = "SoundId" },
+	SpecialMesh = { MeshContent = "MeshId", TextureContent = "TextureId" },
+	Texture = { TextureContent = "Texture", ColorMapContent = "Texture" },
+	Tool = { TextureContent = "TextureId" },
+	Trail = { TextureContent = "Texture" },
+}
+for class, list in pairs(CONTENT) do
+	local set, get = {}, {}
+	for name, address in pairs(list) do
+		set[name] = function(self, v, s)
+			s.values[name] = v
+			self[address] = picture_of(v)
+		end
+		get[name] = function(self, s)
+			local v, now = s.values[name], self[address]
+			if v ~= nil and picture_of(v) == now then
+				return v
+			end
+			return now ~= "" and Content.fromUri(now) or Content.none
+		end
 	end
+	add(setters, class, set)
+	add(getters, class, get)
 end
 
 
@@ -4801,6 +4797,17 @@ local function none()
 end
 local function heap_size()
 	return collectgarbage("count") / 1024
+end
+-- How long the last frame took, in seconds, once something asks.
+local step_time
+function L.step_time()
+	if not step_time then
+		step_time = 1 / 60
+		service("RunService").Heartbeat:Connect(function(dt)
+			step_time = dt
+		end)
+	end
+	return step_time
 end
 local function ping()
 	local player = game:GetService("Players").LocalPlayer
@@ -5350,7 +5357,29 @@ local SERVICES = {
 		},
 	},
 	Stats = {
+		-- (What the engine doesn't measure for scripts stays 0.)
+		props = {
+			DataReceiveKbps = 0, DataSendKbps = 0, PhysicsReceiveKbps = 0, PhysicsSendKbps = 0, ContactsCount = 0,
+			PhysicsStepTime = 0, PhysicsStepTimeMs = 0, RenderCPUFrameTime = 0, RenderGPUFrameTime = 0,
+			SceneDrawcallCount = 0, SceneTriangleCount = 0, ShadowsDrawcallCount = 0, ShadowsTriangleCount = 0,
+			UI2DDrawcallCount = 0, UI2DTriangleCount = 0, UI3DDrawcallCount = 0, UI3DTriangleCount = 0,
+			MemoryTrackingEnabled = false,
+		},
 		getters = {
+			FrameTime = L.step_time,
+			HeartbeatTime = L.step_time,
+			HeartbeatTimeMs = function()
+				return L.step_time() * 1000
+			end,
+			InstanceCount = function()
+				return (L.counts())
+			end,
+			PrimitivesCount = function()
+				return (select(2, L.counts()))
+			end,
+			MovingPrimitivesCount = function()
+				return (select(3, L.counts()))
+			end,
 			Network = function()
 				return L.stats_group("Network", {
 					ServerStatsItem = L.stats_group("ServerStatsItem", {
@@ -5369,7 +5398,6 @@ local SERVICES = {
 				})
 			end,
 		},
-		props = { DataReceiveKbps = 0, DataSendKbps = 0, HeartbeatTimeMs = 16, PhysicsReceiveKbps = 0, PhysicsSendKbps = 0, InstanceCount = 0, PrimitivesCount = 0 },
 		methods = {
 			GetTotalMemoryUsageMb = function()
 				return collectgarbage("count") / 1024
@@ -5933,7 +5961,7 @@ local function player_time(s)
 	end
 	return t
 end
-add(props, "AnimationPlayer", { AutoPlay = false, Enabled = true, Loop = false, Speed = 1 })
+add(props, "AnimationPlayer", { AutoPlay = true, Enabled = true, Loop = true, Speed = 1 })
 add(getters, "AnimationPlayer", {
 	AnimationContent = function(_, s)
 		return stored(s, "__content", Content.none)
@@ -6105,16 +6133,6 @@ end
 ------------------------------------------------------------------------------
 -- Looking members up
 ------------------------------------------------------------------------------
-
-local enum_default = {}
-for _, group in pairs(props) do
-	for k, v in pairs(group) do
-		if type(v) == "string" and v:find("^%u%w+%.%w+$") then
-			enum_default[v] = true
-		end
-	end
-end
-
 
 -- More members games reach for ----------------------------------------------
 
@@ -6893,17 +6911,6 @@ add(methods, "Player", {
 	GetRoleInGroupAsync = function(self, id)
 		return self:GetRoleInGroup(id)
 	end,
-})
-
-plain_signals("UIDragDetector", { "DragStart", "DragContinue", "DragEnd" })
-add(methods, "UIDragDetector", {
-	SetDragStyleFunction = NOOP,
-	SetPermissionPolicyFunction = NOOP,
-	AddConstraintFunction = function()
-		return { Disconnect = NOOP, Connected = true }
-	end,
-	RemoveConstraintFunction = NOOP,
-	RestartDrag = NOOP,
 })
 
 -- DragDetector -----------------------------------------------------------------
@@ -9657,8 +9664,9 @@ do
 		local player = game:GetService("Players").LocalPlayer
 		local x, y = 0, 0
 		if player then
-			local m = player:GetMouse()
-			x, y = m.X, m.Y
+			-- From the screen's corner, not from below the top bar.
+			local at = service("UserInputService"):GetMouseLocation()
+			x, y = at.X, at.Y
 		end
 		sig:Fire(x, y)
 	end
@@ -10131,7 +10139,7 @@ do
 			end,
 		}
 		local function content(kind, uri, object)
-			return table.freeze(setmetatable({ SourceType = kind, Uri = uri, Object = object }, ContentMeta))
+			return table.freeze(setmetatable({ SourceType = Enum.ContentSourceType[kind], Uri = uri, Object = object }, ContentMeta))
 		end
 		g.Content = table.freeze({
 			none = content("None", nil, nil),

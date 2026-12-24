@@ -5,6 +5,7 @@ AssetType Image=1 TShirt=2 Audio=3 Mesh=4 Lua=5 Hat=8 Place=9 Model=10 Shirt=11 
 AudioSortType Relevance=1 MostUsed=2 Trending=3 RecentlyCreated=4 ShortestToLongest=5 LongestToShortest=6
 AvatarSettingsTouchAndQueryDetectionMode UseParts=0 UseCollider=1 UseHitbox=2
 CollisionFidelity Default=0 Hull=1 Box=2 PreciseConvexDecomposition=3 Tunable=4
+ConfigSnapshotErrorState None=0 LoadFailed=1
 CoreGuiType PlayerList=0 Health=1 Backpack=2 Chat=3 All=4 EmotesMenu=5 SelfView=6 Captures=7 AvatarSwitcher=8 ExperienceShop=9
 DataStoreRequestType GetAsync=0 SetIncrementAsync=1 UpdateAsync=2 GetSortedAsync=3 SetIncrementSortedAsync=4 OnUpdate=5 ListAsync=6 GetVersionAsync=7 RemoveVersionAsync=8 StandardRead=9 StandardWrite=10 StandardList=11 StandardRemove=12 OrderedRead=13 OrderedWrite=14 OrderedList=15 OrderedRemove=16
 DeviceType Unknown=0 Desktop=1 Tablet=2 Phone=3 TV=4

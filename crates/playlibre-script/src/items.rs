@@ -481,7 +481,7 @@ impl UserData for Mouse {
             }
         });
         fields.add_field_method_get(mouse::X, |lua, _| Ok(host(lua).mouse_at.get().0));
-        fields.add_field_method_get(mouse::Y, |lua, _| Ok(host(lua).mouse_at.get().1));
+        fields.add_field_method_get(mouse::Y, |lua, _| Ok(host(lua).mouse_at.get().1 - crate::GUI_INSET));
         fields.add_field_method_get(names::events::BUTTON1_DOWN, |_, _| {
             Ok(Signal(SignalKind::MouseButton1Down))
         });

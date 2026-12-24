@@ -88,14 +88,17 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
     static LAYER: OnceLock<Vec<u8>> = OnceLock::new();
     static MORE: OnceLock<Vec<u8>> = OnceLock::new();
     static OUTFITS: OnceLock<Vec<u8>> = OnceLock::new();
+    static GUI_DRAG: OnceLock<Vec<u8>> = OnceLock::new();
     let layer = load(lua, &LAYER, include_str!("lenient.luau"), "=playlibre.lenient");
     let more = load(lua, &MORE, include_str!("api.luau"), "=playlibre.api");
     let outfits = load(lua, &OUTFITS, include_str!("outfits.luau"), "=playlibre.outfits");
+    let gui_drag = load(lua, &GUI_DRAG, include_str!("gui_drag.luau"), "=playlibre.gui_drag");
     #[cfg(not(any(target_arch = "arm", target_arch = "wasm32")))]
     lua.enable_jit(!cfg!(target_os = "ios"));
     let layer: Table = layer?.call((enum_lib.clone(), lua.globals()))?;
     more?.call::<()>((layer.clone(), lua.globals()))?;
     outfits?.call::<()>((layer.clone(), lua.globals()))?;
+    gui_drag?.call::<()>(layer.clone())?;
     layer.set(
         "enum_item",
         lua.create_function(|lua, (name, value, enum_type, enum_name): (String, i64, Value, String)| {
@@ -262,12 +265,29 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(list)
         })?,
     )?;
+    // How many instances there are, how many of them are parts in the
+    // world, and how many of those are moving (for `Stats`).
+    layer.set(
+        "counts",
+        lua.create_function(|lua, ()| {
+            let (all, parts): (usize, Vec<InstanceId>) = {
+                let tree = crate::bindings::host(lua).tree.borrow();
+                let inside = tree.descendants(tree.workspace()).unwrap_or_default();
+                let part = |id: &InstanceId| tree.class(*id).is_ok_and(|c| c.is_physical());
+                (tree.len(), inside.into_iter().filter(part).collect())
+            };
+            let moving = parts.iter().filter(|&&p| crate::world::velocity_of(lua, p).length() > 0.01).count();
+            Ok((all, parts.len(), moving))
+        })?,
+    )?;
     // A touch gesture on the GUI objects under a point: fires their event
     // `key` (TouchTap, TouchLongPress) with the rest of the arguments.
     layer.set(
         "gui_touch",
         lua.create_function(|lua, (x, y, key, args): (f32, f32, String, MultiValue)| {
-            let under: Vec<InstanceId> = crate::world::gui_under(lua, x, y);
+            // (Touches are measured from the screen's corner, GUI objects
+            // from below the top bar.)
+            let under: Vec<InstanceId> = crate::world::gui_under(lua, x, y - crate::GUI_INSET);
             for id in under {
                 fire_event(lua, id, &key, args.clone())?;
             }
@@ -286,7 +306,7 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
                 }
                 return Ok(list);
             }
-            for id in crate::world::gui_stack(lua, x, y) {
+            for id in crate::world::gui_stack(lua, x, y - crate::GUI_INSET) {
                 let sinks = {
                     let host = crate::bindings::host(lua);
                     let tree = host.tree.borrow();
@@ -1221,15 +1241,31 @@ pub(crate) fn drag_event(
         None => Value::Nil,
     };
     let part = crate::bindings::push_instance(lua, part)?;
-    let phase = match phase {
-        crate::DragPhase::Start => "start",
-        crate::DragPhase::Move => "move",
-        crate::DragPhase::End => "end",
-    };
     let [hit, origin, dir] = at.map(crate::bindings::vector_value);
-    layer(lua)?
-        .get::<Function>("drag_event")?
-        .call((detector, player, phase, part, hit, origin, dir, key, moves))
+    layer(lua)?.get::<Function>("drag_event")?.call((
+        detector,
+        player,
+        phase.name(),
+        part,
+        hit,
+        origin,
+        dir,
+        key,
+        moves,
+    ))
+}
+
+/// One step of the player dragging a GUI object (see `L.gui_drag`), with
+/// the pointer at (x, y) on the screen.
+pub(crate) fn gui_drag(
+    lua: &Lua,
+    object: InstanceId,
+    phase: crate::DragPhase,
+    (x, y): (f32, f32),
+    moves: bool,
+) -> mlua::Result<()> {
+    let object = crate::bindings::push_instance(lua, object)?;
+    layer(lua)?.get::<Function>("gui_drag")?.call((object, phase.name(), x, y - crate::GUI_INSET, moves))
 }
 
 /// `player` left: they let go of anything they were dragging.

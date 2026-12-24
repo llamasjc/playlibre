@@ -426,6 +426,11 @@ pub struct PlaySession {
     local_sounds: Vec<playlibre_script::LocalSound>,
     /// The GUI objects under the pointer, outermost first.
     hovered: Vec<InstanceId>,
+    /// The GUI object the player is dragging, and where the pointer was
+    /// when it was last told.
+    gui_drag: Option<(InstanceId, (f32, f32))>,
+    /// Where the pointer is, in pixels from the view's corner.
+    pointer: (f32, f32),
     /// The part this computer's player is dragging with a DragDetector,
     /// and whether the drag runs here (`RunLocally`, or this is the host).
     dragging: Option<(InstanceId, bool)>,
@@ -525,6 +530,8 @@ impl PlaySession {
             sound_restarts: Vec::new(),
             local_sounds: Vec::new(),
             hovered: Vec::new(),
+            gui_drag: None,
+            pointer: (0.0, 0.0),
             dragging: None,
             camera: None,
             npcs: Default::default(),
@@ -1082,6 +1089,9 @@ impl PlaySession {
 
     /// Tells scripts where the mouse points (`None` when it's off the view).
     pub fn set_mouse(&mut self, mouse: Option<MouseRay>) {
+        if let Some(mouse) = &mouse {
+            self.pointer = (mouse.x, mouse.y);
+        }
         self.runtime.set_mouse(mouse);
     }
 
@@ -1263,20 +1273,60 @@ impl PlaySession {
 
     /// A mouse button went down (or up) over the GUI: fires `InputBegan` (or
     /// `InputEnded`) on the hovered objects, topmost first, until one that
-    /// takes input (a button, a text box or an Active object).
+    /// takes input (a button, a text box, an Active object or one that can
+    /// be dragged). The left button also drags those that can be.
     pub fn gui_input(&mut self, input: UserInput, began: bool) {
+        let left = input == UserInput::MouseButton1;
+        if left {
+            self.gui_drag_end();
+        }
         let chain = self.hovered.clone();
         for id in chain.into_iter().rev() {
-            let sinks = {
+            let drags = playlibre_script::gui_draggable(&self.runtime.tree().borrow(), id);
+            let sinks = drags || {
                 let tree = self.runtime.tree().borrow();
                 tree.class(id).is_ok_and(|c| c.is_button() || c == ClassKind::TextBox)
                     || matches!(tree.get_extra(id, "Active"), Ok(Some(PropertyValue::Bool(true))))
             };
             let errors = self.runtime.gui_input(id, input, began);
             self.collect(errors);
+            if drags && left && began {
+                self.gui_drag = Some((id, self.pointer));
+                self.gui_drag_step(playlibre_script::DragPhase::Start);
+            }
             if sinks {
                 break;
             }
+        }
+    }
+
+    /// The player let go of the GUI object they were dragging, if any.
+    pub fn gui_drag_end(&mut self) {
+        self.gui_drag_move();
+        self.gui_drag_step(playlibre_script::DragPhase::End);
+        self.gui_drag = None;
+    }
+
+    /// Whether the player is dragging a GUI object.
+    pub fn is_gui_dragging(&self) -> bool {
+        self.gui_drag.is_some()
+    }
+
+    /// Brings what the player drags to where the pointer is now.
+    fn gui_drag_move(&mut self) {
+        let pointer = self.pointer;
+        if let Some((_, at)) = &mut self.gui_drag
+            && *at != pointer
+        {
+            *at = pointer;
+            self.gui_drag_step(playlibre_script::DragPhase::Move);
+        }
+    }
+
+    fn gui_drag_step(&mut self, phase: playlibre_script::DragPhase) {
+        if let Some((object, at)) = self.gui_drag {
+            let errors = self.runtime.gui_drag(object, phase, at);
+            self.collect(errors);
         }
     }
 
@@ -2243,6 +2293,7 @@ impl PlaySession {
         } else {
             input
         };
+        self.gui_drag_move();
         self.step_game(dt, input);
         self.newest = None;
         self.after_step(dt);

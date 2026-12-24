@@ -156,3 +156,86 @@ fn pictures_can_be_sliced_and_tiled() {
     let slice = playlibre_instance::EnumValue::ScaleType(playlibre_instance::ScaleType::Slice);
     assert_eq!(tree.get(i, Property::ScaleType), Ok(PropertyValue::Enum(slice)));
 }
+
+#[test]
+fn enum_defaults_are_enum_items() {
+    run(r#"
+        assert(Instance.new("UIPageLayout").EasingStyle == Enum.EasingStyle.Back)
+        assert(Instance.new("TextChatCommand").MatchMode == Enum.TextChatCommandMatchMode.StartsWith)
+        assert(Instance.new("Decal").ResampleMode == Enum.ResamplerMode.Default)
+        assert(Instance.new("AlignOrientation").AlignType == Enum.AlignType.AllAxes)
+    "#);
+}
+
+#[test]
+fn more_instances_start_as_documented() {
+    run(r#"
+        assert(Instance.new("AlignPosition").MaxVelocity == math.huge)
+        assert(Instance.new("UISizeConstraint").MaxSize == Vector2.new(math.huge, math.huge))
+        assert(Instance.new("Motor6D").MaxVelocity == 0)
+        assert(Instance.new("GetTextBoundsParams").Size == 20)
+        assert(Instance.new("DataStoreGetOptions").UseCache == true)
+        assert(typeof(Instance.new("RayValue").Value) == "Ray")
+        assert(Instance.new("BubbleChatMessageProperties").TextSize == 16)
+        Instance.new("UITableLayout").Padding = UDim2.fromOffset(4, 6)
+    "#);
+}
+
+#[test]
+fn content_properties_go_with_the_older_ones() {
+    run(r#"
+        for _, c in {
+            { "Decal", "Texture", "TextureContent" }, { "Beam", "Texture", "TextureContent" },
+            { "Sound", "SoundId", "AudioContent" }, { "Animation", "AnimationId", "AnimationContent" },
+            { "ImageLabel", "Image", "ImageContent" }, { "MeshPart", "TextureID", "TextureContent" },
+            { "Shirt", "ShirtTemplate", "ShirtTemplateContent" }, { "Tool", "TextureId", "TextureContent" },
+        } do
+            local i = Instance.new(c[1])
+            assert(i[c[3]] == Content.none and i[c[3]].SourceType == Enum.ContentSourceType.None, c[1])
+            i[c[3]] = Content.fromAssetId(9)
+            assert(i[c[2]] == "rbxassetid://9", c[1])
+            i[c[2]] = "rbxassetid://7"
+            assert(i[c[3]].Uri == "rbxassetid://7", c[1])
+        end
+    "#);
+}
+
+#[test]
+fn stats_and_configs_answer() {
+    run(r#"
+        part(Vector3.one, CFrame.new())
+        local stats = game:GetService("Stats")
+        assert(stats.InstanceCount > 5 and stats.PrimitivesCount == 1 and stats.MovingPrimitivesCount == 0)
+        assert(stats.FrameTime > 0 and stats.HeartbeatTimeMs > 1)
+        assert(stats.MemoryTrackingEnabled == false and stats:GetMemoryUsageMbFiltered("Gui") == 0)
+
+        local configs = game:GetService("ConfigService")
+        assert(configs:GetConfigAsync():GetValue("Speed") == nil)
+        configs:SetTestingValue("Speed", 5)
+        local config, fired = configs:GetConfigAsync(), 0
+        config:GetValueChangedSignal("Speed"):Connect(function() fired += 1 end)
+        assert(config:GetValue("Speed") == 5 and not config.Outdated)
+        configs:ClearTestingValue("Speed")
+        assert(config:GetValue("Speed") == 5 and config.Outdated)
+        config:Refresh()
+        assert(config:GetValue("Speed") == nil and not config.Outdated)
+        task.wait()
+        assert(fired == 1)
+    "#);
+}
+
+#[test]
+fn activated_says_what_pressed_the_button() {
+    let rt = run(r#"
+        local button = Instance.new("TextButton", Instance.new("ScreenGui", workspace))
+        button.Activated:Connect(function(input, count)
+            print(input.UserInputType.Name, count)
+        end)
+    "#);
+    let button = {
+        let tree = rt.tree().borrow();
+        tree.descendants_of_class(tree.workspace(), ClassKind::TextButton)[0]
+    };
+    assert!(rt.click_button(button).is_empty());
+    assert_eq!(printed(&rt), ["MouseButton1 0"]);
+}

@@ -234,9 +234,7 @@ impl UserData for InputObject {
                 }
                 _ => host(lua).mouse.get(),
             };
-            Ok(LuaVector3(
-                at.map_or(playlibre_instance::Vec3::ZERO, |m| playlibre_instance::Vec3::new(m.x, m.y, 0.0)),
-            ))
+            Ok(LuaVector3(at.map_or(playlibre_instance::Vec3::ZERO, |m| m.gui_point(0.0))))
         });
         fields.add_field_method_get(user_input::DELTA, |_, _| Ok(LuaVector3(playlibre_instance::Vec3::ZERO)));
         fields.add_meta_field(MetaMethod::Type, "Instance");
@@ -277,12 +275,13 @@ impl UserData for ChangedInput {
             if let InputChange::Pad { position, .. } = this.0 {
                 return Ok(LuaVector3(position));
             }
-            let (x, y) = host(lua).mouse.get().map_or((0.0, 0.0), |m| (m.x, m.y));
             let z = match this.0 {
                 InputChange::Wheel(notches) => notches.signum(),
                 _ => 0.0,
             };
-            Ok(LuaVector3(playlibre_instance::Vec3::new(x, y, z)))
+            Ok(LuaVector3(
+                host(lua).mouse.get().map_or(playlibre_instance::Vec3::new(0.0, 0.0, z), |m| m.gui_point(z)),
+            ))
         });
         fields.add_field_method_get(user_input::DELTA, |_, this| {
             let (dx, dy) = match this.0 {

@@ -607,6 +607,11 @@ pub fn play_ui(
         }
     }
 
+    // Letting go of a dragged GUI object off the view.
+    if !over_view && session.is_gui_dragging() && ctx.input(|i| i.pointer.primary_released()) {
+        session.gui_drag_end();
+    }
+
     // Dragging parts with DragDetectors by mouse: press on one, move, let go.
     if !web.touch.has_pointer() && !web.paused {
         let (pressed, down, ctrl) =
