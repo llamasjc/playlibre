@@ -802,6 +802,24 @@ mod tests {
         let mut session = landed();
         one_bot(&mut session, "CFrame.new(-60, 3, -60)");
         session.runtime().run("me", "workspace.Player1:PivotTo(CFrame.new(-60, 3, 60))").unwrap();
+        // The storm closes in somewhere at random. It must not catch the bot
+        // before the fight, or me at any time.
+        session
+            .runtime()
+            .run(
+                "stay well",
+                &format!(
+                    "local me, bot = workspace.Player1.Humanoid, {BOT}.Humanoid
+                    workspace:SetAttribute('Waiting', true)
+                    task.spawn(function()
+                        while task.wait() do
+                            if me.Health > 0 then me.Health = me.MaxHealth end
+                            if workspace:GetAttribute('Waiting') then bot.Health = bot.MaxHealth end
+                        end
+                    end)"
+                ),
+            )
+            .unwrap();
         let size = |s: &PlaySession| number(s, "workspace.Storm.Size.Z");
         let before = size(&session);
         assert!(number(&session, "workspace.NextRing.Transparency") < 1.0, "the next ring shows");
@@ -814,7 +832,8 @@ mod tests {
             .run(
                 "line up",
                 &format!(
-                    "local me = workspace.Player1.HumanoidRootPart
+                    "workspace:SetAttribute('Waiting', false)
+                    local me = workspace.Player1.HumanoidRootPart
                     {BOT}:PivotTo(CFrame.new(me.Position + me.CFrame.LookVector * 3))"
                 ),
             )
