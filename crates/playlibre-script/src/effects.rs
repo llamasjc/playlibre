@@ -11,11 +11,20 @@ use playlibre_instance::{ClassKind, Color3, InstanceId, Property, PropertyValue,
 use crate::bindings::{LuaColor3, as_number, host};
 use crate::names::{self, constructors, effects};
 
+pub(crate) fn same<T: UserData + PartialEq + 'static>(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::UserData(a), Value::UserData(b)) => {
+            matches!((a.borrow::<T>(), b.borrow::<T>()), (Ok(a), Ok(b)) if *a == *b)
+        }
+        _ => false,
+    }
+}
+
 fn err(message: impl Into<String>) -> mlua::Error {
     mlua::Error::runtime(message.into())
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct LuaNumberRange(pub(crate) Vec2);
 
 impl UserData for LuaNumberRange {
@@ -26,11 +35,12 @@ impl UserData for LuaNumberRange {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_function(MetaMethod::Eq, |_, (a, b): (Value, Value)| Ok(same::<LuaNumberRange>(&a, &b)));
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(format!("{} {}", this.0.x, this.0.y)));
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct NumberKeypoint(f32, f32, f32);
 
 impl UserData for NumberKeypoint {
@@ -40,9 +50,13 @@ impl UserData for NumberKeypoint {
         fields.add_field_method_get("Envelope", |_, this| Ok(this.2));
         fields.add_meta_field(MetaMethod::Type, effects::NUMBER_KEYPOINT);
     }
+
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_function(MetaMethod::Eq, |_, (a, b): (Value, Value)| Ok(same::<NumberKeypoint>(&a, &b)));
+    }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct ColorKeypoint(f32, Color3);
 
 impl UserData for ColorKeypoint {
@@ -51,9 +65,13 @@ impl UserData for ColorKeypoint {
         fields.add_field_method_get(effects::VALUE, |_, this| Ok(LuaColor3(this.1)));
         fields.add_meta_field(MetaMethod::Type, effects::COLOR_KEYPOINT);
     }
+
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_function(MetaMethod::Eq, |_, (a, b): (Value, Value)| Ok(same::<ColorKeypoint>(&a, &b)));
+    }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LuaNumberSequence(pub(crate) Vec<(f32, f32)>);
 
 impl UserData for LuaNumberSequence {
@@ -63,9 +81,15 @@ impl UserData for LuaNumberSequence {
         });
         fields.add_meta_field(MetaMethod::Type, effects::NUMBER_SEQUENCE);
     }
+
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_function(MetaMethod::Eq, |_, (a, b): (Value, Value)| {
+            Ok(same::<LuaNumberSequence>(&a, &b))
+        });
+    }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LuaColorSequence(pub(crate) Vec<(f32, Color3)>);
 
 impl UserData for LuaColorSequence {
@@ -74,6 +98,10 @@ impl UserData for LuaColorSequence {
             Ok(this.0.iter().map(|&(t, c)| ColorKeypoint(t, c)).collect::<Vec<_>>())
         });
         fields.add_meta_field(MetaMethod::Type, effects::COLOR_SEQUENCE);
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_function(MetaMethod::Eq, |_, (a, b): (Value, Value)| Ok(same::<LuaColorSequence>(&a, &b)));
     }
 }
 
