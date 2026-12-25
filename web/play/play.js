@@ -315,7 +315,6 @@ async function init(gpu) {
     depth: false,
     stencil: false,
     powerPreference: 'high-performance',
-    desynchronized: true,
   });
   const [web, wasm, url] = await fetchPlayer('playlibre_web');
   await web.default({ module_or_path: wasm });
