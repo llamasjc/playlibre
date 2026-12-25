@@ -165,10 +165,7 @@ pub fn roll_off(distance: f32, near: f32, far: f32, mode: u32, scale: f32) -> f3
 /// away, as its roll-off properties say (the docs' defaults where unset).
 fn sound_falloff(tree: &InstanceTree, id: InstanceId, distance: f32, scale: f32) -> f32 {
     use playlibre_script::names::sound as names;
-    let number = |key: &str| match tree.get_extra(id, key) {
-        Ok(Some(PropertyValue::Number(n))) if n.is_finite() => Some(n as f32),
-        _ => None,
-    };
+    let number = |key: &str| tree.extra_finite(id, key).map(|n| n as f32);
     roll_off(
         distance,
         number(names::ROLL_OFF_MIN_DISTANCE).unwrap_or(NEAR),
@@ -181,10 +178,7 @@ fn sound_falloff(tree: &InstanceTree, id: InstanceId, distance: f32, scale: f32)
 /// SoundService's `RolloffScale` (from the game file or a script), or 1.
 fn rolloff_scale(tree: &InstanceTree) -> f32 {
     tree.service(ClassKind::SoundService)
-        .and_then(|service| match tree.get_extra(service, ROLLOFF_SCALE) {
-            Ok(Some(PropertyValue::Number(n))) if n.is_finite() => Some(n as f32),
-            _ => None,
-        })
+        .and_then(|service| tree.extra_finite(service, ROLLOFF_SCALE).map(|n| n as f32))
         .unwrap_or(1.0)
 }
 
@@ -196,10 +190,7 @@ const SEEK: &str = "playlibre.seek";
 
 fn service_number(tree: &InstanceTree, key: &str) -> Option<f32> {
     let service = tree.service(ClassKind::SoundService)?;
-    match tree.get_extra(service, key) {
-        Ok(Some(PropertyValue::Number(n))) if n.is_finite() => Some(n as f32),
-        _ => None,
-    }
+    tree.extra_finite(service, key).map(|n| n as f32)
 }
 
 fn ambient_reverb(tree: &InstanceTree) -> String {
@@ -295,10 +286,7 @@ pub fn group_volume(tree: &InstanceTree, sound: InstanceId) -> f32 {
         if !is_sound_group(tree, group) {
             break;
         }
-        let own = match tree.get_extra(group, "Volume") {
-            Ok(Some(PropertyValue::Number(n))) if n.is_finite() => n.clamp(0.0, 10.0) as f32,
-            _ => GROUP_VOLUME,
-        };
+        let own = tree.extra_finite(group, "Volume").map_or(GROUP_VOLUME, |n| n.clamp(0.0, 10.0) as f32);
         volume *= own;
         match tree.parent(group) {
             Ok(Some(parent)) => group = parent,
@@ -315,10 +303,7 @@ const GROUP_VOLUME: f32 = 0.5;
 
 fn is_sound_group(tree: &InstanceTree, id: InstanceId) -> bool {
     tree.class(id) == Ok(ClassKind::Folder)
-        && matches!(
-            tree.get_extra(id, playlibre_script::names::STAND_IN),
-            Ok(Some(PropertyValue::String(class))) if class == SOUND_GROUP
-        )
+        && tree.extra_text(id, playlibre_script::names::STAND_IN) == Some(SOUND_GROUP)
 }
 
 /// Where a sound comes from, if it comes from somewhere: the part it's in,
@@ -792,10 +777,7 @@ pub fn sounds_heard(
             if position.is_some() {
                 effects.extend(ambient.iter().cloned());
             }
-            let from = match tree.get_extra(id, TIME_POSITION) {
-                Ok(Some(PropertyValue::Number(n))) if n.is_finite() && n > 0.0 => n as f32,
-                _ => 0.0,
-            };
+            let from = tree.extra_finite(id, TIME_POSITION).filter(|n| *n > 0.0).map_or(0.0, |n| n as f32);
             out.push((
                 id,
                 SoundState {

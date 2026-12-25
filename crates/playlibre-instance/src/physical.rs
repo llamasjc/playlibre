@@ -3,9 +3,7 @@
 //! the reference platform documents them, and a part's `CustomPhysicalProperties` can set
 //! its own instead.
 
-use crate::{
-    EnumValue, InstanceId, InstanceTree, Material, PartShape, Property, PropertyValue, Rotation, Vec3,
-};
+use crate::{EnumValue, InstanceId, InstanceTree, Material, PartShape, Property, PropertyValue, Vec3};
 
 /// The extra a part keeps its custom physical properties in: five numbers
 /// (density, friction, elasticity, friction weight, elasticity weight).
@@ -125,13 +123,6 @@ pub fn of_part(tree: &InstanceTree, id: InstanceId) -> Physical {
     })
 }
 
-fn shape_of(tree: &InstanceTree, id: InstanceId) -> PartShape {
-    match tree.get_enum(id, Property::Shape) {
-        Some(EnumValue::Shape(shape)) => shape,
-        _ => PartShape::Block,
-    }
-}
-
 /// How much space a part of `size` fills.
 fn volume(size: Vec3, shape: PartShape) -> f32 {
     use std::f32::consts::PI;
@@ -147,12 +138,12 @@ fn volume(size: Vec3, shape: PartShape) -> f32 {
 /// A part's mass: what its shape holds times its density.
 pub fn mass(tree: &InstanceTree, id: InstanceId) -> f32 {
     let s = tree.get_vec3(id, Property::Size).unwrap_or_default();
-    (volume(s, shape_of(tree, id)) * of_part(tree, id).density).max(0.01)
+    (volume(s, tree.part_shape(id)) * of_part(tree, id).density).max(0.01)
 }
 
 /// The middle of a part's mass, in the part's own space.
 pub fn centre_of_mass(tree: &InstanceTree, id: InstanceId) -> Vec3 {
-    spread(tree.get_vec3(id, Property::Size).unwrap_or_default(), shape_of(tree, id)).0
+    spread(tree.get_vec3(id, Property::Size).unwrap_or_default(), tree.part_shape(id)).0
 }
 
 /// Whether a part weighs nothing in an assembly whose root is another part.
@@ -162,10 +153,7 @@ pub fn massless(tree: &InstanceTree, id: InstanceId) -> bool {
 
 /// A part's RootPriority.
 pub fn root_priority(tree: &InstanceTree, id: InstanceId) -> i32 {
-    match tree.get_extra(id, "RootPriority") {
-        Ok(Some(PropertyValue::Number(n))) => n as i32,
-        _ => 0,
-    }
+    tree.extra_number(id, "RootPriority").map_or(0, |n| n as i32)
 }
 
 type Rows = [[f32; 3]; 3];
@@ -185,9 +173,8 @@ impl Assembly {
         let one = |id: InstanceId| {
             let size = tree.get_vec3(id, Property::Size).unwrap_or_default();
             let at = tree.get_vec3(id, Property::Position).unwrap_or_default();
-            let turn =
-                Rotation::from_orientation(tree.get_vec3(id, Property::Orientation).unwrap_or_default());
-            let shape = shape_of(tree, id);
+            let turn = tree.turn(id);
+            let shape = tree.part_shape(id);
             let (middle, spread, lean) = spread(size, shape);
             (mass(tree, id), at + turn.apply(middle), turn, spread, lean)
         };

@@ -14,6 +14,10 @@ use playlibre_engine::view::{CameraRig, EnginePlugin, EngineState, RenderPlugin}
 
 use playlibre_instance::{ClassKind, InstanceTree, Property, PropertyValue};
 
+mod common;
+
+use common::dress;
+
 /// A test template: every piece of the usual layout filled with its own
 /// colour (and a white stripe down the front pieces), the rest see-through.
 fn template(path: &std::path::Path, pants: bool) {
@@ -83,20 +87,6 @@ fn graphic(path: &std::path::Path) {
         RenderAssetUsages::all(),
     );
     image.try_into_dynamic().unwrap().save(path).unwrap();
-}
-
-fn dress(tree: &mut InstanceTree, c: &Character) {
-    for (class, key, file) in
-        [(ClassKind::Shirt, "ShirtTemplate", "shirt.png"), (ClassKind::Pants, "PantsTemplate", "pants.png")]
-    {
-        let id = tree.create(class, "Clothes").unwrap();
-        tree.set_parent(id, Some(c.model)).unwrap();
-        tree.set_extra(id, key, Some(PropertyValue::String(file.into()))).unwrap();
-    }
-    let tshirt = tree.create(ClassKind::Other, "Shirt Graphic").unwrap();
-    tree.set(tshirt, Property::OtherClass, PropertyValue::String("ShirtGraphic".into())).unwrap();
-    tree.set_parent(tshirt, Some(c.model)).unwrap();
-    tree.set_extra(tshirt, "Graphic", Some(PropertyValue::String("sun.png".into()))).unwrap();
 }
 
 fn place(tree: &mut InstanceTree, c: &Character, x: f32, swing: f32) {

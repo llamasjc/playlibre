@@ -21,6 +21,10 @@ use playlibre_engine::view::{CameraRig, EnginePlugin, EngineState, GraphicsQuali
 use playlibre_engine::{CharacterInput, PlaySession};
 use playlibre_instance::{ClassKind, InstanceTree, Property, PropertyValue};
 
+mod common;
+
+use common::env;
+
 const CROWD: &str = r#"
     local Players = game:GetService("Players")
     local provider = game:GetService("KeyframeSequenceProvider")
@@ -136,10 +140,6 @@ fn world(count: usize) -> InstanceTree {
     let source = CROWD.replace("COUNT", &count.to_string()).replace("CLOTHES", &dressed.to_string());
     tree.set(id, Property::Source, PropertyValue::String(source)).unwrap();
     tree
-}
-
-fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 #[test]

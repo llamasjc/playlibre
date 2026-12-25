@@ -5,11 +5,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::{Db, EXPIRES_AFTER_SECS, Person, SERVER_COLUMNS, ServerInfo, now, server_row, verify};
-use crate::social::{Failure, fresh, internal, now_ms};
+use crate::failure::{Failure, bad, internal, on_time};
+use crate::social::fresh;
 
 pub const PARTY_SIZE: i64 = 6;
 const INVITE_LASTS_SECS: i64 = 10 * 60;
-const VIEW_SLACK_MS: i64 = 10 * 60 * 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -116,12 +116,6 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
     .map_err(|e| format!("could not set up the Hub database: {e}"))
 }
 
-fn new_id() -> String {
-    let mut bytes = [0u8; 9];
-    getrandom::fill(&mut bytes).expect("the system has a random number source");
-    data_encoding::BASE32_NOPAD.encode(&bytes).to_lowercase()
-}
-
 fn party_of(db: &Connection, player_id: &str) -> Result<Option<String>, Failure> {
     db.query_row("SELECT party_id FROM party_members WHERE player_id = ?1", params![player_id], |r| r.get(0))
         .optional()
@@ -167,10 +161,6 @@ pub(crate) fn leave(db: &Connection, player_id: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-fn bad(why: &str) -> Failure {
-    (StatusCode::BAD_REQUEST, why.to_owned())
-}
-
 pub(crate) async fn change_party(
     State(db): State<Db>,
     Json(change): Json<PartyChange>,
@@ -203,7 +193,7 @@ pub(crate) async fn change_party(
             let party_id = match party_of(&db, me)? {
                 Some(id) => id,
                 None => {
-                    let id = new_id();
+                    let id = crate::random_id(9);
                     db.execute(
                         "INSERT INTO parties (party_id, leader_id, created) VALUES (?1, ?2, ?3)",
                         params![id, me, at],
@@ -221,7 +211,7 @@ pub(crate) async fn change_party(
                 return Err(bad("they're already in your party"));
             }
             if size_of(&db, &party_id)? >= PARTY_SIZE {
-                return Err(bad(&format!("a party has up to {PARTY_SIZE} people")));
+                return Err(bad(format!("a party has up to {PARTY_SIZE} people")));
             }
             db.execute(
                 "INSERT INTO party_invites (party_id, player_id, from_id, time) VALUES (?1, ?2, ?3, ?4)
@@ -304,9 +294,7 @@ pub(crate) async fn get_party(
     if !verify(&id, &party_view_message(&id, signed.time), &signed.signature) {
         return Err((StatusCode::FORBIDDEN, "only you can see your party".into()));
     }
-    if (signed.time - now_ms()).abs() > VIEW_SLACK_MS {
-        return Err(bad("this computer's clock is too far off"));
-    }
+    on_time(signed.time)?;
     let db = db.lock().unwrap();
     view(&db, &id).map(Json)
 }

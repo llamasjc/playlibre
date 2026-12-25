@@ -5,6 +5,10 @@ use playlibre_instance::PropertyValue;
 use playlibre_script::web::{HTTP_ENABLED, MAX_REQUESTS_PER_MINUTE, WebResponse};
 use playlibre_script::{NetRole, ScriptRuntime};
 
+mod common;
+
+use common::{printed, run};
+
 fn runtime(allowed: bool) -> ScriptRuntime {
     let rt = ScriptRuntime::new_with_tree(Default::default()).expect("runtime starts");
     if allowed {
@@ -14,16 +18,6 @@ fn runtime(allowed: bool) -> ScriptRuntime {
         tree.set_extra(ws, HTTP_ENABLED, Some(PropertyValue::Bool(true))).unwrap();
     }
     rt
-}
-
-fn run(rt: &ScriptRuntime, src: &str) {
-    if let Err(err) = rt.run("test", src) {
-        panic!("script failed: {err}");
-    }
-}
-
-fn printed(rt: &ScriptRuntime) -> Vec<String> {
-    rt.take_output().into_iter().map(|l| l.text).collect()
 }
 
 fn frames(rt: &ScriptRuntime, n: usize) {

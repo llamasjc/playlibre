@@ -404,12 +404,8 @@ pub fn add_joints(tree: &mut InstanceTree, root: InstanceId, head: InstanceId, l
 }
 
 /// Whether `joint` is one of the joints [`add_joints`] gives a body, still
-/// in its body (the engine poses those itself, not as welds).
-pub fn is_body_joint(tree: &InstanceTree, joint: InstanceId) -> bool {
-    is_body_joint_with(tree, joint, &mut bevy::platform::collections::HashMap::new())
-}
-
-/// [`is_body_joint`], remembering in `bodies` what it found for each model.
+/// in its body (the engine poses those itself, not as welds). Remembers in
+/// `bodies` what it found for each model.
 pub fn is_body_joint_with(
     tree: &InstanceTree,
     joint: InstanceId,
@@ -462,13 +458,6 @@ pub fn body_parts(tree: &InstanceTree, root: InstanceId) -> Option<[InstanceId; 
     }
     let (head, limbs) = find_rig(tree, tree.parent(root).ok()??)?;
     Some([head, limbs.torso, limbs.left_arm, limbs.right_arm, limbs.left_leg, limbs.right_leg])
-}
-
-fn part_cframe(tree: &InstanceTree, part: InstanceId) -> Option<CFrame> {
-    Some(CFrame::new(
-        tree.get_vec3(part, Property::Position)?,
-        Rotation::from_orientation(tree.get_vec3(part, Property::Orientation).unwrap_or_default()),
-    ))
 }
 
 fn place_at(out: &mut Plan, id: InstanceId, cf: CFrame) {
@@ -829,7 +818,7 @@ pub fn plan_body(
         Rotation::IDENTITY,
         settle,
     );
-    let torso_cf = torso.or_else(|| part_cframe(tree, limbs.torso));
+    let torso_cf = torso.or_else(|| tree.part_cframe(limbs.torso));
     let mut head_cf = None;
     if let Some(torso_cf) = torso_cf {
         let [neck_joint, left_shoulder, right_shoulder, left_hip, right_hip] =
@@ -848,7 +837,7 @@ pub fn plan_body(
         joint_place(tree, &mut out, body, hold(4, left_hip, limbs.left_leg), torso_cf, left_leg, settle);
         joint_place(tree, &mut out, body, hold(5, right_hip, limbs.right_leg), torso_cf, right_leg, settle);
     }
-    if let Some(head_cf) = head_cf.or_else(|| part_cframe(tree, head)) {
+    if let Some(head_cf) = head_cf.or_else(|| tree.part_cframe(head)) {
         place_eyes(tree, &mut out, head, head_cf, limbs);
     }
     if let Some(model) = model {
@@ -902,7 +891,7 @@ fn rig_scale(tree: &InstanceTree, head: InstanceId) -> f32 {
 /// returns them.
 pub fn stick_to_head(tree: &mut InstanceTree, model: InstanceId) -> Vec<InstanceId> {
     let Some((head, limbs)) = find_rig(tree, model) else { return Vec::new() };
-    let Some(head_cf) = part_cframe(tree, head) else { return Vec::new() };
+    let Some(head_cf) = tree.part_cframe(head) else { return Vec::new() };
     let mut plan = Plan::default();
     place_eyes(tree, &mut plan, head, head_cf, &limbs);
     dress(tree, &mut Vec::new(), model, head, &limbs, &mut plan);
@@ -966,11 +955,6 @@ pub fn stride_after(stride: f32, moved: f32, dt: f32) -> f32 {
     let rest = (stride / PI).round() * PI;
     let eased = stride + (rest - stride) * (1.0 - (-12.0 * dt).exp());
     if (rest - eased).abs() < 1e-3 { rest % TAU } else { eased }
-}
-
-/// Where a new character should appear: on top of the first spawn location.
-pub fn spawn_point(tree: &InstanceTree) -> Vec3 {
-    spawn_point_for(tree, None)
 }
 
 fn same_color(a: Color3, b: Color3) -> bool {
@@ -1159,10 +1143,7 @@ impl Character {
         } else {
             None
         };
-        let now = match tree.get_extra(self.humanoid, names::MOVING) {
-            Ok(Some(PropertyValue::String(s))) => Some(s),
-            _ => None,
-        };
+        let now = tree.extra_text(self.humanoid, names::MOVING).map(str::to_owned);
         if now.as_deref() != moving {
             let _ = tree.set_extra(
                 self.humanoid,
@@ -1284,17 +1265,11 @@ pub fn upright_yaw(orientation: Vec3) -> f32 {
 /// A humanoid setting playlibre keeps by its script name (one scripts set,
 /// or one from a file), or `default` when it hasn't been set.
 fn kept_bool(tree: &InstanceTree, humanoid: InstanceId, name: &str, default: bool) -> bool {
-    match tree.get_extra(humanoid, name) {
-        Ok(Some(PropertyValue::Bool(b))) => b,
-        _ => default,
-    }
+    tree.extra_bool(humanoid, name).unwrap_or(default)
 }
 
 fn kept_number(tree: &InstanceTree, humanoid: InstanceId, name: &str) -> Option<f32> {
-    match tree.get_extra(humanoid, name) {
-        Ok(Some(PropertyValue::Number(n))) => Some(n as f32),
-        _ => None,
-    }
+    tree.extra_number(humanoid, name).map(|n| n as f32)
 }
 
 /// Whether a humanoid turns to face the way it walks (`AutoRotate`, on
@@ -1471,7 +1446,7 @@ pub fn neck_broken_by(tree: &InstanceTree, id: InstanceId, old_parent: InstanceI
         return None;
     }
     let humanoid = tree.find_first_child_of_class(model, ClassKind::Humanoid).ok().flatten()?;
-    if matches!(tree.get_extra(humanoid, names::REQUIRES_NECK), Ok(Some(PropertyValue::Bool(false)))) {
+    if tree.extra_bool(humanoid, names::REQUIRES_NECK) == Some(false) {
         return None;
     }
     tree.get_number(humanoid, Property::Health).filter(|h| *h > 0.0)?;
@@ -1481,9 +1456,10 @@ pub fn neck_broken_by(tree: &InstanceTree, id: InstanceId, old_parent: InstanceI
 /// Whether a dead body stays in one piece: its humanoid's
 /// BreakJointsOnDeath was turned off.
 fn keeps_joints(tree: &InstanceTree, model: InstanceId) -> bool {
-    tree.find_first_child_of_class(model, ClassKind::Humanoid).ok().flatten().is_some_and(|h| {
-        matches!(tree.get_extra(h, names::BREAK_JOINTS_ON_DEATH), Ok(Some(PropertyValue::Bool(false))))
-    })
+    tree.find_first_child_of_class(model, ClassKind::Humanoid)
+        .ok()
+        .flatten()
+        .is_some_and(|h| tree.extra_bool(h, names::BREAK_JOINTS_ON_DEATH) == Some(false))
 }
 
 /// How far a humanoid's CameraOffset moves the camera's focus, turned with
@@ -1491,8 +1467,7 @@ fn keeps_joints(tree: &InstanceTree, model: InstanceId) -> bool {
 pub fn camera_offset(tree: &InstanceTree, humanoid: InstanceId, root: InstanceId) -> Vec3 {
     match tree.get_extra(humanoid, names::CAMERA_OFFSET) {
         Ok(Some(PropertyValue::Vec3(v))) if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() => {
-            let turn =
-                Rotation::from_orientation(tree.get_vec3(root, Property::Orientation).unwrap_or_default());
+            let turn = tree.turn(root);
             turn.apply(v)
         }
         _ => Vec3::ZERO,

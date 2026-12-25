@@ -7,11 +7,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::{Db, hidden_sql, now, verify};
-use crate::social::{Failure, internal, now_ms};
+use crate::failure::{Failure, internal, on_time};
 
 const SESSION_GAP_SECS: i64 = 30 * 60;
-
-const LIST_SLACK_MS: i64 = 10 * 60 * 1000;
 
 const CHART_SIZE: usize = 30;
 
@@ -386,12 +384,9 @@ pub fn recommend(db: &Connection, player_id: &str, count: usize) -> Vec<String> 
     picks.into_iter().take(count).map(|(g, _)| g.id.clone()).collect()
 }
 
-fn has_table(db: &Connection, name: &str) -> bool {
+pub(crate) fn has_table(db: &Connection, name: &str) -> bool {
     db.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", params![name], |_| Ok(()))
-        .optional()
-        .ok()
-        .flatten()
-        .is_some()
+        .is_ok()
 }
 
 fn liking(db: &Connection, p: &str) -> String {
@@ -452,9 +447,7 @@ pub(crate) async fn for_you(
     if !verify(&id, &for_you_message(&id, signed.time), &signed.signature) {
         return Err((StatusCode::FORBIDDEN, "only you can see what you played".into()));
     }
-    if (signed.time - now_ms()).abs() > LIST_SLACK_MS {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(signed.time)?;
     let db = db.lock().unwrap();
     let now = now();
     let mut statement = db

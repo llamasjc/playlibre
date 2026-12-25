@@ -419,10 +419,7 @@ pub(crate) fn pad_trigger(lua: &Lua, down: bool) {
 
 /// Whether a tool only activates from its scripts (ManualActivationOnly).
 pub(crate) fn manual_only(lua: &Lua, tool: InstanceId) -> bool {
-    matches!(
-        host(lua).tree.borrow().get_extra(tool, "ManualActivationOnly"),
-        Ok(Some(PropertyValue::Bool(true)))
-    )
+    host(lua).tree.borrow().extra_bool(tool, "ManualActivationOnly") == Some(true)
 }
 
 /// Fires `tool`'s `Activated` or `Deactivated`, unless it is turned off.

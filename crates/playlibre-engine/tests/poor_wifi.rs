@@ -10,15 +10,11 @@ use std::time::{Duration, Instant};
 
 use playlibre_engine::weather::{Proxy, Weather};
 use playlibre_engine::{CharacterInput, PlaySession};
-use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Vec3};
+use playlibre_instance::{ClassKind, InstanceTree, Property, PropertyValue, Vec3};
 
-const DT: f32 = 1.0 / 60.0;
+mod common;
 
-fn add(tree: &mut InstanceTree, class: ClassKind, parent: InstanceId, name: &str) -> InstanceId {
-    let id = tree.create(class, name).unwrap();
-    tree.set_parent(id, Some(parent)).unwrap();
-    id
-}
+use common::{DT, add};
 
 /// A floor, a spawn and a few hundred blocks to look at.
 fn game() -> InstanceTree {

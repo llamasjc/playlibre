@@ -71,10 +71,6 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
-# CI's Android build check (`cargo rustc --profile ci`): optimised like the
-# release so it builds the same code, but without link-time optimization and
-# in many pieces, so it is quick and small enough for any runner. The
-# nightly workflow builds the real release settings.
 # The browser player (crates/playlibre-web): `packaging/web/build-player.sh`.
 [profile.web]
 inherits = "release"
@@ -82,6 +78,10 @@ strip = true
 lto = "fat"
 codegen-units = 1
 
+# CI's Android build check (`cargo rustc --profile ci`): optimised like the
+# release so it builds the same code, but without link-time optimization and
+# in many pieces, so it is quick and small enough for any runner. The
+# nightly workflow builds the real release settings.
 [profile.ci]
 inherits = "release"
 lto = false

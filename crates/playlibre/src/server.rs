@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use playlibre_engine::net::DEFAULT_PORT;
 use playlibre_engine::{CharacterInput, LogLevel, PlaySession};
-use playlibre_hub::{Announcer, HostKind, HubClient, Listing};
+use playlibre_hub::{Announcer, Flags, HostKind, HubClient, Listing};
 use playlibre_instance::place;
 use playlibre_net::{HostTunnel, Identity, Network};
 
@@ -96,48 +96,6 @@ pub fn dispatch(args: &[String]) -> bool {
         std::process::exit(1);
     }
     true
-}
-
-/// Pulls `--flag value` pairs and bare flags out of `args`.
-pub(crate) struct Flags {
-    pub(crate) rest: Vec<String>,
-    pairs: Vec<(String, String)>,
-    bare: Vec<String>,
-}
-
-impl Flags {
-    pub(crate) fn parse(args: &[String], with_value: &[&str]) -> Result<Self, String> {
-        let mut flags = Flags { rest: Vec::new(), pairs: Vec::new(), bare: Vec::new() };
-        let mut i = 0;
-        while i < args.len() {
-            let arg = &args[i];
-            if with_value.contains(&arg.as_str()) {
-                let value = args.get(i + 1).ok_or(format!("{arg} needs a value"))?;
-                flags.pairs.push((arg.clone(), value.clone()));
-                i += 2;
-            } else if arg.starts_with("--") {
-                flags.bare.push(arg.clone());
-                i += 1;
-            } else {
-                flags.rest.push(arg.clone());
-                i += 1;
-            }
-        }
-        Ok(flags)
-    }
-
-    pub(crate) fn get(&self, name: &str) -> Option<&str> {
-        self.pairs.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
-    }
-
-    pub(crate) fn has(&self, name: &str) -> bool {
-        self.bare.iter().any(|b| b == name)
-    }
-
-    fn number<T: std::str::FromStr>(&self, name: &str, default: T) -> Result<T, String> {
-        self.get(name)
-            .map_or(Ok(default), |v| v.parse().map_err(|_| format!("{name} needs a number, not {v}")))
-    }
 }
 
 /// Where the app keeps its settings and data.

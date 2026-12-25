@@ -816,23 +816,19 @@ impl PlaySession {
         if self.is_joined() {
             // The host dresses the character; the change comes back from there.
             self.send_look(look);
-        } else if let Some(player) = self.player() {
+        } else if let Some(player) = self.local_player() {
             self.set_look(player, look);
         }
     }
 
     /// The local player's object, while a character is being played.
-    pub fn player(&self) -> Option<InstanceId> {
+    pub fn local_player(&self) -> Option<InstanceId> {
         self.local().map(|i| self.avatars[i].player)
     }
 
     /// The local player's GUI container, whose screen GUIs are drawn over the view.
     pub fn player_gui(&self) -> Option<InstanceId> {
         self.local().and_then(|i| self.avatars[i].gui)
-    }
-
-    pub fn local_player(&self) -> Option<InstanceId> {
-        self.local().map(|i| self.avatars[i].player)
     }
 
     /// Everyone in the game, the local player (if any) included.
@@ -894,12 +890,7 @@ impl PlaySession {
                 .unwrap_or_default()
                 .iter()
                 .copied()
-                .filter(|c| {
-                    matches!(
-                        t.get_extra(*c, playlibre_instance::REPLICATED_FIRST),
-                        Ok(Some(PropertyValue::Bool(true)))
-                    )
-                })
+                .filter(|c| t.extra_bool(*c, playlibre_instance::REPLICATED_FIRST) == Some(true))
                 .collect()
         };
         for id in first {
@@ -1286,7 +1277,7 @@ impl PlaySession {
             let sinks = drags || {
                 let tree = self.runtime.tree().borrow();
                 tree.class(id).is_ok_and(|c| c.is_button() || c == ClassKind::TextBox)
-                    || matches!(tree.get_extra(id, "Active"), Ok(Some(PropertyValue::Bool(true))))
+                    || tree.extra_bool(id, "Active") == Some(true)
             };
             let errors = self.runtime.gui_input(id, input, began);
             self.collect(errors);
@@ -1399,7 +1390,7 @@ impl PlaySession {
         let here = {
             let tree = self.runtime.tree().borrow();
             let Some(detector) = drag_detector(&tree, part) else { return false };
-            let local = matches!(tree.get_extra(detector, "RunLocally"), Ok(Some(PropertyValue::Bool(true))));
+            let local = tree.extra_bool(detector, "RunLocally") == Some(true);
             local || self.runtime.net_role() != NetRole::Client
         };
         self.dragging = Some((part, here));
@@ -3121,7 +3112,7 @@ fn drag_detector(tree: &InstanceTree, part: InstanceId) -> Option<InstanceId> {
         if id == part || tree.class(id).is_ok_and(|c| c != ClassKind::Workspace && c.is_a(ClassKind::Model)) {
             let found = tree.children(id).ok()?.iter().copied().find(|c| {
                 playlibre_instance::surface::is_kept_class(tree, *c, "DragDetector")
-                    && !matches!(tree.get_extra(*c, "Enabled"), Ok(Some(PropertyValue::Bool(false))))
+                    && tree.extra_bool(*c, "Enabled") != Some(false)
             });
             if found.is_some() {
                 return found;

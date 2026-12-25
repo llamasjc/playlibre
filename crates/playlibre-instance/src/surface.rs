@@ -191,10 +191,7 @@ fn picture(tree: &InstanceTree, id: InstanceId, key: &str) -> String {
 }
 
 fn number(tree: &InstanceTree, id: InstanceId, key: &str) -> Option<f64> {
-    match tree.get_extra(id, key) {
-        Ok(Some(PropertyValue::Number(n))) if n.is_finite() => Some(n),
-        _ => None,
-    }
+    tree.extra_finite(id, key)
 }
 
 fn look_of(tree: &InstanceTree, id: InstanceId, variant: bool) -> SurfaceLook {
@@ -356,10 +353,7 @@ pub fn surface_of(tree: &InstanceTree, part: InstanceId, variants: &Variants) ->
         Some(EnumValue::Material(m)) => m,
         _ => Material::Plastic,
     };
-    let own = match tree.get_extra(part, PART_VARIANT) {
-        Ok(Some(PropertyValue::String(s))) => s,
-        _ => String::new(),
-    };
+    let own = tree.extra_text(part, PART_VARIANT).unwrap_or_default().to_owned();
     let id = variants.for_part(material, own.trim())?;
     Some(look_of(tree, id, true)).filter(SurfaceLook::has_pictures)
 }

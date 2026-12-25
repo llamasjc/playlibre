@@ -17,6 +17,8 @@ use playlibre_hub::{
 };
 use playlibre_net::Identity;
 
+use crate::slot::SignClock;
+
 /// How often a server listening on topics asks for new messages.
 const LISTEN_EVERY: Duration = Duration::from_millis(400);
 /// After the Hub can't be reached, wait this long before listening again.
@@ -47,7 +49,7 @@ struct Trader {
     game_id: String,
     run_id: String,
     since: Option<u64>,
-    clock: i64,
+    clock: SignClock,
 }
 
 impl Trader {
@@ -61,13 +63,13 @@ impl Trader {
             // Not listening: start afresh when a script subscribes again.
             self.since = None;
         }
-        self.clock = playlibre_hub::hub_now_ms().max(self.clock + 1);
+        let time = self.clock.stamp();
         let server_id = self.identity.player_id();
         let signature = self.identity.sign(&shared_message(
             &server_id,
             &self.run_id,
             &self.game_id,
-            self.clock,
+            time,
             self.since,
             &topics,
             &messages,
@@ -76,7 +78,7 @@ impl Trader {
         let trade = SharedTrade {
             server_id,
             run_id: self.run_id.clone(),
-            time: self.clock,
+            time,
             since: self.since,
             topics,
             messages,
@@ -100,8 +102,14 @@ impl SharedOnHub {
     /// `Err` (with why) when it may not, or the Hub can't be reached: the
     /// game then keeps its messages and memory stores to itself.
     pub fn start(hub: HubClient, identity: Identity, game_id: &str) -> Result<Self, String> {
-        let mut trader =
-            Trader { hub, identity, game_id: game_id.to_owned(), run_id: run_id(), since: None, clock: 0 };
+        let mut trader = Trader {
+            hub,
+            identity,
+            game_id: game_id.to_owned(),
+            run_id: run_id(),
+            since: None,
+            clock: SignClock::default(),
+        };
         trader.trade(Vec::new(), Vec::new(), Vec::new())?;
         let (to_worker, work) = channel();
         let (done, from_worker) = channel();

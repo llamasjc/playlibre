@@ -12,11 +12,10 @@ use playlibre_hub::{
 use playlibre_instance::serde_json::{self, Value as Json, json};
 
 use crate::server::data_dir;
+use crate::slot::Slot;
 
 type Fetched = Arc<Mutex<Option<Result<Vec<ServerInfo>, String>>>>;
 mod family;
-
-type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
 #[derive(Default)]
 struct ShopQuery {
@@ -1569,7 +1568,7 @@ impl Platform {
         let out = self.email_done.clone();
         std::thread::spawn(move || {
             let result = crate::identity().and_then(|me| {
-                let time = playlibre_hub_now_ms();
+                let time = playlibre_hub::hub_now_ms();
                 let set = playlibre_hub::EmailSet {
                     player_id: me.player_id(),
                     signature: me.sign(&playlibre_hub::email_message(&me.player_id(), &email, time)),
@@ -1601,7 +1600,7 @@ impl Platform {
         let out = self.email_done.clone();
         std::thread::spawn(move || {
             let result = crate::identity().and_then(|me| {
-                let time = playlibre_hub_now_ms();
+                let time = playlibre_hub::hub_now_ms();
                 client.verify_email(&playlibre_hub::EmailCode {
                     player_id: me.player_id(),
                     signature: me.sign(&playlibre_hub::email_code_message(&me.player_id(), &code, time)),
@@ -1770,7 +1769,7 @@ impl Platform {
         std::thread::spawn(move || {
             let result = crate::identity().and_then(|me| {
                 let player_id = me.player_id();
-                let time = playlibre_hub_now_ms();
+                let time = playlibre_hub::hub_now_ms();
                 let signature =
                     me.sign(&playlibre_hub::appeal_message(&player_id, kind, warning_id, &text, time));
                 client.appeal(&playlibre_hub::AppealAsk {
@@ -1799,7 +1798,7 @@ impl Platform {
                     crate::accounts::set_session(&id, &session);
                     Some(session)
                 });
-                let time = playlibre_hub_now_ms();
+                let time = playlibre_hub::hub_now_ms();
                 let signature = me.sign(&playlibre_hub::security_message(&id, time));
                 client.security_on(&id, time, &signature, session.as_deref())
             });
@@ -1825,7 +1824,7 @@ impl Platform {
                     player_id: me.player_id(),
                     secret,
                     code,
-                    time: playlibre_hub_now_ms() / 1000,
+                    time: playlibre_hub::hub_now_ms() / 1000,
                     signature: String::new(),
                 };
                 set.signature = me.sign(&playlibre_hub::two_step_message(&set));
@@ -2805,115 +2804,6 @@ impl Platform {
         });
     }
 
-    /// The published games, as rows with Play and Play with friends.
-    pub fn published_list(&mut self, ui: &mut egui::Ui) {
-        if self.last_fetch.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
-            self.refresh();
-        }
-        if let Some(error) = self.games_error.as_ref().filter(|_| self.offline.is_none()) {
-            crate::report::error(ui, error);
-        } else if self.games.is_empty() {
-            ui.label(if self.fetching {
-                "Looking…"
-            } else {
-                "No games are published yet. Publish one from the editor's File menu."
-            });
-        }
-        if let Some(error) = &self.download_error {
-            crate::report::error(ui, error);
-        }
-        if let Some(title) = &self.downloading {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(format!("Getting {title}…"));
-            });
-        }
-        let mut chosen = None;
-        let mut search = None;
-        let mut reporting = None;
-        egui::ScrollArea::vertical().id_salt("published").max_height(300.0).show(ui, |ui| {
-            egui::Grid::new("published-games").num_columns(4).striped(true).spacing([16.0, 6.0]).show(
-                ui,
-                |ui| {
-                    if !self.games.is_empty() {
-                        ui.strong("Game");
-                        ui.strong("By");
-                        ui.strong("Plays");
-                        ui.label("");
-                        ui.end_row();
-                    }
-                    for game in &self.games {
-                        let about = if game.description.is_empty() {
-                            format!("Version {}", game.version)
-                        } else {
-                            format!("{}\n\nVersion {}", game.description, game.version)
-                        };
-                        ui.label(&game.title).on_hover_text(about);
-                        let by = ui.link(&game.author);
-                        if by.clicked() {
-                            search = Some(game.author.clone());
-                        }
-                        if game.author_id.is_some() {
-                            by.on_hover_text("Their account. Click for all their games");
-                        }
-                        ui.label(game.plays.to_string());
-                        ui.horizontal(|ui| {
-                            let free = self.downloading.is_none();
-                            if ui
-                                .add_enabled(
-                                    free,
-                                    egui::Button::new(format!("{} Play", crate::theme::icon::PLAY)),
-                                )
-                                .clicked()
-                            {
-                                chosen = Some((game.clone(), false));
-                            }
-                            if ui
-                                .add_enabled(
-                                    free,
-                                    egui::Button::new(format!(
-                                        "{} With friends",
-                                        crate::theme::icon::USERS_THREE
-                                    )),
-                                )
-                                .on_hover_text("Host it, so friends can join you")
-                                .clicked()
-                            {
-                                chosen = Some((game.clone(), true));
-                            }
-                            if report_button(ui, "game") {
-                                reporting =
-                                    Some(("game", game.game_id.clone(), game.title.clone(), String::new()));
-                            }
-                        });
-                        ui.end_row();
-                    }
-                },
-            );
-        });
-        if let Some((game, host)) = chosen {
-            self.download(&game, host);
-        }
-        if reporting.is_some() {
-            self.reporting = reporting;
-            self.report_status = None;
-        }
-        self.report_row(ui);
-        if let Some(author) = search {
-            self.search = author;
-            self.refresh();
-        }
-        if !self.search.is_empty() {
-            ui.horizontal(|ui| {
-                ui.label(format!("Showing games matching “{}”", self.search));
-                if ui.small_button("Show all").clicked() {
-                    self.search.clear();
-                    self.refresh();
-                }
-            });
-        }
-    }
-
     /// The hosted games, as rows with a Join button each. Returns the join
     /// code and name to join with when one is pressed. Looks again every
     /// few seconds.
@@ -3142,10 +3032,6 @@ fn device_name() -> String {
         other => other,
     }
     .to_owned()
-}
-
-fn playlibre_hub_now_ms() -> i64 {
-    playlibre_hub::hub_now_ms()
 }
 
 /// "3 minutes ago" and the like.

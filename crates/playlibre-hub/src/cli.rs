@@ -78,14 +78,17 @@ pub const HUB_HELP: &str = "\
   data <name>                  everything kept about an account, as JSON
 ";
 
-struct Flags {
-    rest: Vec<String>,
+/// Command line arguments: what stands alone, `--flag value` pairs and bare
+/// `--flag`s.
+pub struct Flags {
+    pub rest: Vec<String>,
     pairs: Vec<(String, String)>,
     bare: Vec<String>,
 }
 
 impl Flags {
-    fn parse(args: &[String], with_value: &[&str]) -> Result<Self, String> {
+    /// `with_value` are the flags that take a value.
+    pub fn parse(args: &[String], with_value: &[&str]) -> Result<Self, String> {
         let mut flags = Flags { rest: Vec::new(), pairs: Vec::new(), bare: Vec::new() };
         let mut i = 0;
         while i < args.len() {
@@ -105,15 +108,15 @@ impl Flags {
         Ok(flags)
     }
 
-    fn get(&self, name: &str) -> Option<&str> {
+    pub fn get(&self, name: &str) -> Option<&str> {
         self.pairs.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
 
-    fn has(&self, name: &str) -> bool {
+    pub fn has(&self, name: &str) -> bool {
         self.bare.iter().any(|b| b == name)
     }
 
-    fn number<T: std::str::FromStr>(&self, name: &str, default: T) -> Result<T, String> {
+    pub fn number<T: std::str::FromStr>(&self, name: &str, default: T) -> Result<T, String> {
         self.get(name)
             .map_or(Ok(default), |v| v.parse().map_err(|_| format!("{name} needs a number, not {v}")))
     }

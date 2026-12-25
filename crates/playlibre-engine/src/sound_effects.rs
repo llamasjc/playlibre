@@ -22,18 +22,8 @@ pub enum Effect {
 
 const LONGEST: f32 = 600.0;
 
-fn class_of(tree: &InstanceTree, id: InstanceId) -> Option<String> {
-    match tree.get(id, Property::OtherClass) {
-        Ok(PropertyValue::String(c)) => Some(c),
-        _ => None,
-    }
-}
-
 fn number(tree: &InstanceTree, id: InstanceId, name: &str, default: f32) -> f32 {
-    match tree.get_extra(id, name) {
-        Ok(Some(PropertyValue::Number(n))) if n.is_finite() => n as f32,
-        _ => default,
-    }
+    tree.extra_finite(id, name).map_or(default, |n| n as f32)
 }
 
 fn range(tree: &InstanceTree, id: InstanceId, name: &str, default: (f32, f32)) -> (f32, f32) {
@@ -44,12 +34,12 @@ fn range(tree: &InstanceTree, id: InstanceId, name: &str, default: (f32, f32)) -
 }
 
 fn effect(tree: &InstanceTree, id: InstanceId) -> Option<(f32, Effect)> {
-    let class = class_of(tree, id)?;
-    if matches!(tree.get_extra(id, "Enabled"), Ok(Some(PropertyValue::Bool(false)))) {
+    let class = tree.get_str(id, Property::OtherClass)?;
+    if tree.extra_bool(id, "Enabled") == Some(false) {
         return None;
     }
     let n = |name: &str, default: f32| number(tree, id, name, default);
-    let e = match class.as_str() {
+    let e = match class {
         "ReverbSoundEffect" => Effect::Reverb {
             decay: n("DecayTime", 1.5).clamp(0.1, 20.0),
             density: n("Density", 1.0).clamp(0.0, 1.0),

@@ -471,8 +471,6 @@ pub mod extras {
     pub const VIEWPORT_SIZE: &str = "ViewportSize";
     /// The name of the camera the engine puts in the workspace.
     pub const CAMERA_NAME: &str = "Camera";
-    /// How heavy a part is per cubic stud.
-    pub const DENSITY: f32 = 0.7;
 }
 
 /// Members of the player's mouse.
@@ -844,8 +842,6 @@ pub mod enum_item {
     pub const TYPE_NAME: &str = "EnumItem";
     /// Whether an item belongs to the enumeration of that name.
     pub const IS_A: &str = "IsA";
-    /// On `Enum` itself: every enumeration, as a list.
-    pub const GET_ENUMS: &str = "GetEnums";
 }
 
 /// The name scripts use for each enumeration, as in `Enum.<name>`.
@@ -871,11 +867,6 @@ pub fn enum_name(kind: EnumKind) -> &'static str {
         EnumKind::PathStatus => "PathStatus",
         EnumKind::PathWaypointAction => "PathWaypointAction",
     }
-}
-
-/// The enumeration a script-facing name refers to.
-pub fn enum_from_name(name: &str) -> Option<EnumKind> {
-    EnumKind::ALL.iter().copied().find(|k| enum_name(*k) == name)
 }
 
 /// The name scripts use for each enum value, as in `Enum.Material.<name>`.
@@ -1682,7 +1673,7 @@ mod tests {
     #[test]
     fn enum_names_round_trip() {
         for &kind in EnumKind::ALL {
-            assert_eq!(enum_from_name(enum_name(kind)), Some(kind));
+            assert!(EnumKind::ALL.iter().all(|k| *k == kind || enum_name(*k) != enum_name(kind)));
             for &item in kind.items() {
                 assert_eq!(enum_item_from_name(kind, enum_item_name(item)), Some(item));
             }
@@ -1826,7 +1817,6 @@ pub mod compat {
     pub const GET_JOINTS: &str = "GetJoints";
 
     /// Model members.
-    pub const MOVE_TO: &str = "MoveTo";
     pub const GET_BOUNDING_BOX: &str = "GetBoundingBox";
     pub const GET_EXTENTS_SIZE: &str = "GetExtentsSize";
     pub const SET_PRIMARY_PART_CFRAME: &str = "SetPrimaryPartCFrame";
@@ -1888,9 +1878,6 @@ pub mod compat {
     pub const USER_HAS_BADGE_ASYNC: &str = "UserHasBadgeAsync";
     pub const GET_BADGE_INFO_ASYNC: &str = "GetBadgeInfoAsync";
     pub const CHECK_USER_BADGES_ASYNC: &str = "CheckUserBadgesAsync";
-    pub const TELEPORT: &str = "Teleport";
-    pub const TELEPORT_ASYNC: &str = "TeleportAsync";
-    pub const TELEPORT_TO_PLACE_INSTANCE: &str = "TeleportToPlaceInstance";
     pub const REGISTER_COLLISION_GROUP: &str = "RegisterCollisionGroup";
     pub const COLLISION_GROUP_SET_COLLIDABLE: &str = "CollisionGroupSetCollidable";
     pub const COLLISION_GROUPS_ARE_COLLIDABLE: &str = "CollisionGroupsAreCollidable";
@@ -1899,7 +1886,6 @@ pub mod compat {
     pub const GET_REGISTERED_COLLISION_GROUPS: &str = "GetRegisteredCollisionGroups";
     pub const CREATE_COLLISION_GROUP: &str = "CreateCollisionGroup";
     pub const SET_PART_COLLISION_GROUP: &str = "SetPartCollisionGroup";
-    pub const MASK: &str = "mask";
     pub const IS_TEN_FOOT_INTERFACE: &str = "IsTenFootInterface";
     pub const GET_GUI_INSET: &str = "GetGuiInset";
     pub const GET_TEXT_SIZE: &str = "GetTextSize";

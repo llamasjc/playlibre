@@ -3,37 +3,12 @@
 //! something other than the player's character.
 
 use playlibre_engine::CharacterInput;
-use playlibre_engine::session::{PlaySession, start_on};
-use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Vec3};
+use playlibre_engine::session::PlaySession;
+use playlibre_instance::{Property, Vec3};
 
-const DT: f32 = 1.0 / 60.0;
+mod common;
 
-fn part(tree: &mut InstanceTree, class: ClassKind, name: &str, pos: Vec3, size: Vec3) -> InstanceId {
-    let id = tree.create(class, name).unwrap();
-    tree.set_parent(id, Some(tree.workspace())).unwrap();
-    tree.set(id, Property::Position, PropertyValue::Vec3(pos)).unwrap();
-    tree.set(id, Property::Size, PropertyValue::Vec3(size)).unwrap();
-    tree.set(id, Property::Anchored, PropertyValue::Bool(true)).unwrap();
-    id
-}
-
-fn session() -> PlaySession {
-    let mut tree = InstanceTree::new();
-    part(&mut tree, ClassKind::Part, "Floor", Vec3::new(0.0, -0.5, 0.0), Vec3::new(200.0, 1.0, 200.0));
-    let spawn = part(
-        &mut tree,
-        ClassKind::SpawnLocation,
-        "Spawn",
-        Vec3::new(0.0, 0.5, 0.0),
-        Vec3::new(6.0, 1.0, 6.0),
-    );
-    tree.set(spawn, Property::SpawnShield, PropertyValue::Number(0.0)).unwrap();
-    let mut session = start_on(tree, true).unwrap();
-    for _ in 0..30 {
-        session.step(DT, CharacterInput::default());
-    }
-    session
-}
+use common::{DT, session};
 
 fn humanoid_script(session: &PlaySession, body: &str) {
     let src = format!(

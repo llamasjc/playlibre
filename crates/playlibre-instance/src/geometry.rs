@@ -2,9 +2,7 @@
 //! script raycasts, and overlap tests for finding the parts in a box, a
 //! ball or another part.
 
-use crate::{
-    ClassKind, EnumValue, InstanceId, InstanceTree, PartShape, Property, PropertyValue, Rotation, Vec3,
-};
+use crate::{ClassKind, InstanceId, InstanceTree, PartShape, Property, PropertyValue, Rotation, Vec3};
 
 /// Where a ray met a part.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -132,11 +130,8 @@ fn ray_part_within(
     if along < -around || along - around > most || to.cross(dir).length() > around {
         return None;
     }
-    let shape = match tree.get_enum(part, Property::Shape) {
-        Some(EnumValue::Shape(s)) => s,
-        _ => PartShape::Block,
-    };
-    let rot = Rotation::from_orientation(tree.get_vec3(part, Property::Orientation).unwrap_or_default());
+    let shape = tree.part_shape(part);
+    let rot = tree.turn(part);
     let inv = rot.transpose();
     let (t, local_normal) = ray_shape(shape, size / 2.0, inv.apply(origin - pos), inv.apply(dir))?;
     Some((t, rot.apply(local_normal)))
@@ -171,10 +166,10 @@ impl Region {
     pub fn of_part(tree: &InstanceTree, part: InstanceId) -> Option<Region> {
         let center = tree.get_vec3(part, Property::Position)?;
         let size = tree.get_vec3(part, Property::Size)?;
-        if matches!(tree.get_enum(part, Property::Shape), Some(EnumValue::Shape(PartShape::Ball))) {
+        if tree.part_shape(part) == PartShape::Ball {
             return Some(Region::Ball { center, radius: size.x.min(size.y).min(size.z) / 2.0 });
         }
-        let rot = Rotation::from_orientation(tree.get_vec3(part, Property::Orientation).unwrap_or_default());
+        let rot = tree.turn(part);
         Some(Region::Box { center, rot, half: size / 2.0 })
     }
 
@@ -240,7 +235,8 @@ fn boxes_overlap(ca: Vec3, ra: Rotation, ha: Vec3, cb: Vec3, rb: Rotation, hb: V
 
 /// Every part in the workspace that `keep` accepts and that overlaps
 /// `region`, judged by its box (or ball), at most `limit` of them.
-pub fn parts_in(
+#[cfg(test)]
+fn parts_in(
     tree: &InstanceTree,
     region: Region,
     limit: usize,
@@ -948,12 +944,7 @@ impl PartIndex {
 
     /// The parts that might be in any of the boxes (each `(lo, hi)`), each
     /// part once, in id order. Boxes that overlap (a character's parts, a
-    /// crowd) look each cell up only once.
-    pub fn near_boxes(&self, boxes: &[(Vec3, Vec3)]) -> Vec<InstanceId> {
-        self.near_boxes_of(boxes, None)
-    }
-
-    /// [`near_boxes`](Self::near_boxes), leaving out anchored parts too big
+    /// crowd) look each cell up only once. Leaves out anchored parts too big
     /// for the grid that are out of reach of every one of `reach`.
     pub fn near_boxes_of(&self, boxes: &[(Vec3, Vec3)], reach: Option<&[(Vec3, Vec3)]>) -> Vec<InstanceId> {
         let mut spans = Vec::with_capacity(boxes.len());
@@ -1036,26 +1027,12 @@ impl PartIndex {
         out
     }
 
-    /// The parts that might be along the ray from `origin` along the unit
-    /// vector `dir` for `reach` studs, roughly nearest first.
-    pub fn along_ray(&self, origin: Vec3, dir: Vec3, reach: f32) -> Vec<InstanceId> {
-        let mut out = Vec::new();
-        let mut seen = foldhash::HashSet::default();
-        self.visit_ray(origin, dir, reach, |part, _| {
-            if seen.insert(part) {
-                out.push(part);
-            }
-            true
-        });
-        out
-    }
-
-    /// Hands `visit` each part that might be along the ray (as
-    /// [`along_ray`](Self::along_ray)), with how far along the ray the cell
-    /// it was found in starts, nearest cells first. Stops once `visit`
-    /// returns false; a part may come more than once. A part is in every cell
-    /// it overlaps, so once a hit is nearer than where a cell starts, nothing
-    /// further on can be nearer.
+    /// Hands `visit` each part that might be along the ray from `origin`
+    /// along the unit vector `dir` for `reach` studs, with how far along the
+    /// ray the cell it was found in starts, nearest cells first. Stops once
+    /// `visit` returns false; a part may come more than once. A part is in
+    /// every cell it overlaps, so once a hit is nearer than where a cell
+    /// starts, nothing further on can be nearer.
     pub fn visit_ray(&self, origin: Vec3, dir: Vec3, reach: f32, visit: impl FnMut(InstanceId, f32) -> bool) {
         self.visit_ray_with(origin, dir, reach, false, visit);
     }
@@ -1183,7 +1160,7 @@ fn nearest_hit(
     true
 }
 
-/// [`raycast`] with an index of where the parts are.
+/// [`raycast`] with an up-to-date index of where the parts are.
 pub fn raycast_indexed(
     tree: &InstanceTree,
     index: &PartIndex,
@@ -1264,7 +1241,8 @@ fn near_region(spot: &Spot, region: Region, lo: Vec3, hi: Vec3) -> bool {
     !apart
 }
 
-/// [`parts_in`] with an index of where the parts are, up to date.
+/// Every part in the workspace that `keep` accepts and that overlaps
+/// `region`, at most `limit` of them, with an up-to-date index of where the parts are.
 pub fn parts_in_indexed(
     tree: &InstanceTree,
     index: &PartIndex,
@@ -1296,7 +1274,7 @@ pub fn parts_in_indexed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PropertyValue;
+    use crate::{EnumValue, PropertyValue};
 
     fn part(
         tree: &mut InstanceTree,
@@ -1363,7 +1341,7 @@ mod tests {
         let mut index = PartIndex::new();
         index.refresh(&tree);
         let boxes = [(Vec3::new(-5.0, 0.0, -5.0), Vec3::new(5.0, 8.0, 5.0))];
-        assert_eq!(index.near_boxes(&boxes), [here, away, loose]);
+        assert_eq!(index.near_boxes_of(&boxes, None), [here, away, loose]);
         assert_eq!(index.near_boxes_of(&boxes, Some(&boxes)), [here, loose]);
         // It is found again once it comes near.
         tree.set(away, Property::Position, PropertyValue::Vec3(Vec3::ZERO)).unwrap();

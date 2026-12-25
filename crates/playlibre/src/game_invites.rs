@@ -7,13 +7,13 @@
 //! anyone else closes at once with nobody invited (the same as on the
 //! reference platform, where only a player's own computer shows it).
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use bevy_egui::egui;
 use playlibre_engine::PlaySession;
 use playlibre_hub::{Friend, HubClient, NewMessage};
 
-type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
+use crate::slot::{SignClock, Slot};
 
 /// The start of the link an invite carries.
 const LINK: &str = "playlibre://join/";
@@ -52,7 +52,7 @@ pub struct Invites {
     /// Invites on their way: account id, and their `UserId` once sent.
     sending: Vec<(String, Slot<i64>)>,
     error: Option<String>,
-    clock: i64,
+    clock: SignClock,
 }
 
 impl Invites {
@@ -150,9 +150,7 @@ impl Invites {
         });
         if let Some(to) = invite {
             self.error = None;
-            let now = playlibre_hub::hub_now_ms();
-            self.clock = now.max(self.clock + 1);
-            let (time, hub, text) = (self.clock, hub.clone(), invite_text(game, code));
+            let (time, hub, text) = (self.clock.stamp(), hub.clone(), invite_text(game, code));
             let id = to.clone();
             let slot: Slot<i64> = Arc::default();
             let out = slot.clone();

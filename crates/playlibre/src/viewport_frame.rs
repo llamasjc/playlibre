@@ -107,10 +107,7 @@ fn picture(name: &str) -> Option<Arc<Picture>> {
 
 /// Whether `id` is a ViewportFrame.
 pub fn is_viewport(tree: &InstanceTree, id: InstanceId) -> bool {
-    matches!(
-        tree.get_extra(id, playlibre_script::names::STAND_IN),
-        Ok(Some(PropertyValue::String(s))) if s == "ViewportFrame"
-    )
+    tree.extra_text(id, playlibre_script::names::STAND_IN) == Some("ViewportFrame")
 }
 
 /// One part to draw: where it is, its size, shape, colour and how see-through.
@@ -222,10 +219,7 @@ pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: 
     let light = extra_color(tree, id, "LightColor", Color3::from_rgb8(140, 140, 140));
     let light_dir = extra_vec3(tree, id, "LightDirection", Vec3::new(-1.0, -1.0, -1.0)).normalize_or_zero();
     let tint = extra_color(tree, id, "ImageColor3", Color3::WHITE);
-    let image_alpha = match tree.get_extra(id, "ImageTransparency") {
-        Ok(Some(PropertyValue::Number(t))) => 1.0 - t as f32,
-        _ => 1.0,
-    };
+    let image_alpha = tree.extra_number(id, "ImageTransparency").map_or(1.0, |t| 1.0 - t as f32);
     // A picture this faint can't be seen, so it isn't made: games keep
     // nearly see-through frames full of models around to load them early
     // ("warming" them), and drawing those on the processor took up to a

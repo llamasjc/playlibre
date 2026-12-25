@@ -2180,10 +2180,9 @@ fn quads_mesh(texture: egui::TextureId, quads: &[(Rect, Rect)], tint: Color32) -
 
 /// The picture an input action label shows instead of its text, if any.
 fn action_image(tree: &InstanceTree, id: InstanceId) -> Option<String> {
-    match tree.get_extra(id, playlibre_script::names::ACTION_LABEL_IMAGE) {
-        Ok(Some(PropertyValue::String(image))) if !image.is_empty() => Some(image),
-        _ => None,
-    }
+    tree.extra_text(id, playlibre_script::names::ACTION_LABEL_IMAGE)
+        .filter(|image| !image.is_empty())
+        .map(str::to_owned)
 }
 
 fn is_text(class: ClassKind) -> bool {
@@ -2674,10 +2673,7 @@ pub fn text_box_field(
 /// A canvas group's tint (GroupColor3) and how much of it shows
 /// (1 - GroupTransparency), or `None` for anything else.
 pub fn canvas_group(tree: &InstanceTree, id: InstanceId) -> Option<(Color3, f32)> {
-    if !matches!(
-        tree.get_extra(id, playlibre_script::names::STAND_IN),
-        Ok(Some(PropertyValue::String(s))) if s == "CanvasGroup"
-    ) {
+    if tree.extra_text(id, playlibre_script::names::STAND_IN) != Some("CanvasGroup") {
         return None;
     }
     let tint = extra_color(tree, id, "GroupColor3").unwrap_or(Color3::WHITE);

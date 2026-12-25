@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::{Db, hidden_sql, now, verify};
+use crate::failure::{Failure, bad, internal};
 use crate::limits::{Caller, Limit, Limits, too_many};
 use crate::social::now_ms;
 
@@ -150,12 +151,6 @@ pub(crate) struct Who {
     player_id: Option<String>,
 }
 
-type Failed = (StatusCode, String);
-
-fn internal(e: rusqlite::Error) -> Failed {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-}
-
 fn game_exists(db: &Connection, game_id: &str) -> bool {
     let sql = match game_id.strip_prefix("starter:") {
         Some(_) => "SELECT 1 FROM official WHERE 'starter:' || name = ?1",
@@ -165,12 +160,18 @@ fn game_exists(db: &Connection, game_id: &str) -> bool {
 }
 
 /// Checks a signed change: a real account, not banned, with a newer time.
-fn check(db: &Connection, player_id: &str, message: &[u8], signature: &str, time: i64) -> Result<(), Failed> {
+fn check(
+    db: &Connection,
+    player_id: &str,
+    message: &[u8],
+    signature: &str,
+    time: i64,
+) -> Result<(), Failure> {
     if !verify(player_id, message, signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
     if (time - now_ms()).abs() > CLOCK_SLACK_MS {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
+        return Err(bad("this computer's clock is too far off"));
     }
     let has_account = db
         .query_row("SELECT 1 FROM accounts WHERE player_id = ?1", params![player_id], |_| Ok(()))
@@ -244,7 +245,7 @@ pub(crate) async fn get_ratings(
     State(db): State<Db>,
     UrlPath(game_id): UrlPath<String>,
     Query(who): Query<Who>,
-) -> Result<Json<Ratings>, Failed> {
+) -> Result<Json<Ratings>, Failure> {
     let db = db.lock().unwrap();
     if !game_exists(&db, &game_id) {
         return Err((StatusCode::NOT_FOUND, "there is no game with that id".into()));
@@ -256,7 +257,7 @@ pub(crate) async fn rate(
     State(db): State<Db>,
     UrlPath(game_id): UrlPath<String>,
     Json(rate): Json<Rate>,
-) -> Result<Json<Ratings>, Failed> {
+) -> Result<Json<Ratings>, Failure> {
     let db = db.lock().unwrap();
     if !game_exists(&db, &game_id) {
         return Err((StatusCode::NOT_FOUND, "there is no game with that id".into()));
@@ -333,13 +334,13 @@ pub(crate) async fn add_comment(
     Extension(caller): Extension<Caller>,
     UrlPath(game_id): UrlPath<String>,
     Json(new): Json<NewComment>,
-) -> Result<Json<Comment>, Failed> {
+) -> Result<Json<Comment>, Failure> {
     if !limits.take(Limit::Comment, &caller.0) {
         return Err(too_many("comments"));
     }
     let text = new.text.trim();
     if text.is_empty() || text.chars().count() > MAX_COMMENT {
-        return Err((StatusCode::BAD_REQUEST, format!("a comment is 1 to {MAX_COMMENT} characters")));
+        return Err(bad(format!("a comment is 1 to {MAX_COMMENT} characters")));
     }
     let db = db.lock().unwrap();
     if !game_exists(&db, &game_id) {
@@ -354,7 +355,7 @@ pub(crate) async fn add_comment(
     )?;
     crate::moderate::not_muted(&db, &new.player_id)?;
     let Some(text) = crate::filter::clean(text) else {
-        return Err((StatusCode::BAD_REQUEST, "that comment isn't allowed".into()));
+        return Err(bad("that comment isn't allowed"));
     };
     let Some(text) = crate::family::public_text(&db, &new.player_id, text) else {
         return Err((StatusCode::FORBIDDEN, "chat is off for this account".into()));
@@ -382,7 +383,7 @@ pub(crate) async fn remove_comment(
     State(db): State<Db>,
     UrlPath(comment_id): UrlPath<i64>,
     Json(remove): Json<RemoveComment>,
-) -> Result<StatusCode, Failed> {
+) -> Result<StatusCode, Failure> {
     let db = db.lock().unwrap();
     let found: Option<(String, String)> = db
         .query_row(

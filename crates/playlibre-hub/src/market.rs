@@ -11,14 +11,13 @@ use sha2::{Digest, Sha256};
 use super::{
     Db, MAX_DESCRIPTION, clip, clip_to, copies, filter, hidden_sql, moderate, new_game_id, now, owner, verify,
 };
+use crate::failure::{Failure, bad, internal};
 use crate::limits::{Caller, Limit, Limits, too_many};
 
 pub const MAX_MODEL: usize = 4 * 1024 * 1024;
 pub const MAX_PLUGIN: usize = 256 * 1024;
 
 pub const PERMISSIONS: [&str; 3] = ["add", "change", "scripts"];
-
-type Failure = (StatusCode, String);
 
 pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
     db.execute_batch(
@@ -291,7 +290,7 @@ fn send(db: &Connection, asset: Asset) -> Result<Json<AssetData>, Failure> {
     let id = asset.asset_id.clone();
     let data: String = db
         .query_row("SELECT data FROM market WHERE asset_id = ?1", params![id], |r| r.get(0))
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(internal)?;
     let _ = db.execute("UPDATE market SET installs = installs + 1 WHERE asset_id = ?1", params![id]);
     Ok(Json(AssetData {
         asset_id: asset.asset_id,
@@ -337,7 +336,7 @@ pub(crate) async fn buy(
         "INSERT OR IGNORE INTO owned (player_id, item_id, time) VALUES (?1, ?2, ?3)",
         params![b.player_id, sale.item_id, now()],
     )
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(internal)?;
     crate::follows::notify(
         &db,
         &asset.creator_id,
@@ -380,44 +379,43 @@ pub(crate) async fn publish(
     if !limits.take(Limit::Share, &caller.0) {
         return Err(too_many("games and items shared"));
     }
-    let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
     let name = clip(&asset.name);
     if name.is_empty() {
-        return bad("it needs a name");
+        return Err(bad("it needs a name"));
     }
     if asset.about.chars().count() > MAX_DESCRIPTION {
-        return bad("that description is too long");
+        return Err(bad("that description is too long"));
     }
     if asset.price > crate::wallet::MAX_PRICE {
-        return bad("that price is too high");
+        return Err(bad("that price is too high"));
     }
     let mut permissions = asset.permissions.clone();
     permissions.sort();
     permissions.dedup();
     if permissions.len() != asset.permissions.len() || permissions != asset.permissions {
-        return bad("list permissions once each, in order");
+        return Err(bad("list permissions once each, in order"));
     }
     if let Some(p) = permissions.iter().find(|p| !PERMISSIONS.contains(&p.as_str())) {
-        return bad(&format!("there is no permission {p}"));
+        return Err(bad(format!("there is no permission {p}")));
     }
     match asset.kind {
         AssetKind::Model => {
             if !permissions.is_empty() {
-                return bad("only plugins ask for permissions");
+                return Err(bad("only plugins ask for permissions"));
             }
             if asset.data.len() > MAX_MODEL {
-                return bad("that model is too big");
+                return Err(bad("that model is too big"));
             }
             if let Err(why) = model_ok(&asset.data) {
-                return bad(why);
+                return Err(bad(why));
             }
         }
         AssetKind::Plugin => {
             if asset.data.trim().is_empty() {
-                return bad("that plugin has no code");
+                return Err(bad("that plugin has no code"));
             }
             if asset.data.len() > MAX_PLUGIN {
-                return bad("that plugin is too big");
+                return Err(bad("that plugin is too big"));
             }
         }
     }
@@ -438,12 +436,12 @@ pub(crate) async fn publish(
     }
     let now = now();
     if (asset.time - now).abs() > 24 * 60 * 60 {
-        return bad("this computer's clock is too far off");
+        return Err(bad("this computer's clock is too far off"));
     }
     let (Some(name), Some(about)) =
         (filter::clean(&name), filter::clean(&clip_to(&asset.about, MAX_DESCRIPTION)))
     else {
-        return bad("that name or description isn't OK here");
+        return Err(bad("that name or description isn't OK here"));
     };
     let prints = match asset.kind {
         AssetKind::Model => copies::prints(&asset.data),
@@ -464,7 +462,6 @@ pub(crate) async fn publish(
     {
         return Err((StatusCode::FORBIDDEN, "you need an account to sell things".into()));
     }
-    let internal = |e: rusqlite::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     let (id, version) = match asset_id {
         Some(id) => {
             let mine: Option<(String, String, i64, i64)> = db
@@ -485,7 +482,7 @@ pub(crate) async fn publish(
                 return Err((StatusCode::FORBIDDEN, "someone else published that".into()));
             }
             if kind != asset.kind.word() {
-                return bad("a new version has to be the same kind of thing");
+                return Err(bad("a new version has to be the same kind of thing"));
             }
             if asset.time <= signed_at {
                 return Err((StatusCode::CONFLICT, "a newer version is already here".into()));
@@ -536,7 +533,7 @@ pub(crate) async fn remove(
     let creator: Option<String> = db
         .query_row("SELECT creator_id FROM market WHERE asset_id = ?1", params![id], |r| r.get(0))
         .optional()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(internal)?;
     let Some(creator) = creator else {
         return Err((StatusCode::NOT_FOUND, "there is nothing in the marketplace with that id".into()));
     };
@@ -545,7 +542,7 @@ pub(crate) async fn remove(
     {
         return Err((StatusCode::FORBIDDEN, "only its creator can take it down".into()));
     }
-    take_down(&db, &id).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    take_down(&db, &id).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

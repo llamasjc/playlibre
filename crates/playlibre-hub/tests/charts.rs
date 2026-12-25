@@ -1,26 +1,12 @@
 use playlibre_hub::{
-    HubClient, PresenceUpdate, Publish, for_you_message, new_secret, player_id_of, presence_message, sign,
-    start,
+    HubClient, PresenceUpdate, Publish, for_you_message, new_secret, presence_message, sign, start,
 };
 
-struct Player {
-    key: [u8; 32],
-    id: String,
-    clock: std::cell::Cell<i64>,
-}
+mod common;
+
+use common::Player;
 
 impl Player {
-    fn new(seed: u8) -> Self {
-        let key = [seed; 32];
-        let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
-        Self { key, id: player_id_of(&key), clock: std::cell::Cell::new(clock as i64) }
-    }
-
-    fn tick(&self) -> i64 {
-        self.clock.set(self.clock.get() + 1);
-        self.clock.get()
-    }
-
     fn play(&self, hub: &HubClient, id: &str, title: &str) {
         let mut update = PresenceUpdate {
             player_id: self.id.clone(),

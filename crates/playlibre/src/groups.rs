@@ -12,9 +12,9 @@ use playlibre_instance::serde_json::Value as Json;
 use crate::browse::Platform;
 use crate::hub_home::{HomeState, View, person_row, search_box};
 use crate::menu::Tab;
+use crate::slot::{SignClock, Slot};
 use crate::theme::{self, icon};
 
-type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
 type Found = Arc<Mutex<Vec<(String, Option<GroupBadge>)>>>;
 type Act = (GroupAction, String, String, String, Option<GroupRole>, String);
 
@@ -92,16 +92,10 @@ pub struct Groups {
     invite: String,
     invites: Vec<GroupInfo>,
     invites_slot: Slot<Vec<GroupInfo>>,
-    clock: i64,
+    clock: SignClock,
 }
 
 impl Groups {
-    fn stamp(&mut self) -> i64 {
-        let now = playlibre_hub::hub_now_ms();
-        self.clock = now.max(self.clock + 1);
-        self.clock
-    }
-
     fn take(&mut self) {
         if let Some(result) = self.list_slot.lock().unwrap().take() {
             match result {
@@ -130,7 +124,7 @@ impl Groups {
         let search = self.search.trim().to_owned();
         let out = self.list_slot.clone();
         let invites = self.invites_slot.clone();
-        let time = self.stamp();
+        let time = self.clock.stamp();
         let signed_in = platform.account.is_some();
         std::thread::spawn(move || {
             *out.lock().unwrap() = Some(client.groups(&search));
@@ -146,7 +140,7 @@ impl Groups {
         let client = platform.client();
         let id = group_id.to_owned();
         let out = self.page_slot.clone();
-        let time = self.stamp();
+        let time = self.clock.stamp();
         let signed_in = platform.account.is_some();
         std::thread::spawn(move || {
             let page = match crate::identity() {
@@ -189,7 +183,7 @@ impl Groups {
         lookup: Option<String>,
         edit: impl FnOnce(&mut GroupChange) + Send + 'static,
     ) {
-        let time = self.stamp();
+        let time = self.clock.stamp();
         self.busy = true;
         self.status = None;
         let client = platform.client();

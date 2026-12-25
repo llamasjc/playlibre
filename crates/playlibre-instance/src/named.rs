@@ -91,7 +91,8 @@ impl NamedValues {
     }
 
     /// The same values in a map.
-    pub fn to_map(&self) -> BTreeMap<String, PropertyValue> {
+    #[cfg(test)]
+    fn to_map(&self) -> BTreeMap<String, PropertyValue> {
         self.0.iter().cloned().collect()
     }
 }

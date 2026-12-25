@@ -2,16 +2,9 @@ use playlibre_engine::CharacterInput;
 use playlibre_engine::session::{PlaySession, start_on};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Vec3};
 
-const DT: f32 = 1.0 / 60.0;
+mod common;
 
-fn part(tree: &mut InstanceTree, name: &str, pos: Vec3, size: Vec3, anchored: bool) -> InstanceId {
-    let id = tree.create(ClassKind::Part, name).unwrap();
-    tree.set_parent(id, Some(tree.workspace())).unwrap();
-    tree.set(id, Property::Position, PropertyValue::Vec3(pos)).unwrap();
-    tree.set(id, Property::Size, PropertyValue::Vec3(size)).unwrap();
-    tree.set(id, Property::Anchored, PropertyValue::Bool(anchored)).unwrap();
-    id
-}
+use common::{DT, part};
 
 fn pieces(session: &PlaySession) -> usize {
     let tree = session.runtime().tree().borrow();

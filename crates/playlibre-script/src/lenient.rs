@@ -40,7 +40,7 @@ fn solid_operand(
             _ => solid::Shape::Block,
         }
     };
-    let negative = matches!(tree.get_extra(id, names::STAND_IN), Ok(Some(PropertyValue::String(c))) if c == "NegateOperation");
+    let negative = tree.extra_text(id, names::STAND_IN) == Some("NegateOperation");
     solid::Operand {
         shape,
         negative,
@@ -160,10 +160,7 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
                 let Ok(parent) = tree.parent(id) else { return Ok(none) };
                 let health = tree.get_number(id, playlibre_instance::Property::Health).unwrap_or(0.0);
                 let sit = tree.get_bool(id, playlibre_instance::Property::Sit) == Some(true);
-                let moving = match tree.get_extra(id, crate::names::character::MOVING) {
-                    Ok(Some(PropertyValue::String(s))) => Some(s),
-                    _ => None,
-                };
+                let moving = tree.extra_text(id, crate::names::character::MOVING).map(str::to_owned);
                 let root = parent
                     .and_then(|p| tree.find_first_child(p, crate::names::character::ROOT_PART).ok().flatten())
                     .map(|r| (r, tree.class(r).is_ok_and(|c| c.is_physical())));
@@ -311,7 +308,7 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
                     let host = crate::bindings::host(lua);
                     let tree = host.tree.borrow();
                     tree.class(id).is_ok_and(|c| c.is_button() || c == ClassKind::TextBox)
-                        || matches!(tree.get_extra(id, "Active"), Ok(Some(PropertyValue::Bool(true))))
+                        || tree.extra_bool(id, "Active") == Some(true)
                 };
                 list.raw_push(Value::UserData(crate::bindings::push_instance(lua, id)?))?;
                 fire_event(lua, id, "InputBegan", std::iter::once(obj.clone()).collect())?;
@@ -508,10 +505,7 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
         lua.create_function(|lua, obj: Value| {
             let Some(id) = crate::bindings::as_instance(&obj) else { return Ok((None, Value::Nil)) };
             let tree = crate::bindings::host(lua).tree.borrow();
-            let kind = match tree.get_extra(id, names::MESH_TYPE) {
-                Ok(Some(PropertyValue::String(k))) => Some(k),
-                _ => None,
-            };
+            let kind = tree.extra_text(id, names::MESH_TYPE).map(str::to_owned);
             let scale = match tree.get_extra(id, names::MESH_SCALE) {
                 Ok(Some(PropertyValue::Vec3(v))) => crate::bindings::vector_value(v),
                 _ => Value::Nil,
@@ -949,10 +943,7 @@ pub(crate) fn api_class(lua: &Lua, id: InstanceId, class: ClassKind) -> Cow<'sta
 /// The class a stand-in (such as a ViewportFrame made as a Frame) was
 /// made as, kept under [`STAND_IN`].
 pub(crate) fn stand_in_class(tree: &playlibre_instance::InstanceTree, id: InstanceId) -> Option<String> {
-    match tree.get_extra(id, names::STAND_IN) {
-        Ok(Some(PropertyValue::String(name))) => Some(name),
-        _ => None,
-    }
+    tree.extra_text(id, names::STAND_IN).map(str::to_owned)
 }
 
 /// The lenient value of `key` on an instance, if the layer has one: a

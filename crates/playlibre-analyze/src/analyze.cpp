@@ -276,9 +276,9 @@ extern "C" void* plx_new(const char* defs, size_t len, char** error)
         Luau::Frontend& f = a->frontend;
         std::string_view source(defs, len);
         Luau::registerBuiltinGlobals(f, f.globals);
-        auto loaded = f.loadDefinitionFile(f.globals, f.globals.globalScope, source, "@roblox", false, false);
+        auto loaded = f.loadDefinitionFile(f.globals, f.globals.globalScope, source, "@playlibre", false, false);
         Luau::registerBuiltinGlobals(f, f.globalsForAutocomplete, true);
-        f.loadDefinitionFile(f.globalsForAutocomplete, f.globalsForAutocomplete.globalScope, source, "@roblox", false, true);
+        f.loadDefinitionFile(f.globalsForAutocomplete, f.globalsForAutocomplete.globalScope, source, "@playlibre", false, true);
         Luau::freeze(f.globalsForAutocomplete.globalTypes);
         Luau::freeze(f.globals.globalTypes);
         if (!loaded.success && error)

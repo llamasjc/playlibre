@@ -9,7 +9,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-use crate::wallet::{self, Failed};
+use crate::failure::{Failure, bad, internal};
+use crate::wallet;
 use crate::{Db, now};
 
 const SIGNATURE_AGE_SECS: i64 = 5 * 60;
@@ -143,7 +144,7 @@ pub(crate) async fn checkout(
     State(db): State<Db>,
     State(stripe): State<Option<Arc<Stripe>>>,
     Json(c): Json<Checkout>,
-) -> Result<Json<CheckoutUrl>, Failed> {
+) -> Result<Json<CheckoutUrl>, Failure> {
     let Some(stripe) = stripe else {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "buying Credits is not on for this Hub".into()));
     };
@@ -166,7 +167,7 @@ pub(crate) async fn checkout(
     let player_id = c.player_id.clone();
     let (session_id, url) = tokio::task::spawn_blocking(move || stripe.new_session(&player_id, pack))
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(internal)?
         .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     db.lock()
         .unwrap()
@@ -175,7 +176,7 @@ pub(crate) async fn checkout(
              VALUES (?1, ?2, ?3, ?4, 'open', ?5)",
             params![session_id, c.player_id, pack.credits, pack.cents, now()],
         )
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(internal)?;
     Ok(Json(CheckoutUrl { url }))
 }
 
@@ -246,11 +247,11 @@ pub(crate) async fn stripe_event(
     State(stripe): State<Option<Arc<Stripe>>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
-) -> Result<StatusCode, Failed> {
+) -> Result<StatusCode, Failure> {
     let Some(stripe) = stripe else { return Err((StatusCode::NOT_FOUND, String::new())) };
     let header = headers.get("stripe-signature").and_then(|h| h.to_str().ok()).unwrap_or_default();
     if !signed_by_stripe(&stripe.webhook_secret, header, &body, now()) {
-        return Err((StatusCode::BAD_REQUEST, "bad signature".into()));
+        return Err(bad("bad signature"));
     }
     let event: serde_json::Value =
         serde_json::from_slice(&body).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -266,7 +267,7 @@ pub(crate) async fn stripe_event(
         "charge.refunded" | "charge.dispute.created" => refunded(&db, &text("payment_intent")).map(|_| ()),
         _ => Ok(()),
     };
-    done.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    done.map_err(internal)?;
     Ok(StatusCode::OK)
 }
 

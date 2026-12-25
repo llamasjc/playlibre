@@ -165,8 +165,7 @@ fn sync_grass(
     let grass = &mut *grass;
     let tree = engine.tree.borrow();
     let terrain = tree.terrain();
-    let decorated = terrain
-        .is_some_and(|t| matches!(tree.get_extra(t, "Decoration"), Ok(Some(PropertyValue::Bool(true)))));
+    let decorated = terrain.is_some_and(|t| tree.extra_bool(t, "Decoration") == Some(true));
     let empty = Voxels::default();
     let voxels = terrain.filter(|_| decorated).and_then(|t| tree.voxels(t).ok()).unwrap_or(&empty);
     if terrain != grass.terrain || voxels.is_empty() {

@@ -5,6 +5,10 @@
 use playlibre_instance::{ClassKind, InstanceTree, Property, PropertyValue};
 use playlibre_script::ScriptRuntime;
 
+mod common;
+
+use common::{printed, run};
+
 fn tree_with_player() -> (InstanceTree, playlibre_instance::InstanceId) {
     let mut tree = InstanceTree::new();
     let players = tree.service(ClassKind::Players).unwrap();
@@ -14,16 +18,6 @@ fn tree_with_player() -> (InstanceTree, playlibre_instance::InstanceId) {
     let gui = tree.create(ClassKind::PlayerGui, "PlayerGui").unwrap();
     tree.set_parent(gui, Some(player)).unwrap();
     (tree, player)
-}
-
-fn run(rt: &ScriptRuntime, src: &str) {
-    if let Err(err) = rt.run("test", src) {
-        panic!("script failed: {err}");
-    }
-}
-
-fn printed(rt: &ScriptRuntime) -> Vec<String> {
-    rt.take_output().into_iter().map(|l| l.text).collect()
 }
 
 #[test]

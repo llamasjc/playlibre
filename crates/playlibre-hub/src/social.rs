@@ -13,12 +13,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::{Db, EXPIRES_AFTER_SECS, Person, SERVER_COLUMNS, ServerInfo, clip, now, server_row, verify};
+use crate::failure::{Failure, bad, internal, on_time};
 
 /// How far a signed time may be from the Hub's clock, in milliseconds.
 const CLOCK_SLACK_MS: i64 = 24 * 60 * 60 * 1000;
-
-/// How old a signed request to read a friends list may be, in milliseconds.
-const LIST_SLACK_MS: i64 = 10 * 60 * 1000;
 
 /// The most friends (and requests) one player keeps.
 pub const MAX_FRIENDS: i64 = 200;
@@ -187,17 +185,11 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
     .map_err(|e| format!("could not set up the Hub database: {e}"))
 }
 
-pub(crate) type Failure = (StatusCode, String);
-
-pub(crate) fn internal(e: rusqlite::Error) -> Failure {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-}
-
 /// Checks a signed time is near now and newer than the player's last one
 /// of this `kind`, and remembers it.
 pub(crate) fn fresh(db: &Connection, player_id: &str, kind: &str, time: i64) -> Result<(), Failure> {
     if (time - now_ms()).abs() > CLOCK_SLACK_MS {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
+        return Err(bad("this computer's clock is too far off"));
     }
     let last: Option<i64> = db
         .query_row(
@@ -219,7 +211,7 @@ pub(crate) fn fresh(db: &Connection, player_id: &str, kind: &str, time: i64) -> 
     Ok(())
 }
 
-fn account_name(db: &Connection, player_id: &str) -> Result<Option<String>, Failure> {
+pub(crate) fn account_name(db: &Connection, player_id: &str) -> Result<Option<String>, Failure> {
     db.query_row("SELECT name FROM accounts WHERE player_id = ?1", params![player_id], |r| r.get(0))
         .optional()
         .map_err(internal)
@@ -250,7 +242,7 @@ pub(crate) async fn change_friend(
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
     if change.player_id == change.other_id {
-        return Err((StatusCode::BAD_REQUEST, "you can't be friends with yourself".into()));
+        return Err(bad("you can't be friends with yourself"));
     }
     let db = db.lock().unwrap();
     if crate::owner::is_banned(&db, &change.player_id) {
@@ -260,7 +252,7 @@ pub(crate) async fn change_friend(
     match change.action {
         FriendAction::Add => {
             if account_name(&db, me)?.is_none() {
-                return Err((StatusCode::BAD_REQUEST, "claim a name on the Avatar tab first".into()));
+                return Err(bad("claim a name on the Avatar tab first"));
             }
             if account_name(&db, them)?.is_none() {
                 return Err((StatusCode::NOT_FOUND, "there is nobody with that id".into()));
@@ -289,7 +281,7 @@ pub(crate) async fn change_friend(
                 )
                 .map_err(internal)?;
             if count >= MAX_FRIENDS {
-                return Err((StatusCode::BAD_REQUEST, format!("you can have up to {MAX_FRIENDS} friends")));
+                return Err(bad(format!("you can have up to {MAX_FRIENDS} friends")));
             }
             if they_asked {
                 db.execute(
@@ -426,9 +418,7 @@ pub(crate) async fn list_friends(
     if !verify(&id, &friends_list_message(&id, signed.time), &signed.signature) {
         return Err((StatusCode::FORBIDDEN, "only you can see your friends list".into()));
     }
-    if (signed.time - now_ms()).abs() > LIST_SLACK_MS {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(signed.time)?;
     let db = db.lock().unwrap();
     let now = now();
     let alive = now - EXPIRES_AFTER_SECS;

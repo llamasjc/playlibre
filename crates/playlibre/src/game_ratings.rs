@@ -1,14 +1,11 @@
 //! Likes, favorites and comments on a game's page.
 
-use std::sync::{Arc, Mutex};
-
 use bevy_egui::egui::{self, RichText};
 use playlibre_hub::{Comment, NewComment, Rate, Ratings, RemoveComment, Report, Vote};
 
 use crate::browse::Platform;
+use crate::slot::{SignClock, Slot, fill, take};
 use crate::theme::{self, icon};
-
-type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
 #[derive(Default)]
 pub struct GameRatings {
@@ -24,25 +21,10 @@ pub struct GameRatings {
     text: String,
     busy: bool,
     status: Option<Result<String, String>>,
-    clock: i64,
-}
-
-fn put<T: Send + 'static>(slot: &Slot<T>, work: impl FnOnce() -> Result<T, String> + Send + 'static) {
-    let slot = slot.clone();
-    std::thread::spawn(move || *slot.lock().unwrap() = Some(work()));
-}
-
-fn take<T>(slot: &Slot<T>) -> Option<Result<T, String>> {
-    slot.lock().unwrap().take()
+    clock: SignClock,
 }
 
 impl GameRatings {
-    fn stamp(&mut self) -> i64 {
-        let now = playlibre_hub::hub_now_ms();
-        self.clock = now.max(self.clock + 1);
-        self.clock
-    }
-
     fn update(&mut self, platform: &Platform, key: &str) {
         let who = platform.account.as_ref().map(|a| a.player_id.clone());
         if self.key.as_deref() != Some(key) || self.who != who {
@@ -50,7 +32,7 @@ impl GameRatings {
             self.key = Some(key.to_owned());
             self.who = who.clone();
             let (client, key) = (platform.client(), key.to_owned());
-            put(&self.loaded, move || {
+            fill(&self.loaded, move || {
                 let ratings = client.ratings(&key, who.as_deref()).unwrap_or_default();
                 Ok((ratings, client.comments(&key)?))
             });
@@ -93,9 +75,9 @@ impl GameRatings {
     }
 
     fn rate(&mut self, platform: &Platform, vote: Vote, favorite: bool) {
-        let time = self.stamp();
+        let time = self.clock.stamp();
         let (client, key) = (platform.client(), self.key.clone().unwrap_or_default());
-        put(&self.rated, move || {
+        fill(&self.rated, move || {
             let me = crate::identity()?;
             let player_id = me.player_id();
             let signature = me.sign(&playlibre_hub::rate_message(&player_id, &key, vote, favorite, time));
@@ -109,10 +91,10 @@ impl GameRatings {
         }
         self.busy = true;
         self.status = None;
-        let time = self.stamp();
+        let time = self.clock.stamp();
         let (client, key, text) =
             (platform.client(), self.key.clone().unwrap_or_default(), self.text.clone());
-        put(&self.commented, move || {
+        fill(&self.commented, move || {
             let me = crate::identity()?;
             let player_id = me.player_id();
             let signature = me.sign(&playlibre_hub::comment_message(&player_id, &key, &text, time));
@@ -121,9 +103,9 @@ impl GameRatings {
     }
 
     fn remove(&mut self, platform: &Platform, comment_id: i64) {
-        let time = self.stamp();
+        let time = self.clock.stamp();
         let client = platform.client();
-        put(&self.removed, move || {
+        fill(&self.removed, move || {
             let me = crate::identity()?;
             let player_id = me.player_id();
             let signature = me.sign(&playlibre_hub::remove_comment_message(&player_id, comment_id, time));
@@ -135,7 +117,7 @@ impl GameRatings {
 
     fn report(&mut self, platform: &Platform, comment_id: i64) {
         let client = platform.client();
-        put(&self.reported, move || {
+        fill(&self.reported, move || {
             let me = crate::identity()?;
             let reporter_id = me.player_id();
             let time = playlibre_hub::hub_now_ms() / 1000;

@@ -10,9 +10,8 @@ use std::time::{Duration, Instant};
 
 use playlibre_engine::weather::{Proxy, Weather};
 use playlibre_engine::{CharacterInput, FrameTimes, LogLevel, PlaySession};
+use playlibre_hub::Flags;
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Vec3, place};
-
-use crate::server::Flags;
 
 const DT: f32 = 1.0 / 60.0;
 

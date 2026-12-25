@@ -371,19 +371,6 @@ pub fn device_memory_limit() -> usize {
     if cfg!(any(target_os = "android", target_os = "ios")) { MOBILE_MEMORY_LIMIT } else { MEMORY_LIMIT }
 }
 
-/// Script threads waiting at one place: see [`ScriptRuntime::waiting_report`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct WaitingThread {
-    /// The script the threads belong to.
-    pub script: String,
-    /// Where they wait: the stack, innermost first.
-    pub trace: String,
-    /// How many threads wait there.
-    pub count: usize,
-    /// The longest any of them has waited so far, in seconds.
-    pub seconds: f64,
-}
-
 pub(crate) fn compiler() -> mlua::chunk::Compiler {
     mlua::chunk::Compiler::new()
         .set_optimization_level(2)
@@ -1549,13 +1536,6 @@ impl ScriptRuntime {
         out
     }
 
-    /// Every script thread that is waiting (on `task.wait`, `WaitForChild`,
-    /// an event and so on): where it is waiting, for how long, and how many
-    /// threads wait at that same place. Longest waits first.
-    pub fn waiting_report(&self) -> Vec<WaitingThread> {
-        self.vms().iter().flat_map(bindings::waiting_report).collect()
-    }
-
     /// Takes everything scripts have printed since the last call.
     pub fn take_output(&self) -> Vec<OutputLine> {
         lanes::vms_here(&self.lua).iter().flat_map(bindings::take_output).collect()
@@ -1581,11 +1561,6 @@ impl ScriptRuntime {
             bindings::host(&lua).memory_limit.set(bytes);
             let _ = lua.set_memory_limit(bytes);
         }
-    }
-
-    /// How much memory the game's scripts may use together.
-    pub fn memory_limit(&self) -> usize {
-        bindings::host(&self.lua).memory_limit.get()
     }
 
     /// How much memory the game's scripts use together right now, in bytes

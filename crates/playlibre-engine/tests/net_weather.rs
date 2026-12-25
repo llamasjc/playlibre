@@ -13,18 +13,9 @@ use playlibre_engine::weather::{Proxy, Weather};
 use playlibre_engine::{CharacterInput, PlaySession};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Vec3};
 
-const DT: f32 = 1.0 / 60.0;
+mod common;
 
-fn add(tree: &mut InstanceTree, class: ClassKind, parent: InstanceId, name: &str) -> InstanceId {
-    let id = tree.create(class, name).unwrap();
-    tree.set_parent(id, Some(parent)).unwrap();
-    id
-}
-
-fn code(tree: &mut InstanceTree, class: ClassKind, parent: InstanceId, name: &str, source: &str) {
-    let id = add(tree, class, parent, name);
-    tree.set(id, Property::Source, PropertyValue::String(source.into())).unwrap();
-}
+use common::{DT, add, code};
 
 /// Makes, removes, moves, renames, recolours and re-parents parts every
 /// step while the workspace's `Churning` attribute is on, from a seeded

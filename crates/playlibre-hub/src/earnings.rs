@@ -4,8 +4,8 @@ use axum::http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::social::now_ms;
-use crate::wallet::{self, CURRENCY, Failed, Sale};
+use crate::failure::{Failure, bad, internal, on_time};
+use crate::wallet::{self, CURRENCY, Sale};
 use crate::{Db, now, verify};
 
 pub const CREATOR_SHARE: u32 = 70;
@@ -17,7 +17,6 @@ const MAX_PASS_ABOUT: usize = 300;
 const MAX_DETAILS: usize = 200;
 const PLAY_CAP_SECS: i64 = 2 * 60 * 60;
 const DAY: i64 = 86_400;
-const CLOCK_SLACK_MS: i64 = 10 * 60 * 1000;
 
 pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
     let _ = db.execute("ALTER TABLE payouts RENAME COLUMN sparks TO credits", []);
@@ -595,7 +594,7 @@ pub fn earnings(db: &Connection, player_id: &str, now: i64) -> rusqlite::Result<
     })
 }
 
-pub fn ask_payout(db: &Connection, player_id: &str, credits: u32, details: &str) -> Result<i64, Failed> {
+pub fn ask_payout(db: &Connection, player_id: &str, credits: u32, details: &str) -> Result<i64, Failure> {
     let set = settings(db);
     let refuse = |code: StatusCode, why: String| Err((code, why));
     if !set.payouts_on() {
@@ -682,21 +681,11 @@ pub fn finish_payout(db: &Connection, payout_id: i64, paid: bool, note: &str) ->
     Ok(())
 }
 
-fn internal(e: rusqlite::Error) -> Failed {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-}
-
-fn bad(why: &str) -> Failed {
-    (StatusCode::BAD_REQUEST, why.to_owned())
-}
-
-fn signed_read(player_id: &str, message: &[u8], signature: &str, time: i64) -> Result<(), Failed> {
+fn signed_read(player_id: &str, message: &[u8], signature: &str, time: i64) -> Result<(), Failure> {
     if !verify(player_id, message, signature) {
         return Err((StatusCode::FORBIDDEN, "only you can see this".into()));
     }
-    if (time - now_ms()).abs() > CLOCK_SLACK_MS {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(time)?;
     Ok(())
 }
 
@@ -710,14 +699,17 @@ pub(crate) async fn get_earnings(
     State(db): State<Db>,
     UrlPath(id): UrlPath<String>,
     Query(q): Query<Signed>,
-) -> Result<Json<Earnings>, Failed> {
+) -> Result<Json<Earnings>, Failure> {
     signed_read(&id, &earnings_message(&id, q.time), &q.signature, q.time)?;
     let db = db.lock().unwrap();
     settle(&db, now()).map_err(internal)?;
     earnings(&db, &id, now()).map(Json).map_err(internal)
 }
 
-pub(crate) async fn cash_out(State(db): State<Db>, Json(c): Json<CashOut>) -> Result<Json<Earnings>, Failed> {
+pub(crate) async fn cash_out(
+    State(db): State<Db>,
+    Json(c): Json<CashOut>,
+) -> Result<Json<Earnings>, Failure> {
     let db = db.lock().unwrap();
     wallet::check(&db, &c.player_id, &cash_out_message(&c), &c.signature, c.time)?;
     settle(&db, now()).map_err(internal)?;
@@ -734,7 +726,7 @@ pub(crate) async fn list_passes(
     State(db): State<Db>,
     UrlPath(id): UrlPath<String>,
     Query(q): Query<PassQuery>,
-) -> Result<Json<Vec<Pass>>, Failed> {
+) -> Result<Json<Vec<Pass>>, Failure> {
     passes(&db.lock().unwrap(), &id, q.player.as_deref()).map(Json).map_err(internal)
 }
 
@@ -749,7 +741,7 @@ pub(crate) async fn change_pass(
     State(db): State<Db>,
     UrlPath(game_id): UrlPath<String>,
     Json(c): Json<PassChange>,
-) -> Result<Json<Vec<Pass>>, Failed> {
+) -> Result<Json<Vec<Pass>>, Failure> {
     let db = db.lock().unwrap();
     wallet::check(&db, &c.player_id, &pass_message(&game_id, &c), &c.signature, c.time)?;
     let author: Option<Option<String>> = db
@@ -775,7 +767,7 @@ pub(crate) async fn change_pass(
             return Err(bad("pick friendlier words"));
         }
         if c.price == 0 || c.price > wallet::MAX_PRICE {
-            return Err(bad(&format!("a pass costs 1 to {} {CURRENCY}", wallet::MAX_PRICE)));
+            return Err(bad(format!("a pass costs 1 to {} {CURRENCY}", wallet::MAX_PRICE)));
         }
     }
     let changed = match c.action {
@@ -804,7 +796,7 @@ pub(crate) async fn change_pass(
     passes(&db, &game_id, Some(&c.player_id)).map(Json).map_err(internal)
 }
 
-pub(crate) async fn buy_pass(State(db): State<Db>, Json(b): Json<BuyPass>) -> Result<Json<Pass>, Failed> {
+pub(crate) async fn buy_pass(State(db): State<Db>, Json(b): Json<BuyPass>) -> Result<Json<Pass>, Failure> {
     let db = db.lock().unwrap();
     wallet::check(
         &db,

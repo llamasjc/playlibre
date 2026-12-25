@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
 use bevy_egui::egui::{self, RichText};
 use playlibre_hub::{
@@ -9,11 +8,11 @@ use playlibre_hub::{
 };
 
 use crate::browse::Platform;
+use crate::hub_home::count;
 use crate::i18n::{t, tf};
 use crate::menu::Game;
+use crate::slot::Slot;
 use crate::theme::{self, icon};
-
-type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
 #[derive(Clone, PartialEq)]
 struct Edit {
@@ -1003,14 +1002,6 @@ fn civil(day: i64) -> (i64, i64, i64) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     (yoe + era * 400 + i64::from(m <= 2), m, d)
-}
-
-fn count(n: u32) -> String {
-    match n {
-        ..1000 => n.to_string(),
-        1000..10_000 => format!("{:.1}K", n as f32 / 1000.0),
-        _ => format!("{}K", n / 1000),
-    }
 }
 
 fn minutes(secs: u64) -> String {

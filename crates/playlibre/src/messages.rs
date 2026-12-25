@@ -1,6 +1,5 @@
 //! The app's side of messages: the conversations list, the one open, and sending.
 
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bevy_egui::egui::{self, RichText};
@@ -8,9 +7,9 @@ use playlibre_hub::{BlockChange, Conversation, Message, NewMessage, Person, Read
 use playlibre_instance::serde_json::Value as Json;
 
 use crate::browse::Platform;
+use crate::slot::{SignClock, Slot};
 use crate::theme::{self, icon};
 
-type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
 type Loaded = (Vec<Conversation>, Option<(String, Vec<Message>)>, Option<Vec<Person>>);
 
 const OPEN_EVERY: Duration = Duration::from_secs(4);
@@ -35,18 +34,12 @@ pub struct Chats {
     sent: Slot<()>,
     reported: Slot<()>,
     changed: Slot<Option<Vec<Person>>>,
-    clock: i64,
+    clock: SignClock,
 }
 
 impl Chats {
     pub fn unread(&self) -> u32 {
         self.list.iter().map(|c| c.unread).sum()
-    }
-
-    fn stamp(&mut self) -> i64 {
-        let now = playlibre_hub::hub_now_ms();
-        self.clock = now.max(self.clock + 1);
-        self.clock
     }
 }
 
@@ -105,7 +98,7 @@ impl Platform {
     }
 
     pub fn refresh_chats(&mut self, open: bool) {
-        let times = (self.chats.stamp(), self.chats.stamp(), self.chats.stamp());
+        let times = (self.chats.clock.stamp(), self.chats.clock.stamp(), self.chats.clock.stamp());
         self.chats.busy = true;
         self.chats.at = Some(Instant::now());
         let with = self.chats.with.as_ref().map(|(id, _)| id.clone());
@@ -148,7 +141,7 @@ impl Platform {
         if text.is_empty() || self.chats.sending {
             return;
         }
-        let time = self.chats.stamp();
+        let time = self.chats.clock.stamp();
         self.chats.sending = true;
         self.chats.error = None;
         let client = self.client();
@@ -164,7 +157,7 @@ impl Platform {
     }
 
     fn read_all(&mut self) {
-        let time = self.chats.stamp();
+        let time = self.chats.clock.stamp();
         let client = self.client();
         let out = self.chats.changed.clone();
         std::thread::spawn(move || {
@@ -182,7 +175,7 @@ impl Platform {
             self.chats.with = None;
             self.chats.talk.clear();
         }
-        let time = self.chats.stamp();
+        let time = self.chats.clock.stamp();
         let client = self.client();
         let out = self.chats.changed.clone();
         std::thread::spawn(move || {
@@ -196,7 +189,7 @@ impl Platform {
     }
 
     fn report_chat(&mut self, message_id: String) {
-        let time = self.chats.stamp();
+        let time = self.chats.clock.stamp();
         let client = self.client();
         let out = self.chats.reported.clone();
         std::thread::spawn(move || {

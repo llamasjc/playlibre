@@ -15,8 +15,6 @@ use std::collections::HashMap;
 
 use playlibre_instance::Material;
 
-/// Studs along each side of one voxel in the file.
-pub const VOXEL: i32 = 4;
 const CHUNK_LOG2: u8 = 5;
 const CHUNK: i32 = 1 << CHUNK_LOG2;
 const CHUNK_VOXELS: i32 = CHUNK * CHUNK * CHUNK;
@@ -150,7 +148,7 @@ impl<'a> Reader<'a> {
 }
 
 /// Every filled voxel in a `SmoothGrid` blob, by voxel position (each
-/// voxel covers `VOXEL` studs from `position * VOXEL`).
+/// voxel covers 4 studs from `position * 4`).
 pub fn decode(bytes: &[u8]) -> Result<HashMap<(i32, i32, i32), Voxel>, GridError> {
     let mut r = Reader { bytes, at: 0 };
     let (version, size) = (r.byte()?, r.byte()?);

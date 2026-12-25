@@ -118,10 +118,8 @@ fn max_slope(tree: &InstanceTree, root: InstanceId) -> f32 {
     let Some(humanoid) = tree.find_first_child_of_class(model, ClassKind::Humanoid).ok().flatten() else {
         return GENTLE;
     };
-    match tree.get_extra(humanoid, "MaxSlopeAngle") {
-        Ok(Some(PropertyValue::Number(n))) => (n as f32).clamp(0.0, STEEPEST).to_radians().cos(),
-        _ => STEEPEST.to_radians().cos(),
-    }
+    tree.extra_number(humanoid, "MaxSlopeAngle")
+        .map_or(STEEPEST.to_radians().cos(), |n| (n as f32).clamp(0.0, STEEPEST).to_radians().cos())
 }
 
 /// Whether a living humanoid moves `root`.
@@ -158,10 +156,7 @@ fn hip_height(tree: &InstanceTree, root: InstanceId) -> f32 {
     let Some(humanoid) = tree.find_first_child_of_class(model, ClassKind::Humanoid).ok().flatten() else {
         return 0.0;
     };
-    let number = |name: &str| match tree.get_extra(humanoid, name) {
-        Ok(Some(PropertyValue::Number(n))) => Some(n as f32),
-        _ => None,
-    };
+    let number = |name: &str| tree.extra_number(humanoid, name).map(|n| n as f32);
     let (Some(pos), Some(size)) =
         (tree.get_vec3(root, Property::Position), tree.get_vec3(root, Property::Size))
     else {
@@ -711,10 +706,6 @@ pub struct Physics {
     /// Parts a spinner turns, or a vehicle seat drives, this step: they
     /// slide over what they rest on instead of being held back by it.
     driven: HashSet<InstanceId>,
-    /// How carried parts move this step (a turning hinge arm), so they push
-    /// what they run into: a point on the turning axis, the spin about it,
-    /// and how fast that point moves.
-    motions: HashMap<InstanceId, (GVec3, GVec3, GVec3)>,
     /// Parts welded to a root, and where on the root they sit (position
     /// and rotation in the root's frame).
     welded: HashMap<InstanceId, (InstanceId, (Vec3, Quat))>,
@@ -1136,13 +1127,6 @@ impl Physics {
         for &other in together {
             self.passing.insert(ordered(id, other));
         }
-    }
-
-    /// Says how a carried part moves during the next step (it turns at
-    /// `spin` about an axis through `pivot`, which moves at `velocity`), so
-    /// loose things it runs into are shoved along with it.
-    pub fn set_motion(&mut self, id: InstanceId, pivot: Vec3, spin: Vec3, velocity: Vec3) {
-        self.motions.insert(id, (g(pivot), g(spin), g(velocity)));
     }
 
     /// Whether `id` is held still by something else this step (a weld or a hinge).
@@ -1849,10 +1833,7 @@ impl Physics {
             if anchored && tree.get_bool(id, Property::CanCollide) == Some(false) && unheard(id, size) {
                 continue;
             }
-            let shape = match tree.get_enum(id, Property::Shape) {
-                Some(EnumValue::Shape(shape)) => shape,
-                _ => PartShape::Block,
-            };
+            let shape = tree.part_shape(id);
             let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
             let held = self.held.contains(&id);
             let character = tree.name(id) == Ok(names::character::ROOT_PART);
@@ -1941,10 +1922,7 @@ impl Physics {
                 continue;
             }
             let Some(size) = tree.get_vec3(id, Property::Size) else { continue };
-            let shape = match tree.get_enum(id, Property::Shape) {
-                Some(EnumValue::Shape(shape)) => shape,
-                _ => PartShape::Block,
-            };
+            let shape = tree.part_shape(id);
             let character = !body.anchored && !body.sim && !body.held;
             let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
             let orientation = if character { Vec3::ZERO } else { orientation };
@@ -2028,12 +2006,7 @@ impl Physics {
                 weights: (made_of.friction_weight, made_of.elasticity_weight),
                 belt,
                 sail: !character && is_sail(tree, id),
-                fluid: fluid
-                    && !character
-                    && !matches!(
-                        tree.get_extra(id, "EnableFluidForces"),
-                        Ok(Some(PropertyValue::Bool(false)))
-                    ),
+                fluid: fluid && !character && tree.extra_bool(id, "EnableFluidForces") != Some(false),
             });
         }
         specs
@@ -2080,7 +2053,6 @@ impl Physics {
         }
         self.held.clear();
         self.driven.clear();
-        self.motions.clear();
         self.walked = None;
         result
     }
@@ -2416,10 +2388,7 @@ impl Physics {
                 })
             })
         };
-        let by_group = matches!(
-            tree.get_extra(tree.workspace(), "TouchesUseCollisionGroups"),
-            Ok(Some(PropertyValue::Bool(true)))
-        );
+        let by_group = tree.extra_bool(tree.workspace(), "TouchesUseCollisionGroups") == Some(true);
         gather += lap();
         let mut current = std::mem::take(&mut self.spare_contacts);
         current.clear();
@@ -2851,10 +2820,9 @@ impl Physics {
                     let mut pushed = false;
                     for &j in &near[i] {
                         let other = bodies[j];
-                        let moving = self.motions.get(&other.id).copied();
                         if i == j
                             || !other.can_collide
-                            || (other.collider == Collider::Aabb && moving.is_none())
+                            || other.collider == Collider::Aabb
                             || !overlaps(&bodies[i], &other, -EPS)
                             || self.ignores(bodies[i].id, other.id)
                         {
@@ -2908,14 +2876,6 @@ impl Physics {
                             }
                             if n.y > slope.min(0.3) {
                                 on_part = true;
-                            }
-                        }
-                        // Something turning (a hinge arm) carries what it shoves.
-                        if let Some((pivot, spin, along)) = moving {
-                            let surface = along + spin.cross(pos - pivot);
-                            let gap = surface.dot(n) - vel.dot(n);
-                            if gap > 0.0 {
-                                vel += n * gap;
                             }
                         }
                         bodies[i].pos = l(pos);

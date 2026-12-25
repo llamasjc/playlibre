@@ -5,6 +5,10 @@
 use playlibre_instance::{ClassKind, Property, PropertyValue};
 use playlibre_script::ScriptRuntime;
 
+mod common;
+
+use common::printed;
+
 /// Runs `src` after a few helpers, then a few frames.
 fn run(src: &str) -> ScriptRuntime {
     let rt = ScriptRuntime::new_with_tree(Default::default()).expect("runtime starts");
@@ -23,10 +27,6 @@ fn run(src: &str) -> ScriptRuntime {
         assert!(errors.is_empty(), "{errors:?}");
     }
     rt
-}
-
-fn printed(rt: &ScriptRuntime) -> Vec<String> {
-    rt.take_output().into_iter().map(|l| l.text).collect()
 }
 
 #[test]

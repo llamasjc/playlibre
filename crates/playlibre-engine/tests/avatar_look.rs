@@ -12,6 +12,10 @@ use playlibre_engine::character::{Character, Hat, Look, Pose};
 use playlibre_engine::view::{CameraRig, EnginePlugin, EngineState, RenderPlugin};
 use playlibre_instance::{ClassKind, Color3, InstanceTree, Property, PropertyValue};
 
+mod common;
+
+use common::dress;
+
 fn save(path: &std::path::Path, w: u32, h: u32, pixels: Vec<u8>) {
     let image = Image::new(
         Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -90,20 +94,6 @@ fn graphic(path: &std::path::Path) {
         }
     }
     save(path, w, h, px);
-}
-
-fn dress(tree: &mut InstanceTree, c: &Character) {
-    for (class, key, file) in
-        [(ClassKind::Shirt, "ShirtTemplate", "shirt.png"), (ClassKind::Pants, "PantsTemplate", "pants.png")]
-    {
-        let id = tree.create(class, "Clothes").unwrap();
-        tree.set_parent(id, Some(c.model)).unwrap();
-        tree.set_extra(id, key, Some(PropertyValue::String(file.into()))).unwrap();
-    }
-    let tshirt = tree.create(ClassKind::Other, "Shirt Graphic").unwrap();
-    tree.set(tshirt, Property::OtherClass, PropertyValue::String("ShirtGraphic".into())).unwrap();
-    tree.set_parent(tshirt, Some(c.model)).unwrap();
-    tree.set_extra(tshirt, "Graphic", Some(PropertyValue::String("sun.png".into()))).unwrap();
 }
 
 #[derive(Resource)]

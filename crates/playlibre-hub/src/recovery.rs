@@ -18,6 +18,7 @@ use sha2::Digest;
 use super::limits::{Caller, Limit, Limits, too_many};
 use super::password::{PasswordSet, password_message};
 use super::{Db, Mail, now, verify};
+use crate::failure::{Failure, bad, internal, on_time};
 
 /// How many recovery codes a player gets at a time.
 pub const RECOVERY_CODES: usize = 10;
@@ -27,12 +28,6 @@ pub const SIGNED_OUT: &str = "this device was signed out";
 
 const RESET_LASTS_SECS: i64 = 30 * 60;
 const RESET_TRIES: i64 = 5;
-
-type Failure = (StatusCode, String);
-
-fn internal(e: rusqlite::Error) -> Failure {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-}
 
 // The prefix keeps the project's old name: recovery codes are kept as these
 // hashes, and a new prefix would make every one of them stop working.
@@ -164,7 +159,7 @@ pub(crate) async fn new_codes(
         .optional()
         .map_err(internal)?;
     if on.is_none() {
-        return Err((StatusCode::BAD_REQUEST, "turn on two-step sign-in first".into()));
+        return Err(bad("turn on two-step sign-in first"));
     }
     Ok(Json(RecoveryCodes { codes: make_recovery_codes(&db, &ask.player_id)? }))
 }
@@ -520,9 +515,7 @@ pub(crate) async fn sign_out_everywhere(
     if !verify(&out.player_id, &message, &out.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    if (out.time - crate::social::now_ms()).abs() > 10 * 60 * 1000 {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
+    on_time(out.time)?;
     let mut db = db.lock().unwrap();
     let login: Option<(String, String)> = db
         .query_row(
@@ -534,7 +527,7 @@ pub(crate) async fn sign_out_everywhere(
         .optional()
         .map_err(internal)?;
     let Some((login_id, name)) = login else {
-        return Err((StatusCode::BAD_REQUEST, "set a password first".into()));
+        return Err(bad("set a password first"));
     };
     if limits.too_many_wrong(&name, &caller.0) {
         return Err((StatusCode::TOO_MANY_REQUESTS, "too many wrong passwords; wait 15 minutes".into()));
@@ -575,7 +568,7 @@ pub(crate) async fn ask_reset(
         return Err(too_many("emails"));
     }
     if !mail.sends() {
-        return Err((StatusCode::BAD_REQUEST, "this Hub can't send mail".into()));
+        return Err(bad("this Hub can't send mail"));
     }
     let (to, code) = {
         let db = db.lock().unwrap();
@@ -623,7 +616,7 @@ pub(crate) async fn ask_reset(
     );
     tokio::task::spawn_blocking(move || mail.send_letter(&to, &code, &subject, &body))
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(internal)?
         .map_err(|e| (StatusCode::BAD_GATEWAY, format!("could not send the mail: {e}")))?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -661,15 +654,15 @@ pub(crate) async fn finish_reset(
         .optional()
         .map_err(internal)?;
     let Some((old, code, until, tries)) = found else {
-        return Err((StatusCode::BAD_REQUEST, "ask for a reset code first".into()));
+        return Err(bad("ask for a reset code first"));
     };
     if until < now() || tries >= RESET_TRIES {
-        return Err((StatusCode::BAD_REQUEST, "that code has run out; ask for a new one".into()));
+        return Err(bad("that code has run out; ask for a new one"));
     }
     if hash(&db, "reset", reset.code.trim()) != code {
         db.execute("UPDATE resets SET tries = tries + 1 WHERE player_id = ?1", params![old])
             .map_err(internal)?;
-        return Err((StatusCode::BAD_REQUEST, "that's not the code we sent".into()));
+        return Err(bad("that's not the code we sent"));
     }
     if crate::owner::is_banned(&db, &old) {
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));

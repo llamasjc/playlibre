@@ -4,49 +4,17 @@
 //! or a moderator says so.
 
 use playlibre_hub::{
-    AccountUpdate, Change, DataChange, DataTrade, DownloadProof, HOST_TERMS_VERSION, Heartbeat,
-    HostKeyChange, HostKind, HubClient, ManageGame, ModAction, ModChange, Publish, Report, account_message,
-    add_owner, code_for, data_message, host_key_message, host_message, link_code, manage_message,
-    moderate_message, moderation_message, new_secret, open_db, player_id_of, publish_message,
-    report_message_on, server_link_message, sign, start,
+    Change, DataChange, DataTrade, DownloadProof, HOST_TERMS_VERSION, Heartbeat, HostKeyChange, HostKind,
+    HubClient, ManageGame, ModAction, ModChange, Publish, Report, add_owner, code_for, data_message,
+    host_key_message, host_message, link_code, manage_message, moderate_message, moderation_message,
+    new_secret, open_db, player_id_of, publish_message, report_message_on, server_link_message, sign, start,
 };
 
-struct Player {
-    key: [u8; 32],
-    id: String,
-    clock: std::cell::Cell<i64>,
-}
+mod common;
+
+use common::Player;
 
 impl Player {
-    fn new(seed: u8) -> Self {
-        let key = [seed; 32];
-        let clock = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
-        Self { key, id: player_id_of(&key), clock: std::cell::Cell::new(clock as i64) }
-    }
-
-    fn tick(&self) -> i64 {
-        self.clock.set(self.clock.get() + 1);
-        self.clock.get()
-    }
-
-    fn claim(&self, hub: &HubClient, name: &str) {
-        let time = self.tick() / 1000;
-        let look = serde_json::json!({});
-        hub.update_account(&AccountUpdate {
-            player_id: self.id.clone(),
-            name: name.into(),
-            about: String::new(),
-            look: look.clone(),
-            time,
-            signature: sign(&self.key, &account_message(&self.id, name, "", &look, time)),
-            work: Some(playlibre_hub::account_work(&self.id, name)),
-            email: None,
-            under_13: false,
-            terms: playlibre_hub::TERMS_VERSION,
-        })
-        .unwrap();
-    }
-
     fn manage(&self, hub: &HubClient, game_id: &str, change: Change) -> Result<(), String> {
         let time = self.tick();
         let signature = sign(&self.key, &manage_message(&self.id, game_id, time, &change));

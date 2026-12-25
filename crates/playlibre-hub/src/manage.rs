@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::social::now_ms;
+use crate::failure::{Failure, bad, internal, on_time};
 use crate::{
     Db, GAME_COLUMNS, GAMES, GameInfo, analytics, clip, clip_to, creator_message, game_row, now, verify,
 };
@@ -12,8 +12,6 @@ use crate::{
 pub const KEEP_VERSIONS: i64 = 10;
 
 pub const MOST_PLAYERS: u32 = 100;
-
-const SIGNED_SLACK_MS: i64 = 10 * 60 * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Version {
@@ -183,20 +181,7 @@ pub(crate) fn most_players(db: &Connection, game_id: Option<&str>, asked: u32) -
     }
 }
 
-type Failed = (StatusCode, String);
-
-fn internal(e: rusqlite::Error) -> Failed {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-}
-
-fn fresh(time: i64) -> Result<(), Failed> {
-    if (time - now_ms()).abs() > SIGNED_SLACK_MS {
-        return Err((StatusCode::BAD_REQUEST, "this computer's clock is too far off".into()));
-    }
-    Ok(())
-}
-
-pub(crate) fn owned(db: &Connection, game_id: &str, player_id: &str) -> Result<(), Failed> {
+pub(crate) fn owned(db: &Connection, game_id: &str, player_id: &str) -> Result<(), Failure> {
     let author: Option<Option<String>> = db
         .query_row("SELECT author_id FROM games WHERE game_id = ?1", params![game_id], |r| r.get(0))
         .optional()
@@ -220,11 +205,11 @@ pub(crate) async fn my_games(
     State(db): State<Db>,
     UrlPath(id): UrlPath<String>,
     Query(query): Query<Signed>,
-) -> Result<Json<Vec<GameInfo>>, Failed> {
+) -> Result<Json<Vec<GameInfo>>, Failure> {
     if !verify(&id, &creator_message(&id, query.time), &query.signature) {
         return Err((StatusCode::FORBIDDEN, "only you can see your games".into()));
     }
-    fresh(query.time)?;
+    on_time(query.time)?;
     let db = db.lock().unwrap();
     let now = now();
     let mut statement = db
@@ -247,12 +232,12 @@ pub(crate) async fn versions(
     State(db): State<Db>,
     UrlPath(game_id): UrlPath<String>,
     Query(query): Query<Signed>,
-) -> Result<Json<Vec<Version>>, Failed> {
+) -> Result<Json<Vec<Version>>, Failure> {
     let player_id = query.player_id.unwrap_or_default();
     if !verify(&player_id, &creator_message(&player_id, query.time), &query.signature) {
         return Err((StatusCode::FORBIDDEN, "only its creator can see a game's versions".into()));
     }
-    fresh(query.time)?;
+    on_time(query.time)?;
     let db = db.lock().unwrap();
     owned(&db, &game_id, &player_id)?;
     let now = now();
@@ -281,7 +266,7 @@ pub(crate) async fn manage(
     State(db): State<Db>,
     UrlPath(game_id): UrlPath<String>,
     Json(ask): Json<ManageGame>,
-) -> Result<StatusCode, Failed> {
+) -> Result<StatusCode, Failure> {
     if !verify(
         &ask.player_id,
         &manage_message(&ask.player_id, &game_id, ask.time, &ask.change),
@@ -289,13 +274,13 @@ pub(crate) async fn manage(
     ) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match".into()));
     }
-    fresh(ask.time)?;
+    on_time(ask.time)?;
     let db = db.lock().unwrap();
     owned(&db, &game_id, &ask.player_id)?;
     match ask.change {
         Change::Settings { title, description, private, max_players, offline } => {
             if title.trim().is_empty() {
-                return Err((StatusCode::BAD_REQUEST, "a published game needs a title".into()));
+                return Err(bad("a published game needs a title"));
             }
             db.execute(
                 "UPDATE games SET title = ?2, description = ?3, private = ?4, max_players = ?5, offline = ?6
@@ -349,8 +334,7 @@ pub(crate) async fn manage(
             let genre = if genre.trim().is_empty() {
                 ""
             } else {
-                crate::charts::genre_named(&genre)
-                    .ok_or((StatusCode::BAD_REQUEST, "pick one of the genres on the list".to_owned()))?
+                crate::charts::genre_named(&genre).ok_or(bad("pick one of the genres on the list"))?
             };
             let mut kept: Vec<String> = Vec::new();
             for tag in &tags {
@@ -361,14 +345,14 @@ pub(crate) async fn manage(
                     ));
                 };
                 if crate::filter::clean(&tag).as_deref() != Some(tag.as_str()) {
-                    return Err((StatusCode::BAD_REQUEST, "pick friendlier tags".into()));
+                    return Err(bad("pick friendlier tags"));
                 }
                 if !kept.contains(&tag) {
                     kept.push(tag);
                 }
             }
             if kept.len() > MAX_TAGS {
-                return Err((StatusCode::BAD_REQUEST, format!("a game can have up to {MAX_TAGS} tags")));
+                return Err(bad(format!("a game can have up to {MAX_TAGS} tags")));
             }
             db.execute(
                 "UPDATE games SET genre = ?2, tags = ?3 WHERE game_id = ?1",

@@ -9,6 +9,7 @@ use sha2::Digest;
 
 use super::{Db, now, verify};
 use crate::email::{Mail, tidy, valid_email};
+use crate::failure::{Failure, bad, internal, on_time};
 pub const CONSENT_AGE: u32 = 13;
 pub const CONSENT_LASTS_SECS: i64 = 7 * 24 * 60 * 60;
 const RESEND_AFTER_SECS: i64 = 60;
@@ -181,16 +182,6 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
     .map_err(|e| format!("could not set up the Hub database: {e}"))
 }
 
-type Failure = (StatusCode, String);
-
-fn internal(e: rusqlite::Error) -> Failure {
-    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-}
-
-fn bad(why: &str) -> Failure {
-    (StatusCode::BAD_REQUEST, why.to_owned())
-}
-
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -249,13 +240,6 @@ fn hash(db: &Connection, player_id: &str, kind: &str, secret: &str) -> String {
         &data_encoding::HEXLOWER
             .encode(&sha2::Sha256::digest(format!("libroxel {kind}\n{player_id}\n{secret}"))),
     )
-}
-
-fn fresh(time: i64) -> Result<(), Failure> {
-    if (time - crate::social::now_ms()).abs() > 10 * 60 * 1000 {
-        return Err(bad("this computer's clock is too far off"));
-    }
-    Ok(())
 }
 
 struct Row {
@@ -421,12 +405,6 @@ pub fn playtime_up(db: &Connection, player_id: &str) -> Option<String> {
     (played >= i64::from(most) * 60).then(|| format!("you've played your {most} minutes for today"))
 }
 
-fn account_name(db: &Connection, player_id: &str) -> Result<Option<String>, Failure> {
-    db.query_row("SELECT name FROM accounts WHERE player_id = ?1", params![player_id], |r| r.get(0))
-        .optional()
-        .map_err(internal)
-}
-
 type Letter = (String, String, String);
 
 async fn post(mail: Arc<Mail>, letter: Option<Letter>) -> Result<(), Failure> {
@@ -440,7 +418,7 @@ async fn post(mail: Arc<Mail>, letter: Option<Letter>) -> Result<(), Failure> {
     );
     tokio::task::spawn_blocking(move || mail.send_letter(&to, &code, &subject, &body))
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(internal)?
         .map_err(|e| (StatusCode::BAD_GATEWAY, format!("could not send the mail: {e}")))
 }
 
@@ -476,7 +454,7 @@ pub(crate) async fn set_birthday(
     if !verify(&b.player_id, &birthday_message(&b), &b.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    fresh(b.time)?;
+    on_time(b.time)?;
     let born = parse_date(&b.born).ok_or_else(|| bad("that isn't a date"))?;
     if !(-14 * 60..=14 * 60).contains(&b.utc_offset_mins) {
         return Err(bad("that time zone is off"));
@@ -492,7 +470,7 @@ pub(crate) async fn set_birthday(
     }
     let letter = {
         let db = db.lock().unwrap();
-        let Some(name) = account_name(&db, &b.player_id)? else {
+        let Some(name) = crate::social::account_name(&db, &b.player_id)? else {
             return Err((StatusCode::NOT_FOUND, "make the account first".into()));
         };
         if row(&db, &b.player_id)?.is_some() {
@@ -531,14 +509,14 @@ pub(crate) async fn ask_parent(
     ) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    fresh(ask.time)?;
+    on_time(ask.time)?;
     let email = tidy(&ask.parent_email);
     if !valid_email(&email) {
         return Err(bad("that parent email doesn't look right"));
     }
     let letter = {
         let db = db.lock().unwrap();
-        let name = account_name(&db, &ask.player_id)?
+        let name = crate::social::account_name(&db, &ask.player_id)?
             .ok_or((StatusCode::NOT_FOUND, "make the account first".into()))?;
         let Some(row) = row(&db, &ask.player_id)? else { return Err(bad("give your birthday first")) };
         if row.consent {
@@ -589,7 +567,7 @@ pub(crate) async fn consent(
     if !verify(&c.player_id, &consent_message(&c), &c.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    fresh(c.time)?;
+    on_time(c.time)?;
     if !pin_ok(&c.pin) {
         return Err(bad("a PIN is 4 digits"));
     }
@@ -621,7 +599,7 @@ pub(crate) async fn change(
     if !verify(&c.player_id, &family_message(&c), &c.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    fresh(c.time)?;
+    on_time(c.time)?;
     if c.new_pin.as_deref().is_some_and(|p| !pin_ok(p)) {
         return Err(bad("a PIN is 4 digits"));
     }
@@ -684,7 +662,7 @@ pub(crate) async fn family(
     if !verify(&id, &family_read_message(&id, signed.time), &signed.signature) {
         return Err((StatusCode::FORBIDDEN, "only you can see this".into()));
     }
-    fresh(signed.time)?;
+    on_time(signed.time)?;
     let db = db.lock().unwrap();
     Ok(Json(view(&db, &mail, &id)?))
 }

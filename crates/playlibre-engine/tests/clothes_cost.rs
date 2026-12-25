@@ -19,104 +19,12 @@ use playlibre_instance::{
     CFrame, ClassKind, InstanceId, InstanceTree, Property, PropertyValue, Rotation, skin,
 };
 
-fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-}
+mod common;
+
+use common::{env, tail_mesh};
 
 fn v(x: f32, y: f32, z: f32) -> PropertyValue {
     PropertyValue::Vec3(playlibre_instance::Vec3::new(x, y, z))
-}
-
-fn tail_mesh() -> Vec<u8> {
-    use rbx_mesh::mesh::*;
-    let (rings, sides) = (8u32, 8u32);
-    let mut vertices = Vec::new();
-    let mut envelopes = Vec::new();
-    for r in 0..=rings {
-        let y = 4.0 * r as f32 / rings as f32;
-        let tip = ((y - 1.5) / 1.0).clamp(0.0, 1.0);
-        for s in 0..sides {
-            let a = std::f32::consts::TAU * s as f32 / sides as f32;
-            let (x, z) = (a.cos() * 0.5, a.sin() * 0.5);
-            vertices.push(Vertex2 {
-                pos: [x, y, z],
-                norm: [a.cos(), 0.0, a.sin()],
-                tex: [s as f32 / sides as f32, y / 4.0],
-                tangent: [0; 4],
-                color: [255; 4],
-            });
-            let w = (tip * 255.0).round() as u8;
-            envelopes.push(Envelope4 { bones: [0, 1, 0, 0], weights: [255 - w, w, 0, 0] });
-        }
-    }
-    let mut faces = Vec::new();
-    for r in 0..rings {
-        for s in 0..sides {
-            let at = |r: u32, s: u32| VertexId2(r * sides + s % sides);
-            let (a, b, c, d) = (at(r, s), at(r, s + 1), at(r + 1, s), at(r + 1, s + 1));
-            faces.push(Face2([at(r, s), at(r + 1, s), at(r, s + 1)]));
-            faces.push(Face2([b, c, d]));
-            let _ = a;
-        }
-    }
-    let cframe = |y: f32| CFrame4 {
-        r00: 1.0,
-        r01: 0.0,
-        r02: 0.0,
-        r10: 0.0,
-        r11: 1.0,
-        r12: 0.0,
-        r20: 0.0,
-        r21: 0.0,
-        r22: 1.0,
-        x: 0.0,
-        y,
-        z: 0.0,
-    };
-    let names = b"Root\0Tip\0".to_vec();
-    let bones = vec![
-        Bone4 {
-            bone_name_pos: 0,
-            parent: BoneId4::new(None),
-            lod_parent: BoneId4::new(None),
-            cull_distance: 0.0,
-            cframe: cframe(0.0),
-        },
-        Bone4 {
-            bone_name_pos: 5,
-            parent: BoneId4::new(Some(0)),
-            lod_parent: BoneId4::new(None),
-            cull_distance: 0.0,
-            cframe: cframe(2.0),
-        },
-    ];
-    let mut list: [BoneId4; 26] = std::array::from_fn(|_| BoneId4::new(None));
-    list[0] = BoneId4::new(Some(0));
-    list[1] = BoneId4::new(Some(1));
-    let subsets = vec![Subset4 {
-        faces_offset: 0,
-        faces_len: faces.len() as u32,
-        vertices_offset: 0,
-        vertices_len: vertices.len() as u32,
-        bone_count: 2,
-        bones: list,
-    }];
-    let mesh = Mesh4 {
-        revision: Revision4::Version400,
-        lod_type: LodType4::None,
-        lod_hq_count: 0,
-        _padding: 0,
-        vertices,
-        envelopes,
-        faces,
-        lods: vec![],
-        bones,
-        bone_names: names,
-        subsets,
-    };
-    let mut out = std::io::Cursor::new(Vec::new());
-    binrw::BinWrite::write(&mesh, &mut out).unwrap();
-    out.into_inner()
 }
 
 fn template(path: &std::path::Path, pants: bool) {

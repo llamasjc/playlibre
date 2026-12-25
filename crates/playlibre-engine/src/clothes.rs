@@ -40,10 +40,7 @@ impl Layer {
             Layer::Shirt => "ShirtTemplate",
             Layer::TShirt => "Graphic",
         };
-        match tree.get_extra(id, key) {
-            Ok(Some(PropertyValue::String(s))) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-            _ => None,
-        }
+        tree.extra_text(id, key).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
     }
 
     /// The colour the picture is tinted (`Color3`, white unless set).

@@ -5,19 +5,9 @@
 use playlibre_instance::{ClassKind, KeyCode};
 use playlibre_script::{ScriptRuntime, UserInput};
 
-fn runtime() -> ScriptRuntime {
-    ScriptRuntime::new_with_tree(Default::default()).expect("runtime starts")
-}
+mod common;
 
-fn run(rt: &ScriptRuntime, src: &str) {
-    if let Err(err) = rt.run("test", src) {
-        panic!("script failed: {err}");
-    }
-}
-
-fn printed(rt: &ScriptRuntime) -> Vec<String> {
-    rt.take_output().into_iter().map(|l| l.text).collect()
-}
+use common::{printed, run, runtime};
 
 /// Runs `seconds` of frames, handing the tree's changes to scripts after each.
 fn play(rt: &ScriptRuntime, seconds: f64) {

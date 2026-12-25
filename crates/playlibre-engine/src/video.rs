@@ -348,21 +348,15 @@ pub fn video_frames(tree: &InstanceTree) -> Vec<InstanceId> {
 }
 
 pub fn text(tree: &InstanceTree, id: InstanceId, key: &str) -> String {
-    match tree.get_extra(id, key) {
-        Ok(Some(PropertyValue::String(s))) => s,
-        _ => String::new(),
-    }
+    tree.extra_text(id, key).unwrap_or_default().to_owned()
 }
 
 pub fn flag(tree: &InstanceTree, id: InstanceId, key: &str) -> bool {
-    matches!(tree.get_extra(id, key), Ok(Some(PropertyValue::Bool(true))))
+    tree.extra_bool(id, key) == Some(true)
 }
 
 pub fn number(tree: &InstanceTree, id: InstanceId, key: &str) -> Option<f64> {
-    match tree.get_extra(id, key) {
-        Ok(Some(PropertyValue::Number(n))) if n.is_finite() => Some(n),
-        _ => None,
-    }
+    tree.extra_finite(id, key)
 }
 
 pub fn time_position(tree: &InstanceTree, id: InstanceId) -> f64 {

@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::kept::{Rare, SharedRare, Values};
-use crate::{ClassKind, Color3, EnumValue, Property, PropertyValue, Vec3};
+use crate::{CFrame, ClassKind, Color3, EnumValue, PartShape, Property, PropertyValue, Rotation, Vec3};
 
 /// A generational handle to an instance.
 ///
@@ -1530,6 +1530,35 @@ impl InstanceTree {
         Ok(self.data(id)?.rare().extras.get(name).cloned())
     }
 
+    /// A kept property that is on or off.
+    pub fn extra_bool(&self, id: InstanceId, name: &str) -> Option<bool> {
+        match self.data(id).ok()?.rare().extras.get(name)? {
+            PropertyValue::Bool(on) => Some(*on),
+            _ => None,
+        }
+    }
+
+    /// A kept property that is a number, which may be infinite or NaN.
+    pub fn extra_number(&self, id: InstanceId, name: &str) -> Option<f64> {
+        match self.data(id).ok()?.rare().extras.get(name)? {
+            PropertyValue::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// [`extra_number`](Self::extra_number), unless it is infinite or NaN.
+    pub fn extra_finite(&self, id: InstanceId, name: &str) -> Option<f64> {
+        self.extra_number(id, name).filter(|n| n.is_finite())
+    }
+
+    /// A kept property that is text, borrowed.
+    pub fn extra_text(&self, id: InstanceId, name: &str) -> Option<&str> {
+        match self.data(id).ok()?.rare().extras.get(name)? {
+            PropertyValue::String(text) => Some(text),
+            _ => None,
+        }
+    }
+
     /// Keeps a property playlibre has no setting for, such as a dialog's
     /// prompt, by its script name; `None` forgets it. Enumeration items and
     /// brick colours are kept as their numbers.
@@ -1734,6 +1763,27 @@ impl InstanceTree {
         }
     }
 
+    /// Which way a part (or an attachment, in its part) is turned.
+    #[inline]
+    pub fn turn(&self, id: InstanceId) -> Rotation {
+        Rotation::from_orientation(self.get_vec3(id, Property::Orientation).unwrap_or_default())
+    }
+
+    /// Where a part (or an attachment, in its part) is and which way it is turned.
+    #[inline]
+    pub fn part_cframe(&self, id: InstanceId) -> Option<CFrame> {
+        Some(CFrame::new(self.get_vec3(id, Property::Position)?, self.turn(id)))
+    }
+
+    /// A part's shape: a block, unless it says otherwise.
+    #[inline]
+    pub fn part_shape(&self, id: InstanceId) -> PartShape {
+        match self.get_enum(id, Property::Shape) {
+            Some(EnumValue::Shape(shape)) => shape,
+            _ => PartShape::Block,
+        }
+    }
+
     /// [`revision`](Self::revision), [`still_revision`](Self::still_revision)
     /// and [`pose`](Self::pose) with one look at the instance.
     #[inline]
@@ -1882,7 +1932,7 @@ impl InstanceTree {
     /// Whether `id` is copied by [`Self::clone_subtree`] (a script can set
     /// `Archivable` off).
     pub fn archivable(&self, id: InstanceId) -> bool {
-        !matches!(self.get_extra(id, "Archivable"), Ok(Some(PropertyValue::Bool(false))))
+        self.extra_bool(id, "Archivable") != Some(false)
     }
 
     fn clone_inner(
@@ -2196,14 +2246,6 @@ impl InstanceTree {
         if !self.logged(2, id, base, at) {
             self.arranged.push(id);
         }
-    }
-
-    /// The parts of the workspace that might be along a ray (see
-    /// [`PartIndex::along_ray`](crate::geometry::PartIndex::along_ray)).
-    pub fn parts_along_ray(&self, origin: Vec3, dir: Vec3, reach: f32) -> Vec<InstanceId> {
-        let mut index = self.part_index.borrow_mut();
-        index.refresh(self);
-        index.along_ray(origin, dir, reach)
     }
 
     pub fn with_part_index<R>(&self, f: impl FnOnce(&crate::geometry::PartIndex) -> R) -> R {

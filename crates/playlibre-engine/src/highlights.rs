@@ -342,7 +342,7 @@ fn sync_highlights(
                 .filter(|(_, _, skinned)| !skinned)
                 .map(|(mesh, transform, _)| (mesh.0.clone(), *transform));
             let Some((mesh, transform)) = own.or_else(|| {
-                let shape = crate::view::part_shape(&tree, part);
+                let shape = tree.part_shape(part);
                 let size = crate::view::drawn_size(&tree, part, tree.get_vec3(part, Property::Size)?);
                 let transform = crate::view::part_transform(
                     tree.get_vec3(part, Property::Position)?,

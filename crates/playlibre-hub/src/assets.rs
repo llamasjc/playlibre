@@ -10,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::failure::{Failure, bad, internal};
 use crate::limits::{Caller, Limit, Limits, too_many};
 use crate::{Db, HubClient, now};
 
@@ -75,9 +76,9 @@ pub(crate) async fn put_asset(
     Extension(caller): Extension<Caller>,
     UrlPath(hash): UrlPath<String>,
     body: Bytes,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, Failure> {
     if !valid_hash(&hash) || asset_hash(&body) != hash {
-        return Err((StatusCode::BAD_REQUEST, "the file does not match its hash".into()));
+        return Err(bad("the file does not match its hash"));
     }
     if body.len() > MAX_ASSET {
         return Err((StatusCode::PAYLOAD_TOO_LARGE, "that file is too big".into()));
@@ -100,7 +101,7 @@ pub(crate) async fn put_asset(
         "INSERT OR IGNORE INTO assets (hash, data, created) VALUES (?1, ?2, ?3)",
         params![hash, body.as_ref(), now()],
     )
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(internal)?;
     Ok(StatusCode::CREATED)
 }
 
@@ -117,7 +118,7 @@ pub(crate) async fn get_asset(
     State(limits): State<Arc<Limits>>,
     Extension(caller): Extension<Caller>,
     UrlPath(hash): UrlPath<String>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
+) -> Result<impl IntoResponse, Failure> {
     if !valid_hash(&hash) {
         return Err((StatusCode::NOT_FOUND, String::new()));
     }

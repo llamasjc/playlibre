@@ -1212,9 +1212,6 @@ pub(crate) struct Hosting {
     who: Option<GuestLookup>,
     /// See [`PlaySession::set_user_id_lookup`].
     user_ids: Option<UserIdLookup>,
-    /// Whether computers on the network may join by address while there is
-    /// a tunnel (see [`PlaySession::allow_network_joins`]).
-    network_joins: bool,
     /// How long a joined computer may say nothing before it is let go.
     silence: Duration,
     log_access: Option<LogAccess>,
@@ -4182,7 +4179,6 @@ impl PlaySession {
             banned: Vec::new(),
             who: None,
             user_ids: None,
-            network_joins: true,
             silence: SILENCE_LIMIT,
             log_access: None,
             recent_log: VecDeque::new(),
@@ -4675,12 +4671,10 @@ impl PlaySession {
     /// game are then kept out by who they are, not by the name they give.
     ///
     /// From then on only connections from this computer (the tunnel's) are
-    /// taken, so nobody on the network gets in without the join code; see
-    /// [`allow_network_joins`](Self::allow_network_joins).
+    /// taken, so nobody on the network gets in without the join code.
     pub fn set_guest_lookup(&mut self, lookup: GuestLookup) {
         if let Link::Host(host) = &mut self.link {
             host.who = Some(lookup);
-            host.network_joins = false;
         }
     }
 
@@ -4695,15 +4689,6 @@ impl PlaySession {
     pub fn set_log_access(&mut self, access: LogAccess) {
         if let Link::Host(host) = &mut self.link {
             host.log_access = Some(access);
-        }
-    }
-
-    /// Lets computers on the network join by address too, after
-    /// [`set_guest_lookup`](Self::set_guest_lookup). They have no proved id
-    /// and see a safety code instead.
-    pub fn allow_network_joins(&mut self) {
-        if let Link::Host(host) = &mut self.link {
-            host.network_joins = true;
         }
     }
 
@@ -4839,8 +4824,8 @@ impl PlaySession {
             let Ok((stream, from)) = host.listener.accept() else { break };
             keep_little_unsent(&stream);
             // With a tunnel, everyone comes through it (and so has a proved
-            // id and needs the code), unless the host asked otherwise.
-            if host.who.is_some() && !host.network_joins && !from.ip().is_loopback() {
+            // id and needs the code).
+            if host.who.is_some() && !from.ip().is_loopback() {
                 continue;
             }
             // Computers that connect and never say hello are hung up on, and
@@ -4872,7 +4857,7 @@ impl PlaySession {
                     Err(_) => continue,
                 };
                 // With a tunnel only, datagrams come through it too.
-                if host.who.is_some() && !host.network_joins && !from.ip().is_loopback() {
+                if host.who.is_some() && !from.ip().is_loopback() {
                     continue;
                 }
                 let Some(id) = lane::id_of(&buf[..n]) else { continue };

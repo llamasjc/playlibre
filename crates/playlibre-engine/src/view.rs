@@ -169,8 +169,7 @@ pub(crate) fn drawn_size(
         if tree.class(child) != Ok(ClassKind::SpecialMesh) {
             continue;
         }
-        if !matches!(tree.get_extra(child, MESH_TYPE), Ok(Some(PropertyValue::String(kind))) if kind == "Head")
-        {
+        if tree.extra_text(child, MESH_TYPE) != Some("Head") {
             continue;
         }
         let scale = match tree.get_extra(child, MESH_SCALE) {
@@ -258,14 +257,6 @@ pub(crate) fn mesh_look(tree: &InstanceTree, part: InstanceId) -> Option<MeshLoo
 }
 
 pub(crate) use crate::mesh_files::NATURAL;
-
-/// Reads a part's shape, defaulting to a block.
-pub fn part_shape(tree: &InstanceTree, id: InstanceId) -> PartShape {
-    match tree.get_enum(id, Property::Shape) {
-        Some(EnumValue::Shape(shape)) => shape,
-        _ => PartShape::Block,
-    }
-}
 
 /// While playing, a part is drawn out to this many times its biggest side
 /// (and at least `DETAIL_MIN` studs away).
@@ -1258,7 +1249,7 @@ fn sync_parts(
         let mesh_texture =
             PartMeshTexture(tree.get_str(id, Property::MeshTexture).unwrap_or_default().trim().to_owned());
         // A model is stretched over the part's whole box.
-        let mut shape = if mesh_file.0.is_empty() { part_shape(&tree, id) } else { PartShape::Block };
+        let mut shape = if mesh_file.0.is_empty() { tree.part_shape(id) } else { PartShape::Block };
         let drawn = drawn_size(&tree, id, size);
         if drawn != size {
             // A head mesh: drawn as a character's head is.
@@ -5289,7 +5280,7 @@ fn lamp(tree: &InstanceTree, light: InstanceId, part: Option<InstanceId>, class:
     };
     let transform = Transform::from_translation(to_bevy(pos) + rotation * at)
         .looking_to(rotation * normal, rotation * up);
-    let shadows = matches!(tree.get_extra(light, "Shadows"), Ok(Some(PropertyValue::Bool(true))));
+    let shadows = tree.extra_bool(light, "Shadows") == Some(true);
     Some(Lamp { spot, transform, color: Color::srgb(c.r, c.g, c.b), brightness, range, angle, shadows, near })
 }
 
@@ -5785,10 +5776,7 @@ fn shift_step(x: f32) -> u16 {
 /// shows (a picture slid a whole tile looks the same), so a conveyor that
 /// slides its texture a little every frame for hours stays exact.
 pub(crate) fn texture_shift(tree: &InstanceTree, id: InstanceId, per: Vec2) -> Vec2 {
-    let kept = |name| match tree.get_extra(id, name) {
-        Ok(Some(PropertyValue::Number(n))) if n.is_finite() => n,
-        _ => 0.0,
-    };
+    let kept = |name| tree.extra_finite(id, name).unwrap_or(0.0);
     let along = |offset: f64, per: f32| (offset / f64::from(per)).rem_euclid(1.0) as f32;
     Vec2::new(along(kept("OffsetStudsU"), per.x), along(kept("OffsetStudsV"), per.y))
 }

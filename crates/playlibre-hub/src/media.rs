@@ -16,7 +16,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::social::{Failure, fresh, internal};
+use crate::failure::{Failure, bad, internal};
+use crate::social::fresh;
 use crate::{Db, hidden_sql, manage, verify};
 
 /// Slot 0 is the icon; 1 to this are screenshots.
@@ -128,10 +129,6 @@ pub fn redraw(bytes: &[u8], slot: u32) -> Result<(Vec<u8>, &'static str), String
 /// Takes every picture of a game down.
 pub(crate) fn forget(db: &Connection, game_id: &str) {
     let _ = db.execute("DELETE FROM game_media WHERE game_id = ?1", params![game_id]);
-}
-
-fn bad(why: impl Into<String>) -> Failure {
-    (StatusCode::BAD_REQUEST, why.into())
 }
 
 pub(crate) async fn change_media(

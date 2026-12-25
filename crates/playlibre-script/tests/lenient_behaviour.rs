@@ -1,27 +1,8 @@
 //! Members the lenient layer answers with real behaviour.
 
-use playlibre_script::ScriptRuntime;
+mod common;
 
-fn runtime() -> ScriptRuntime {
-    ScriptRuntime::new_with_tree(Default::default()).expect("runtime starts")
-}
-
-fn run(rt: &ScriptRuntime, src: &str) {
-    if let Err(err) = rt.run("test", src) {
-        panic!("script failed: {err}");
-    }
-}
-
-fn printed(rt: &ScriptRuntime) -> Vec<String> {
-    rt.take_output().into_iter().map(|l| l.text).collect()
-}
-
-fn steps(rt: &ScriptRuntime, n: usize) {
-    for _ in 0..n {
-        let errors = rt.step(1.0 / 30.0);
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-}
+use common::{printed, run, runtime, steps};
 
 #[test]
 fn humanoid_states_change_and_fire() {

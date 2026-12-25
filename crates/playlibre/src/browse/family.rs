@@ -3,7 +3,7 @@ use playlibre_hub::{
     Birthday, Chat, Consent, Family, FamilyChange, FamilySettings, HubClient, Messages, ParentEmail,
 };
 
-use super::{Slot, playlibre_hub_now_ms};
+use super::Slot;
 
 const MONTHS: [&str; 12] = [
     "January",
@@ -37,7 +37,7 @@ pub struct FamilyUi {
 }
 
 fn today() -> i64 {
-    playlibre_hub_now_ms() / 1000 / 86_400
+    playlibre_hub::hub_now_ms() / 1000 / 86_400
 }
 
 fn this_year() -> i64 {
@@ -72,7 +72,7 @@ impl FamilyUi {
         let out = self.found.clone();
         std::thread::spawn(move || {
             let result = crate::identity().and_then(|me| {
-                let (id, time) = (me.player_id(), playlibre_hub_now_ms());
+                let (id, time) = (me.player_id(), playlibre_hub::hub_now_ms());
                 client.family(&id, time, &me.sign(&playlibre_hub::family_read_message(&id, time)))
             });
             *out.lock().unwrap() = Some(result);
@@ -261,7 +261,7 @@ impl FamilyUi {
                         player_id: me.player_id(),
                         code,
                         pin,
-                        time: playlibre_hub_now_ms(),
+                        time: playlibre_hub::hub_now_ms(),
                         signature: String::new(),
                     };
                     c.signature = me.sign(&playlibre_hub::consent_message(&c));
@@ -285,7 +285,7 @@ impl FamilyUi {
                 let client = client.clone();
                 self.run(move || {
                     let me = crate::identity()?;
-                    let (id, time) = (me.player_id(), playlibre_hub_now_ms());
+                    let (id, time) = (me.player_id(), playlibre_hub::hub_now_ms());
                     client.ask_parent(&ParentEmail {
                         signature: me.sign(&playlibre_hub::parent_email_message(&id, &email, time)),
                         player_id: id.clone(),
@@ -358,7 +358,7 @@ impl FamilyUi {
                         pin,
                         new_pin,
                         settings: edit,
-                        time: playlibre_hub_now_ms(),
+                        time: playlibre_hub::hub_now_ms(),
                         signature: String::new(),
                     };
                     c.signature = me.sign(&playlibre_hub::family_message(&c));
@@ -406,7 +406,7 @@ pub fn set_birthday(
         born,
         parent_email,
         utc_offset_mins: 0,
-        time: playlibre_hub_now_ms(),
+        time: playlibre_hub::hub_now_ms(),
         signature: String::new(),
     };
     b.signature = me.sign(&playlibre_hub::birthday_message(&b));

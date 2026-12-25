@@ -184,11 +184,6 @@ impl Breaking {
             true
         });
     }
-
-    /// How many pieces are left.
-    pub fn piece_count(&self) -> usize {
-        self.pieces.len()
-    }
 }
 
 fn fade_step(age: f32) -> f32 {

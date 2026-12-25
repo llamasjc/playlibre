@@ -101,6 +101,7 @@ pub use family::{
 };
 mod strict;
 pub use strict::strict_filter;
+mod failure;
 mod filter;
 mod fleet;
 mod follows;
@@ -157,7 +158,7 @@ pub use media::{
 mod messages;
 mod moderate;
 mod old_names;
-pub use cli::{HUB_HELP, cli};
+pub use cli::{Flags, HUB_HELP, cli};
 pub use community::{
     CommunityServer, GameHost, HOST_TERMS_VERSION, HOST_WARNING, HeartbeatAnswer, HostKeyChange,
     HostableGame, Hosting, KeyOwner, LINK_PREFIX, LinkedKey, MAX_GAME_HOSTS, MAX_HOST_KEYS, NEW_HOST,
@@ -209,6 +210,8 @@ pub use tax::{TaxDetails, TaxForm, tax_message};
 mod wallet;
 mod web_play;
 use limits::{Caller, Limit, Limits, too_many};
+
+use crate::failure::{Failure, bad, internal};
 pub use owner::{
     AccountRow, accounts, add_owner, ban, ban_until, hat_makers, owners, remove_owner, rename, set_hat_maker,
     unban,
@@ -1565,11 +1568,16 @@ fn clip_to(text: &str, most: usize) -> String {
     text.trim().chars().take(most).collect()
 }
 
+/// `bytes` random bytes as lower case letters and digits.
+pub(crate) fn random_id(bytes: usize) -> String {
+    let mut random = vec![0u8; bytes];
+    getrandom::fill(&mut random).expect("the system has a random number source");
+    data_encoding::BASE32_NOPAD.encode(&random).to_ascii_lowercase()
+}
+
 /// A short random id for a newly published game.
 fn new_game_id() -> String {
-    let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).expect("the system has a random number source");
-    data_encoding::BASE32_NOPAD.encode(&bytes).to_ascii_lowercase()
+    random_id(8)
 }
 
 const GAME_COLUMNS: &str = concat!(
@@ -1722,7 +1730,7 @@ async fn download(
     Extension(caller): Extension<Caller>,
     UrlPath(id): UrlPath<String>,
     headers: HeaderMap,
-) -> Result<String, (StatusCode, String)> {
+) -> Result<String, Failure> {
     let db = db.lock().unwrap();
     let game: Option<(String, Option<String>)> = db
         .query_row(
@@ -1734,7 +1742,7 @@ async fn download(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(internal)?;
     let (place, author_id) =
         game.ok_or((StatusCode::NOT_FOUND, "there is no published game with that id".to_owned()))?;
     let signer = download_signer(&headers, &id);
@@ -1780,30 +1788,29 @@ async fn publish(
     State(limits): State<Arc<Limits>>,
     Extension(caller): Extension<Caller>,
     Json(game): Json<Publish>,
-) -> Result<Json<Published>, (StatusCode, String)> {
+) -> Result<Json<Published>, Failure> {
     if !limits.take(Limit::Share, &caller.0) {
         return Err(too_many("games and items shared"));
     }
-    let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
     if game.secret.len() < 16 {
-        return bad("publishing needs a secret of 16 or more characters");
+        return Err(bad("publishing needs a secret of 16 or more characters"));
     }
     if game.title.trim().is_empty() {
-        return bad("a published game needs a title");
+        return Err(bad("a published game needs a title"));
     }
     if game.place.len() > MAX_PLACE || game.host_place.as_ref().is_some_and(|p| p.len() > MAX_PLACE) {
-        return bad("that game is too big to publish here");
+        return Err(bad("that game is too big to publish here"));
     }
     if game
         .host_place
         .as_ref()
         .is_some_and(|p| serde_json::from_str::<HashMap<String, IgnoredAny>>(p).is_err())
     {
-        return bad("that is not a saved game");
+        return Err(bad("that is not a saved game"));
     }
     // Only saved places: a JSON object, as `.lrx` files are.
     if serde_json::from_str::<HashMap<String, IgnoredAny>>(&game.place).is_err() {
-        return bad("that is not a saved game");
+        return Err(bad("that is not a saved game"));
     }
     let target = game.game_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
     let mut claims = false;
@@ -1826,7 +1833,6 @@ async fn publish(
     let title = clip(&game.title);
     let author = if game.author.trim().is_empty() { "Someone".to_owned() } else { clip(&game.author) };
     let description = clip_to(&game.description, MAX_DESCRIPTION);
-    let internal = |e: rusqlite::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     match target {
         Some(id) => {
             let owner: Option<(String, i64, Option<String>)> = db
@@ -1897,7 +1903,7 @@ fn not_copied(
     game_id: &str,
     owner: &str,
     prints: &std::collections::HashSet<String>,
-) -> Result<(), (StatusCode, String)> {
+) -> Result<(), Failure> {
     match copies::copied_from(db, game_id, owner, prints) {
         Some(title) => {
             eprintln!("{owner} tried to publish a copy of {title}");
@@ -1916,7 +1922,7 @@ async fn update_account(
     State(mail): State<Arc<Mail>>,
     Extension(caller): Extension<Caller>,
     Json(account): Json<AccountUpdate>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, Failure> {
     let outgoing = save_account(&db, &limits, &mail, &caller, &account)?;
     if let Err(e) = email::post(mail, outgoing).await {
         eprintln!("could not mail {}'s code: {e}", account.name);
@@ -1931,18 +1937,17 @@ fn save_account(
     mail: &Mail,
     caller: &Caller,
     account: &AccountUpdate,
-) -> Result<Option<email::Outgoing>, (StatusCode, String)> {
-    let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
+) -> Result<Option<email::Outgoing>, Failure> {
     if !valid_account_name(&account.name) {
-        return bad("a name is 3 to 20 letters, digits or underscores");
+        return Err(bad("a name is 3 to 20 letters, digits or underscores"));
     }
     if account.about.chars().count() > MAX_DESCRIPTION {
-        return bad("that is too much to say about yourself");
+        return Err(bad("that is too much to say about yourself"));
     }
     let about = account.about.clone();
     let look = account.look.to_string();
     if look.len() > MAX_LOOK {
-        return bad("that look is too big");
+        return Err(bad("that look is too big"));
     }
     let message =
         account_message(&account.player_id, &account.name, &account.about, &account.look, account.time);
@@ -1951,7 +1956,7 @@ fn save_account(
     }
     let now = now();
     if (account.time - now).abs() > 24 * 60 * 60 {
-        return bad("this computer's clock is too far off");
+        return Err(bad("this computer's clock is too far off"));
     }
     let db = db.lock().unwrap();
     if crate::owner::is_banned(&db, &account.player_id) {
@@ -1969,7 +1974,6 @@ fn save_account(
     if !wallet::may_wear(&db, &account.player_id, &account.look) {
         return Err((StatusCode::PAYMENT_REQUIRED, "buy that hat in the shop first".into()));
     }
-    let internal = |e: rusqlite::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     let last: Option<(i64, String)> = db
         .query_row(
             "SELECT signed_at, name FROM accounts WHERE player_id = ?1",
@@ -2007,18 +2011,18 @@ fn save_account(
     }
     let email = account.email.as_deref().map(str::trim).filter(|e| !e.is_empty() && !account.under_13);
     if old_name.is_none() && mail.sends() && email.is_none() && !account.under_13 {
-        return bad("a new account needs an email (update PlayLibre if it didn't ask for one)");
+        return Err(bad("a new account needs an email (update PlayLibre if it didn't ask for one)"));
     }
     if let Some(email) = email.filter(|_| old_name.is_none())
         && !valid_email(email)
     {
-        return bad("that doesn't look like an email address");
+        return Err(bad("that doesn't look like an email address"));
     }
     if old_name.is_none() && account.terms < TERMS_VERSION {
-        return bad("a new account needs the Terms agreed to (update PlayLibre if it didn't ask)");
+        return Err(bad("a new account needs the Terms agreed to (update PlayLibre if it didn't ask)"));
     }
     if old_name.is_none() && !security::work_done(&account.player_id, &account.name, account.work) {
-        return bad("a new account needs the bot check worked out (update PlayLibre)");
+        return Err(bad("a new account needs the bot check worked out (update PlayLibre)"));
     }
     if old_name.is_none() && !limits.take(Limit::NewAccount, &caller.0) {
         return Err(too_many("new accounts"));
@@ -2053,21 +2057,20 @@ async fn share_item(
     State(limits): State<Arc<Limits>>,
     Extension(caller): Extension<Caller>,
     Json(item): Json<NewItem>,
-) -> Result<Json<Item>, (StatusCode, String)> {
+) -> Result<Json<Item>, Failure> {
     if !limits.take(Limit::Share, &caller.0) {
         return Err(too_many("games and items shared"));
     }
-    let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
     if !ITEM_KINDS.contains(&item.kind.as_str()) {
-        return bad("the catalog takes hats");
+        return Err(bad("the catalog takes hats"));
     }
     let name = clip(&item.name);
     if name.is_empty() || name != item.name {
-        return bad("an item needs a name, without spaces at the ends");
+        return Err(bad("an item needs a name, without spaces at the ends"));
     }
     let data = item.data.to_string();
     if data.len() > MAX_ITEM || !item.data.get("parts").is_some_and(serde_json::Value::is_array) {
-        return bad("that is not a hat the catalog can take");
+        return Err(bad("that is not a hat the catalog can take"));
     }
     if !verify(
         &item.creator_id,
@@ -2088,7 +2091,7 @@ async fn share_item(
         "INSERT INTO items (item_id, creator_id, name, kind, data, wears, created) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
         params![item_id, item.creator_id, name, item.kind, data, now()],
     )
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(internal)?;
     let creator: Option<String> = db
         .query_row("SELECT name FROM accounts WHERE player_id = ?1", params![item.creator_id], |r| r.get(0))
         .optional()
@@ -2185,10 +2188,7 @@ async fn list_items(State(db): State<Db>, Query(query): Query<CatalogQuery>) -> 
     ))
 }
 
-async fn item_info(
-    State(db): State<Db>,
-    UrlPath(id): UrlPath<String>,
-) -> Result<Json<Item>, (StatusCode, String)> {
+async fn item_info(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> Result<Json<Item>, Failure> {
     let db = db.lock().unwrap();
     items_where(&db, "i.item_id = ?1", params![id], "i.item_id")
         .pop()
@@ -2234,27 +2234,26 @@ async fn report(
     State(limits): State<Arc<Limits>>,
     Extension(caller): Extension<Caller>,
     Json(report): Json<Report>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, Failure> {
     if !limits.take(Limit::Report, &caller.0) {
         return Err(too_many("reports"));
     }
-    let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
     if !["game", "item", "market", "comment", "message", "group", "post", "player", "server", "host", "asset"]
         .contains(&report.kind.as_str())
     {
-        return bad(
+        return Err(bad(
             "only players, servers, games, items, marketplace items, library files, comments, messages, groups and posts can be reported",
-        );
+        ));
     }
     let server_id = report.server_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
     if server_id.is_some_and(|s| s.len() > 200) {
-        return bad("that isn't a server");
+        return Err(bad("that isn't a server"));
     }
     if report.reason.trim().is_empty() || report.reason.chars().count() > 300 {
-        return bad("a report needs a short reason");
+        return Err(bad("a report needs a short reason"));
     }
     if report.evidence.chars().count() > MAX_EVIDENCE {
-        return bad("that's too much to send with a report");
+        return Err(bad("that's too much to send with a report"));
     }
     let message = report_message_on(
         &report.reporter_id,
@@ -2276,7 +2275,7 @@ async fn report(
     if report.kind == "player" || report.kind == "host" {
         target = owner::resolve(&db, &target).map_err(|e| (StatusCode::NOT_FOUND, e))?;
         if target == report.reporter_id {
-            return bad("you can't report yourself");
+            return Err(bad("you can't report yourself"));
         }
     }
     let table = match report.kind.as_str() {
@@ -2302,7 +2301,7 @@ async fn report(
             |r| r.get(0),
         )
         .optional()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(internal)?;
     if exists.is_none() {
         return Err((StatusCode::NOT_FOUND, "there is nothing with that id".into()));
     }
@@ -2331,7 +2330,7 @@ async fn report(
             host_id
         ],
     )
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2612,24 +2611,23 @@ fn server_list(db: &Connection, query: ListQuery) -> Vec<ServerInfo> {
 async fn heartbeat(
     State(db): State<Db>,
     Json(beat): Json<Heartbeat>,
-) -> Result<Json<HeartbeatAnswer>, (StatusCode, String)> {
-    let bad = |why: &str| Err((StatusCode::BAD_REQUEST, why.to_owned()));
+) -> Result<Json<HeartbeatAnswer>, Failure> {
     if beat.server_id.trim().is_empty() || beat.secret.len() < 16 {
-        return bad("a heartbeat needs a server_id and a secret of 16 or more characters");
+        return Err(bad("a heartbeat needs a server_id and a secret of 16 or more characters"));
     }
     if beat.code.trim().is_empty() {
-        return bad("a heartbeat needs a join code");
+        return Err(bad("a heartbeat needs a join code"));
     }
     // One spelling per server, so its secret is checked under the id it is kept by.
     if beat.server_id != clip(&beat.server_id) {
-        return bad("that server_id is too long or has stray spaces");
+        return Err(bad("that server_id is too long or has stray spaces"));
     }
     let db = db.lock().unwrap();
     let now = now();
     let owner: Option<String> = db
         .query_row("SELECT secret FROM servers WHERE server_id = ?1", params![beat.server_id], |r| r.get(0))
         .optional()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(internal)?;
     if owner.is_some_and(|s| s != seal::pepper(&db, &beat.secret)) {
         return Err((StatusCode::FORBIDDEN, "another host owns that server_id".into()));
     }
@@ -2706,7 +2704,7 @@ async fn heartbeat(
             host_id
         ],
     )
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(internal)?;
     db.execute(
         "UPDATE servers SET account_id = ?2, outdated = ?3, unreachable = ?4, score = ?5, ranked = ?6
          WHERE server_id = ?1",
@@ -2719,7 +2717,7 @@ async fn heartbeat(
             checked.ranked
         ],
     )
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    .map_err(internal)?;
     if !fleet::is_fleet(&db, &beat.server_id) {
         community::log_server(
             &db,
@@ -2741,7 +2739,7 @@ async fn play(
     State(db): State<Db>,
     State(fleet): State<Option<Arc<fleet::Fleet>>>,
     Json(request): Json<PlayRequest>,
-) -> Result<Json<PlayAnswer>, (StatusCode, String)> {
+) -> Result<Json<PlayAnswer>, Failure> {
     let db = db.lock().unwrap();
     let who = match (&request.player_id, &request.signature) {
         (Some(id), Some(signature)) if verify(id, &play_message(id, &request.ticket), signature) => {
@@ -4604,9 +4602,7 @@ impl HubClient {
 
 /// A random secret for claiming a server's place on the list.
 pub fn new_secret() -> String {
-    let mut bytes = [0u8; 20];
-    getrandom::fill(&mut bytes).expect("the system has a random number source");
-    data_encoding::BASE32_NOPAD.encode(&bytes).to_ascii_lowercase()
+    random_id(20)
 }
 
 // ---------------------------------------------------------------------------

@@ -1550,43 +1550,6 @@ fn stand_in_parents(lua: &Lua) -> mlua::Result<Table> {
     Ok(t)
 }
 
-/// See [`crate::ScriptRuntime::waiting_report`].
-pub(crate) fn waiting_report(lua: &Lua) -> Vec<crate::WaitingThread> {
-    let host = host(lua);
-    let now = host.clock.get();
-    let traceback: Option<Function> =
-        lua.globals().get::<Table>("debug").ok().and_then(|d| d.get::<Function>("traceback").ok());
-    let mut out: Vec<crate::WaitingThread> = Vec::new();
-    for w in host.waiting.borrow().iter() {
-        let trace = match &w.thread {
-            Waiter::Thread(t) => traceback.as_ref().and_then(|tb| tb.call::<String>((t.clone(),)).ok()),
-            Waiter::Call(_) => None,
-        }
-        .unwrap_or_default();
-        let trace = trace
-            .lines()
-            .map(str::trim)
-            .filter(|l| {
-                !l.is_empty()
-                    && *l != "[C]: in ?"
-                    && !l.starts_with("__mlua")
-                    && !l.starts_with("stack traceback")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let seconds = now - w.since;
-        match out.iter_mut().find(|o| *o.script == *w.script && o.trace == trace) {
-            Some(o) => {
-                o.count += 1;
-                o.seconds = o.seconds.max(seconds);
-            }
-            None => out.push(crate::WaitingThread { script: w.script.to_string(), trace, count: 1, seconds }),
-        }
-    }
-    out.sort_by(|a, b| b.seconds.total_cmp(&a.seconds));
-    out
-}
-
 pub(crate) fn not_a_member(lua: &Lua, id: InstanceId, key: &str) -> mlua::Error {
     let class = class_of(lua, id).map(|c| crate::lenient::api_class(lua, id, c)).unwrap_or_default();
     let host = host(lua);
@@ -3720,10 +3683,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
             let host = host(lua);
             let tree = host.tree.borrow();
             let class = tree.class(id).map_err(tree_err)?;
-            let built_in = match tree.get_extra(id, crate::BUILT_IN_MODULE) {
-                Ok(Some(PropertyValue::String(kind))) => Some(kind),
-                _ => None,
-            };
+            let built_in = tree.extra_text(id, crate::BUILT_IN_MODULE).map(str::to_owned);
             (
                 class,
                 tree.name(id).map_err(tree_err)?.to_owned(),
