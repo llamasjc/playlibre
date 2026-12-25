@@ -1616,7 +1616,7 @@ fn a_scaled_copy_of_the_character_keeps_its_eyes_and_hat_on() {
 }
 
 #[test]
-fn a_built_avatar_is_measured_with_its_hat_on() {
+fn a_built_avatar_is_measured_with_its_hats_off_its_head() {
     let mut tree = world();
     let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
     let id = tree.create(ClassKind::LocalScript, "Ship").unwrap();
@@ -1654,7 +1654,7 @@ fn a_built_avatar_is_measured_with_its_hat_on() {
         session.step(DT, CharacterInput::default());
     }
     let log: Vec<String> = session.take_log().into_iter().map(|l| l.text).collect();
-    assert!(log.iter().any(|l| l == "scale 1.48"), "{log:?}");
+    assert!(log.iter().any(|l| l == "scale 0.66"), "{log:?}");
     assert!(log.iter().any(|l| l.starts_with("hat ") && l[4..].parse::<f32>().unwrap() < 3.0), "{log:?}");
 }
 

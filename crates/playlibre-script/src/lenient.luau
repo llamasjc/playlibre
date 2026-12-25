@@ -2970,7 +2970,7 @@ add(methods, "Players", {
 		local p = player_with_id(id)
 		local copy = L.copy_character(p and p.Character)
 		if copy then
-			return copy
+			return L.loose_hats(copy)
 		end
 		local d = described_from(id)
 		return d and self:CreateHumanoidModelFromDescription(d) or Instance.new("Model")
@@ -2999,7 +2999,7 @@ add(methods, "Players", {
 				end)
 			end
 		end
-		return model
+		return L.loose_hats(model)
 	end,
 	BanAsync = function(_, config)
 		for _, id in ipairs(config and config.UserIds or {}) do
@@ -6017,6 +6017,26 @@ add(getters, "Terrain", {
 })
 
 L.described = setmetatable({}, { __mode = "k" })
+function L.loose_hats(model)
+	local head = model:FindFirstChild("Head")
+	if not head or not head:IsA("BasePart") then
+		return model
+	end
+	local lift = head.CFrame.UpVector * L.HAT_LIFT
+	for _, a in ipairs(model:GetChildren()) do
+		if a:IsA("Accessory") then
+			for _, p in ipairs(a:GetDescendants()) do
+				if p:IsA("BasePart") then
+					p.CFrame = p.CFrame + lift
+				end
+			end
+		end
+	end
+	return model
+end
+
+L.HAT_LIFT = 8.5
+
 function L.copy_character(model)
 	if typeof(model) ~= "Instance" or not model:FindFirstChildOfClass("Humanoid") then
 		return nil
