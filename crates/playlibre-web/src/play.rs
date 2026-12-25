@@ -171,6 +171,8 @@ pub fn play_ui(
     mut touch_input: ResMut<playlibre_engine::devices::VirtualInput>,
     mut screen_touches: ResMut<playlibre_engine::devices::ScreenTouches>,
     captions: Res<playlibre_engine::sounds::Captions>,
+    wheel: Res<bevy::input::mouse::AccumulatedMouseScroll>,
+    motion: Res<bevy::input::mouse::AccumulatedMouseMotion>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
     web.frames += 1;
@@ -605,6 +607,20 @@ pub fn play_ui(
                 session.input_ended(input, on_ui);
             }
         }
+        let notches = match wheel.unit {
+            bevy::input::mouse::MouseScrollUnit::Line => wheel.delta.y,
+            bevy::input::mouse::MouseScrollUnit::Pixel => wheel.delta.y / 100.0,
+        };
+        if notches != 0.0 {
+            session.input_changed(playlibre_script::InputChange::Wheel(notches), on_ui || scrolling.is_some());
+        }
+        let (dx, dy) = (motion.delta.x, motion.delta.y);
+        if motion.delta != Vec2::ZERO {
+            session.input_changed(playlibre_script::InputChange::Movement { dx, dy }, on_ui);
+        }
+        session.set_mouse_delta(dx, dy);
+    } else {
+        session.set_mouse_delta(0.0, 0.0);
     }
 
     // Letting go of a dragged GUI object off the view.
