@@ -3177,8 +3177,8 @@ fn run_handlers(lua: &Lua, host: &Host, handlers: &[Handler], args: &MultiValue)
     let previous_deadline = host.deadline.get();
     let destroyed = destroys();
     let mut spare: Option<Thread> = None;
-    // Each handler's time runs from the end of the one before.
-    let mut clock = Instant::now();
+    // Each handler's time runs from the end of the one before. Unused in browsers.
+    let mut clock = cfg!(not(target_arch = "wasm32")).then(Instant::now);
     let mut renew = clock;
     for Handler { script, owner, func: handler, time, .. } in handlers {
         let next = spare.take().or_else(|| {
@@ -3191,20 +3191,22 @@ fn run_handlers(lua: &Lua, host: &Host, handlers: &[Handler], args: &MultiValue)
                 host.current_owner.set(*owner);
                 // Quick handlers share a deadline: each still gets the whole
                 // limit, less at most 20 ms.
-                if clock >= renew {
-                    let due = clock + RUN_LIMIT;
+                if let Some(now) = clock.filter(|_| clock >= renew) {
+                    let due = now + RUN_LIMIT;
                     let due = previous_deadline.map_or(due, |outer| outer.min(due));
                     host.deadline.set(Some(due));
                     host.watchdog.set_deadline(Some(due));
-                    renew = clock + Duration::from_millis(20);
+                    renew = Some(now + Duration::from_millis(20));
                 }
                 thread.run(handler, args.iter()).map(|yielded| (thread, yielded))
             }
             Err(err) => Err(err),
         };
-        let ended = Instant::now();
-        time.add(ended - clock);
-        clock = ended;
+        if let Some(began) = &mut clock {
+            let ended = Instant::now();
+            time.add(ended - *began);
+            *began = ended;
+        }
         match ran {
             Ok((thread, None)) => spare = Some(thread),
             Ok((thread, Some(yielded))) => park(lua, thread, &yielded, script, *owner),
