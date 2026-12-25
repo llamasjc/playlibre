@@ -8,6 +8,17 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 - **Android:** the app installs over older copies again. Phones with a copy
   from before 0.1.39 said the package appears to be invalid, because newer
   releases had a lower version code.
+- **Game scripts:** UIDragDetectors drag GUI objects (lines, planes,
+  rotation, limits, bounding areas, constraint and drag style functions),
+  and so does the older `Draggable`.
+- **Game scripts:** the mouse's and touches' positions line up with GUI
+  positions. `Mouse.Y`, `InputObject.Position`, `WorldToScreenPoint` and
+  `ScreenPointToRay` were off by the top bar's height, and so was which
+  GUI object a finger's `InputBegan` and `TouchTap` went to.
+- **Game scripts:** `Activated`, `MouseEnter` and `MouseLeave` pass their
+  arguments, `...Content` properties work on more classes, `Stats` counts
+  instances and frame time, `ConfigService` exists, and more new
+  instances start with the documented values.
 - **Multiplayer:** a weak Wi-Fi or phone connection no longer leaves
   players looking at an empty blue sky. A join whose key exchange took
   more than 10 seconds was taken for "a different version of PlayLibre"

@@ -638,7 +638,11 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         m.add_method(name, move |lua, this, point: Value| {
             require_class(lua, this.0, ClassKind::Camera, name)?;
             let point = as_vector3(&point).ok_or_else(|| runtime_err(format!("{name} expects a Vector3")))?;
-            let (screen, visible) = project(lua, this.0, point)?;
+            let (mut screen, visible) = project(lua, this.0, point)?;
+            // Screen points are where GUI objects are: from below the top bar.
+            if name == methods::WORLD_TO_SCREEN_POINT {
+                screen.y -= crate::GUI_INSET;
+            }
             Ok((LuaVector3(screen), visible))
         });
     }

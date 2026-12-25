@@ -1943,17 +1943,6 @@ add(methods, "ScrollingFrame", {
 	ResetScrollVelocity = function() end,
 })
 
-add(methods, "UIDragDetector", {
-	GetReferencePosition = function(self)
-		local p = self.Parent
-		return p and p:IsA("GuiObject") and p.Position or UDim2.new()
-	end,
-	GetReferenceRotation = function(self)
-		local p = self.Parent
-		return p and p:IsA("GuiObject") and p.Rotation or 0
-	end,
-})
-
 plain_signals("GuiButton", { "SecondaryActivated" })
 plain_signals("ProximityPrompt", { "IndicatorShown", "IndicatorHidden" })
 service_signals("ProximityPromptService", { "IndicatorShown", "IndicatorHidden" })
@@ -2306,6 +2295,93 @@ service_methods("Stats", {
 	end,
 	SetHarmonyMemoryTarget = function() end,
 	ResetHarmonyMemoryTarget = function() end,
+	-- (No memory is tracked by category: see MemoryTrackingEnabled.)
+	GetMemoryUsageMbFiltered = function(_, category)
+		return category == "LuaHeap" and collectgarbage("count") / 1024 or 0
+	end,
+	GetMemoryUsageMbAllCategoriesFiltered = function(self)
+		return self:GetMemoryUsageMbAllCategories()
+	end,
+})
+
+-- ConfigService: there is no page to set a game's values on yet, so a
+-- snapshot holds what the server's scripts set to test with.
+local testing = {}
+local function snapshot()
+	local values, changed = table.clone(testing), {}
+	local updated = new_signal()
+	return L.stand_in("ConfigSnapshot", {
+		props = { ClassName = "ConfigSnapshot", Name = "ConfigSnapshot" },
+		getters = {
+			Error = function()
+				return Enum.ConfigSnapshotErrorState.None
+			end,
+			Outdated = function()
+				for k, v in testing do
+					if values[k] ~= v then
+						return true
+					end
+				end
+				for k in values do
+					if testing[k] == nil then
+						return true
+					end
+				end
+				return false
+			end,
+			UpdateAvailable = function()
+				return updated
+			end,
+		},
+		methods = {
+			GetValue = function(_, key)
+				return values[key]
+			end,
+			GetValueChangedSignal = function(_, key)
+				changed[key] = changed[key] or new_signal()
+				return changed[key]
+			end,
+			Refresh = function()
+				local old = values
+				values = table.clone(testing)
+				for key, signal in changed do
+					if old[key] ~= values[key] then
+						signal:Fire()
+					end
+				end
+			end,
+		},
+	})
+end
+SERVICES.ConfigService = {
+	methods = {
+		GetConfigAsync = snapshot,
+		GetConfigForPlayerAsync = snapshot,
+		SetTestingValue = function(_, key, value)
+			testing[key] = value
+		end,
+		ClearTestingValue = function(_, key)
+			testing[key] = nil
+		end,
+	},
+}
+
+for _, class in { "ScreenGui", "BillboardGui", "SurfaceGui" } do
+	add(methods, class, {
+		GetGuiObjectsAtPosition = function(self, x, y)
+			return L.gui_at(self, x, y)
+		end,
+	})
+end
+add(props, "DataStoreGetOptions", { UseCache = true })
+add(props, "GetTextBoundsParams", { Size = 20 })
+add(props, "RayValue", { Value = Ray.new(Vector3.zero, Vector3.zero) })
+add(props, "BubbleChatMessageProperties", {
+	BackgroundColor3 = Color3.fromRGB(250, 250, 250),
+	BackgroundTransparency = 0.1,
+	TailVisible = true,
+	TextColor3 = Color3.fromRGB(57, 59, 61),
+	TextSize = 16,
 })
 
 service_signals("SocialService", { "ShareSheetClosed" })

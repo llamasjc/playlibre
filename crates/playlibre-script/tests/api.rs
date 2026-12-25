@@ -1711,16 +1711,19 @@ fn tapping_a_gui_object_fires_its_touch_tap() {
             .unwrap()
     };
     rt.set_gui_rects(vec![(id, [0.0, 0.0, 100.0, 50.0])]);
-    // A tap on it, then one beside it.
-    rt.touch(1, Began, 10.0, 20.0, true, 0.0);
-    rt.touch(1, Ended, 10.0, 20.0, true, 0.1);
-    rt.touch(2, Began, 300.0, 20.0, false, 1.0);
-    rt.touch(2, Ended, 300.0, 20.0, false, 1.1);
+    // (Touches come from the screen's corner, 58 above where objects start.)
+    // A tap on it, then one beside it and one on the top bar.
+    rt.touch(1, Began, 10.0, 78.0, true, 0.0);
+    rt.touch(1, Ended, 10.0, 78.0, true, 0.1);
+    rt.touch(2, Began, 300.0, 78.0, false, 1.0);
+    rt.touch(2, Ended, 300.0, 78.0, false, 1.1);
+    rt.touch(4, Began, 10.0, 20.0, false, 1.5);
+    rt.touch(4, Ended, 10.0, 20.0, false, 1.6);
     // A long press on it.
-    rt.touch(3, Began, 50.0, 25.0, true, 2.0);
+    rt.touch(3, Began, 50.0, 83.0, true, 2.0);
     rt.touch_tick(2.6);
-    rt.touch(3, Ended, 50.0, 25.0, true, 2.7);
-    assert_eq!(printed(&rt), vec!["tapped 10 20", "held Begin", "held End"]);
+    rt.touch(3, Ended, 50.0, 83.0, true, 2.7);
+    assert_eq!(printed(&rt), vec!["tapped 10 78", "held Begin", "held End"]);
 }
 
 #[test]
@@ -1767,8 +1770,8 @@ fn touching_a_gui_button_fires_its_input_began_with_the_touch() {
     };
     let (back, bomb) = (find("Back"), find("Bomb"));
     rt.set_gui_rects(vec![(back, [0.0, 0.0, 400.0, 400.0]), (bomb, [0.0, 0.0, 100.0, 50.0])]);
-    rt.touch(1, Began, 10.0, 20.0, true, 0.0);
-    rt.touch(1, Ended, 10.0, 20.0, true, 0.1);
+    rt.touch(1, Began, 10.0, 78.0, true, 0.0);
+    rt.touch(1, Ended, 10.0, 78.0, true, 0.1);
     rt.touch(2, Began, 300.0, 300.0, false, 1.0);
     rt.touch(2, Ended, 300.0, 300.0, false, 1.1);
     assert_eq!(

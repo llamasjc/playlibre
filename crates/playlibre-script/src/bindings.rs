@@ -13,8 +13,8 @@ use playlibre_instance::{
 
 use crate::types::{LuaCFrame, LuaUDim2, LuaVector2, as_cframe, as_udim2, as_vector2};
 use mlua::{
-    AnyUserData, Function, Lua, MetaMethod, MultiValue, ObjectLike, RegistryKey, Table, Thread, UserData,
-    UserDataFields, UserDataMethods, Value, Variadic,
+    AnyUserData, Function, IntoLuaMulti, Lua, MetaMethod, MultiValue, ObjectLike, RegistryKey, Table, Thread,
+    UserData, UserDataFields, UserDataMethods, Value, Variadic,
 };
 
 use crate::names::{self, constructors, globals};
@@ -2249,6 +2249,18 @@ impl UserData for LuaInstance {
                     return Ok(());
                 }
                 return Err(not_a_member(lua, id, key));
+            };
+            // A UITableLayout, drawn as a list, is given its padding both ways.
+            let value = match crate::types::as_udim2(&value) {
+                Some(both)
+                    if property == Property::Padding
+                        && matches!(host(lua).tree.borrow().get_extra(id, names::STAND_IN),
+                            Ok(Some(PropertyValue::String(c))) if c == "UITableLayout") =>
+                {
+                    let down = playlibre_instance::UDim::new(both.y_scale, both.y_offset);
+                    Value::UserData(lua.create_userdata(crate::types::LuaUDim(down))?)
+                }
+                _ => value,
             };
             let value = property_from_lua(property, &value).ok_or_else(|| {
                 mlua::Error::runtime(format!(
@@ -4957,7 +4969,8 @@ fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {
 pub(crate) fn mouse_over(lua: &Lua, object: InstanceId, entered: bool) -> Vec<ScriptError> {
     let signal = if entered { SignalKind::MouseEnter(object) } else { SignalKind::MouseLeave(object) };
     crate::styles::gui_state(lua, object, if entered { "Hover" } else { "Idle" });
-    fire(lua, signal, || Ok(MultiValue::new()));
+    let (x, y) = host(lua).mouse_at.get();
+    fire(lua, signal, || (x, y).into_lua_multi(lua));
     take_errors(lua)
 }
 
@@ -5040,7 +5053,9 @@ pub(crate) fn appearance_loaded(lua: &Lua, player: InstanceId, model: InstanceId
 /// Fires a text button's click events.
 pub(crate) fn click_button(lua: &Lua, button: InstanceId) -> Vec<ScriptError> {
     fire(lua, SignalKind::ButtonClicked(button), || Ok(MultiValue::new()));
-    fire(lua, SignalKind::ButtonActivated(button), || Ok(MultiValue::new()));
+    fire(lua, SignalKind::ButtonActivated(button), || {
+        (crate::services::InputObject(crate::UserInput::MouseButton1, false), 0).into_lua_multi(lua)
+    });
     take_errors(lua)
 }
 
