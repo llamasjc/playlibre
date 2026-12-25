@@ -11,6 +11,7 @@ license, and the full texts are included with the files named.
 | rbx-test-files | The Rojo Developers | MIT | `crates/playlibre-rbx/tests/files/LICENSE-rbx-test-files.txt` (tests only) |
 | [rbx_mesh](https://github.com/krakow10/rbx_mesh) | Rhys Lloyd | MIT or Apache-2.0 | `vendor/rbx_mesh/LICENSE-MIT`, `vendor/rbx_mesh/LICENSE-APACHE` |
 | [noble-ed25519, noble-hashes, noble-ciphers](https://github.com/paulmillr) | Paul Miller | MIT | `web/vendor/crypto.js` |
+| [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) | Kazuhiko Arase | MIT | `web/vendor/qr.js` |
 | [Selawik](https://github.com/microsoft/Selawik) | Microsoft Corporation | OFL 1.1 | `crates/playlibre/assets/fonts/Selawik-OFL.txt` |
 | [Atkinson Hyperlegible](https://www.brailleinstitute.org/freefont/) | Braille Institute of America | OFL 1.1 | `crates/playlibre/assets/fonts/AtkinsonHyperlegible-OFL.txt` |
 | [Noto Sans SC](https://github.com/notofonts/noto-cjk) | Adobe | OFL 1.1 | `crates/playlibre/assets/fonts/NotoSansSC-OFL.txt` |

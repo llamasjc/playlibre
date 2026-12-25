@@ -6,6 +6,7 @@
 import * as crypto from './vendor/crypto.js';
 import { ROUTES, gamePath, href, routeOf } from './routes.js';
 import { sendCrash } from './crash.js';
+import qrcode from './vendor/qr.js';
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -3235,6 +3236,17 @@ async function newRecoveryCodes() {
   render();
 }
 
+function qrImage(text) {
+  const q = qrcode(0, 'M');
+  q.addData(text);
+  q.make();
+  const n = q.getModuleCount();
+  let path = '';
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (q.isDark(y, x)) path += `M${x + 4} ${y + 4}h1v1h-1z`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${n + 8} ${n + 8}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#fff"/><path d="${path}"/></svg>`;
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+}
+
 function twoStepPanel() {
   const s = securityInfo;
   const out = [el('div', { class: 'caps', style: 'margin-top:12px' }, 'Two-step sign-in')];
@@ -3249,14 +3261,22 @@ function twoStepPanel() {
       el('button', { class: 'link', type: 'button', onclick: newRecoveryCodes }, 'New codes')));
   } else if (twoStep.secret) {
     const link = `otpauth://totp/PlayLibre:${encodeURIComponent(session.name)}?secret=${twoStep.secret}&issuer=PlayLibre&digits=6&period=30`;
+    const phone = matchMedia('(pointer: coarse)').matches;
     const box = code();
-    out.push(el('p', {}, el('code', {}, twoStep.secret), ' ',
-      el('button', { class: 'link', type: 'button', onclick: () => navigator.clipboard?.writeText(twoStep.secret) }, 'Copy'), ' ',
-      el('a', { href: link }, 'Open in app')));
-    out.push(el('div', { class: 'search' }, box,
-      el('button', { class: 'btn go small', disabled: twoStep.busy, onclick: () => changeTwoStep(twoStep.secret, box.value.trim()) }, 'Turn on'),
-      el('button', { class: 'chip', onclick: () => { twoStep.secret = null; render(); } }, 'Cancel')));
+    const key = el('p', { class: 'soft' }, phone ? 'Or type this key in the app: ' : "Can't scan? Type this key in the app: ",
+      el('code', {}, twoStep.secret), ' ',
+      el('button', { class: 'link', type: 'button', onclick: () => navigator.clipboard?.writeText(twoStep.secret) }, 'Copy'));
+    out.push(el('ol', { class: 'steps' },
+      el('li', {}, 'Get an authenticator app on your phone, like Google Authenticator, Microsoft Authenticator or Authy.'),
+      phone
+        ? el('li', {}, el('a', { class: 'btn go small', href: link }, 'Add to authenticator app'), key)
+        : el('li', {}, 'In the app, add an account and scan this code.', el('img', { class: 'qr', src: qrImage(link), alt: 'QR code' }), key),
+      el('li', {}, 'Type the 6-digit code the app shows.',
+        el('div', { class: 'search' }, box,
+          el('button', { class: 'btn go small', disabled: twoStep.busy, onclick: () => changeTwoStep(twoStep.secret, box.value.trim()) }, 'Turn on'),
+          el('button', { class: 'chip', onclick: () => { twoStep.secret = null; render(); } }, 'Cancel')))));
   } else {
+    out.push(el('p', { class: 'soft' }, "Off. Turn it on and signing in will also need a code from your phone, so a stolen password alone can't get into your account."));
     out.push(el('button', { class: 'chip', onclick: () => { twoStep.secret = base32(random(20)); render(); } }, 'Set up'));
   }
   if (twoStep.codes) {

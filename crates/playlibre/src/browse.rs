@@ -2024,29 +2024,36 @@ impl Platform {
                 }
             });
         } else if let Some(secret) = self.two_step_secret.clone() {
-            ui.label(
-                RichText::new(
-                    "Add PlayLibre to an authenticator app (Google Authenticator, Authy, 1Password…) with this setup key, then type the 6-digit code it shows.",
-                )
-                .color(crate::theme::MUTED),
-            );
-            ui.horizontal(|ui| {
+            let link = playlibre_hub::two_step_link(&secret, self.account_name.trim(), &self.hub_address);
+            let phone = cfg!(any(target_os = "android", target_os = "ios"));
+            ui.label("1. Get an authenticator app on your phone, like Google Authenticator, Microsoft Authenticator or Authy.");
+            if phone {
+                ui.horizontal(|ui| {
+                    ui.label("2.");
+                    if ui.button("Add to authenticator app").clicked() {
+                        crate::report::open_url(&link);
+                    }
+                });
+            } else {
+                ui.label("2. In the app, add an account and scan this code.");
+                qr_code(ui, &link);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(if phone {
+                        "Or type this key in the app:"
+                    } else {
+                        "Can't scan? Type this key in the app:"
+                    })
+                    .color(crate::theme::MUTED),
+                );
                 ui.label(RichText::new(&secret).monospace().color(crate::theme::TEXT));
                 if ui.small_button("Copy").clicked() {
                     ui.ctx().copy_text(secret.clone());
                 }
-                if ui
-                    .small_button("Copy link")
-                    .on_hover_text("An otpauth:// link, for apps that take one")
-                    .clicked()
-                {
-                    let link =
-                        playlibre_hub::two_step_link(&secret, self.account_name.trim(), &self.hub_address);
-                    ui.ctx().copy_text(link);
-                }
             });
+            ui.label("3. Type the 6-digit code the app shows.");
             ui.horizontal(|ui| {
-                ui.label("Code from the app");
                 ui.add(egui::TextEdit::singleline(&mut self.two_step_code).char_limit(7).desired_width(70.0));
                 let ready = self.two_step_code.trim().len() >= 6 && !self.password_busy;
                 if ui.add_enabled(ready, egui::Button::new("Turn on")).clicked() {
@@ -2059,7 +2066,7 @@ impl Platform {
         } else {
             ui.label(
                 RichText::new(
-                    "Off. Turn it on so a stolen password alone can't get anyone into your account.",
+                    "Off. Turn it on and signing in will also need a code from your phone, so a stolen password alone can't get into your account.",
                 )
                 .color(crate::theme::MUTED),
             );
@@ -3048,4 +3055,27 @@ pub(crate) fn ago(secs: i64) -> String {
 /// A server a player runs for their community, not one of PlayLibre's own.
 pub fn is_community(server: &ServerInfo) -> bool {
     server.kind == playlibre_hub::HostKind::Community && !server.hub_server
+}
+
+fn qr_code(ui: &mut egui::Ui, text: &str) {
+    let Ok(code) = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::M) else { return };
+    let n = code.width();
+    let cell = 4.0;
+    let side = (n + 8) as f32 * cell;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, egui::Color32::WHITE);
+    let colors = code.to_colors();
+    for y in 0..n {
+        for x in 0..n {
+            if colors[y * n + x] == qrcode::Color::Dark {
+                let min = rect.min + egui::vec2((x + 4) as f32 * cell, (y + 4) as f32 * cell);
+                painter.rect_filled(
+                    egui::Rect::from_min_size(min, egui::vec2(cell, cell)),
+                    0.0,
+                    egui::Color32::BLACK,
+                );
+            }
+        }
+    }
 }

@@ -54,6 +54,7 @@ ureq = "3"
 sha2 = "0.10"
 ed25519-dalek = "3"
 data-encoding = "2"
+qrcode = { version = "0.14", default-features = false }
 # Which language the computer is set to, for the app's text.
 sys-locale = { version = "0.3", optional = true }
 cpal = { version = "0.17", optional = true }
