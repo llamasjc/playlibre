@@ -572,7 +572,7 @@ mod tests {
         let again = [crate::again::AGAIN, crate::again::REBIND, crate::again::STEPPED].concat();
         // (The interface is drawn by the app, which has a test of its own.)
         gone.extend(again.iter().filter(|part| {
-            !["egui", "playlibre::ui_screen", "texture_pieces", "queue_bind_groups"]
+            !["egui", "playlibre::ui_screen", "texture_pieces", "queue_bind_groups", "playlibre_tests::"]
                 .iter()
                 .any(|ui| part.contains(ui))
         }));

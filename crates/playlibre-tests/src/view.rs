@@ -1,16 +1,30 @@
 //! Playing a place with the 3D view drawn off screen.
 
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use bevy::camera::RenderTarget;
 use bevy::prelude::*;
+use bevy::render::camera::ExtractedCamera;
 use bevy::render::render_resource::TextureFormat;
+use bevy::render::view::ExtractedView;
 use bevy::time::TimeUpdateStrategy;
 use bevy::window::ExitCondition;
 use playlibre_engine::view::{CameraRig, EnginePlugin, EngineState, GraphicsQuality, RenderPlugin};
 use playlibre_instance::{ClassKind, InstanceId, InstanceTree, Property, PropertyValue};
 
 use crate::DT;
+
+pub static DRAWN: Mutex<Vec<(Instant, Transform)>> = Mutex::new(Vec::new());
+
+pub fn note_drawn(views: Query<(&ExtractedView, &ExtractedCamera)>) {
+    for (view, camera) in &views {
+        if camera.order == 0 {
+            let mut drawn = DRAWN.lock().unwrap();
+            drawn.push((Instant::now(), view.world_from_view.compute_transform()));
+        }
+    }
+}
 
 /// About 14,000 parts: 400 machines of 30 parts in 40 colours and 6
 /// materials, 3 of each turning, and 1,600 items riding belts. The

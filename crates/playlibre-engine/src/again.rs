@@ -78,6 +78,7 @@ pub(crate) const AGAIN: &[&str] = &[
     "::write_mesh_culling_data_buffer",
     "playlibre_engine::highlights::extract_areas",
     "playlibre_engine::shadow_hold::skip",
+    "playlibre_tests::view::note_drawn",
 ];
 
 /// The ones that only run in them if a buffer had to be replaced.

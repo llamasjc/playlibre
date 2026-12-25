@@ -8,31 +8,17 @@
 //! `IL_SCRIPTED=1` has a script turn the camera, `PP_SERIAL=1` draws on the
 //! main thread.
 
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use bevy::input::ButtonState;
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::input::mouse::{AccumulatedMouseMotion, MouseMotion};
 use bevy::prelude::*;
-use bevy::render::camera::ExtractedCamera;
-use bevy::render::view::ExtractedView;
 use bevy::render::{Render, RenderApp, RenderSystems};
 use bevy::time::TimeUpdateStrategy;
 use playlibre_engine::view::{CameraRig, EngineState};
 use playlibre_instance::{ClassKind, InstanceTree, Property, PropertyValue};
-use playlibre_tests::view;
-
-static DRAWN: Mutex<Vec<(Instant, Transform)>> = Mutex::new(Vec::new());
-
-fn note(views: Query<(&ExtractedView, &ExtractedCamera)>) {
-    for (view, camera) in &views {
-        if camera.order == 0 {
-            let mut drawn = DRAWN.lock().unwrap();
-            drawn.push((Instant::now(), view.world_from_view.compute_transform()));
-        }
-    }
-}
+use playlibre_tests::view::{self, DRAWN};
 
 fn tell_mouse(mut engine: NonSendMut<EngineState>, motion: Res<AccumulatedMouseMotion>) {
     if let Some(session) = engine.session.as_mut() {
@@ -131,7 +117,7 @@ fn input_lag() {
     }
     let mut app = view::app_with(tree, riders, UVec2::new(64, 36), env("IL_LEVEL", 6), |app| {
         app.add_systems(Update, tell_mouse.before(playlibre_engine::view::EngineSet::Input));
-        app.sub_app_mut(RenderApp).add_systems(Render, note.in_set(RenderSystems::Cleanup));
+        app.sub_app_mut(RenderApp).add_systems(Render, view::note_drawn.in_set(RenderSystems::Cleanup));
     });
     for _ in 0..120 {
         app.update();
