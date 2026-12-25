@@ -1039,10 +1039,7 @@ pub(crate) fn save_vsync(on: bool) {
 
 #[cfg(feature = "app")]
 fn present_mode(vsync: bool) -> bevy::window::PresentMode {
-    // Mailbox shows the newest finished frame at each refresh without
-    // tearing; where the driver lacks it, Bevy falls back to drawing
-    // straight away (Immediate), then to VSync.
-    if vsync { bevy::window::PresentMode::AutoVsync } else { bevy::window::PresentMode::Mailbox }
+    if vsync { bevy::window::PresentMode::AutoVsync } else { bevy::window::PresentMode::AutoNoVsync }
 }
 
 /// How many frames may be on their way to the screen; the window gets one
