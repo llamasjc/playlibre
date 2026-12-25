@@ -144,7 +144,7 @@ impl Room {
     }
 
     /// Whether all of the view is still in the room.
-    fn holds(&self, frustum: &Frustum, at: &Affine3A) -> bool {
+    pub(crate) fn holds(&self, frustum: &Frustum, at: &Affine3A) -> bool {
         let Some(reach) = reach_of(frustum, at) else { return false };
         at.translation.distance_squared(self.at.translation) <= self.slack * self.slack
             && [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].into_iter().all(|(x, y)| {

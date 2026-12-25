@@ -4755,11 +4755,15 @@ struct Followed {
 /// How quickly the camera swings round behind a vehicle that turns.
 const CHASE_RATE: f32 = 3.0;
 
+/// From `from` to `to` (radians), the short way.
+pub(crate) fn nearest_turn(from: f32, to: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    (to - from + PI).rem_euclid(TAU) - PI
+}
+
 /// The angle `from` eased round towards `to` (radians), the short way.
 fn ease_angle(from: f32, to: f32, rate: f32, dt: f32) -> f32 {
-    use std::f32::consts::{PI, TAU};
-    let gap = (to - from + PI).rem_euclid(TAU) - PI;
-    from + gap * (1.0 - (-rate * dt).exp())
+    from + nearest_turn(from, to) * (1.0 - (-rate * dt).exp())
 }
 
 /// Places a follow camera round `followed`: swung behind a newly followed

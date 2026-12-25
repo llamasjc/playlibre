@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bevy::input::mouse::MouseMotion;
 use bevy::math::Affine3A;
 use bevy::pbr::PreviousGlobalTransform;
 use bevy::prelude::*;
@@ -136,6 +137,36 @@ fn both_orders_draw_the_same_pictures() {
             assert_eq!(a, b, "picture {n}, {name}");
         }
     }
+}
+
+/// The step shown by the first picture that the mouse, moved once, had turned.
+fn turned_at(order: Overlapping) -> Option<f64> {
+    let pictures = Pictures::default();
+    let mut app = view::app_beside(place(), UVec2::new(64, 64), 1, &|app| {
+        app.init_resource::<Said>()
+            .add_systems(Update, hear.after(EngineSet::Sync))
+            .sub_app_mut(RenderApp)
+            .insert_resource(pictures.clone())
+            .add_systems(ExtractSchedule, note);
+    })?;
+    for frame in 0..FRAMES {
+        app.insert_resource(order);
+        app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
+        if frame == 60 {
+            app.world_mut().write_message(MouseMotion { delta: Vec2::new(8.0, 0.0) });
+        }
+        app.update();
+    }
+    let all = std::mem::take(&mut *pictures.0.lock().unwrap());
+    let way = |p: &Picture| Quat::from_mat3a(&p.camera.matrix3);
+    let first = all.windows(2).skip(40).find(|p| way(&p[0]).angle_between(way(&p[1])) > 0.02)?;
+    Some(first[1].step)
+}
+
+#[test]
+fn the_mouse_turns_the_picture_being_finished() {
+    let Some(plain) = turned_at(Overlapping::Never) else { return };
+    assert_eq!(turned_at(Overlapping::Always), Some(plain - 1.0));
 }
 
 const SIZE: UVec2 = UVec2::new(640, 360);

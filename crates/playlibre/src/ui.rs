@@ -801,6 +801,7 @@ pub fn editor_ui(
         // (Hundreds in most games, so they don't grow step by step.)
         rects: Vec::with_capacity(512),
         inputs: Vec::with_capacity(128),
+        placed: crate::kept_gui::wanted().then(Vec::new),
         ..Default::default()
     };
     // Pictures are looked for beside the game, then in the games folder;
@@ -894,6 +895,14 @@ pub fn editor_ui(
                 let timed = std::time::Instant::now();
                 let drawn = gui::draw(ui, &tree_rc.borrow(), root, ui.max_rect(), selected, &mut boxes);
                 ui_part(UiPart::Screens, timed);
+                if let Ok((cam, gt, _, _)) = cameras.single() {
+                    for (shapes, world) in boxes.placed.take().into_iter().flatten() {
+                        let world = Vec3::new(world.x, world.y, world.z);
+                        if let Some(at) = gui::to_screen(&ctx, (cam, gt), world) {
+                            crate::kept_gui::mark(ui, shapes, None, world, at, at);
+                        }
+                    }
+                }
                 if let Some(hit) = drawn {
                     gui_hit = Some(hit);
                 }

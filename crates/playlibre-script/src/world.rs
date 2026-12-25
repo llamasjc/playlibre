@@ -654,6 +654,9 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
             if name == methods::WORLD_TO_SCREEN_POINT {
                 screen.y -= crate::GUI_INSET;
             }
+            if visible {
+                crate::note_place(screen.x, screen.y, point);
+            }
             Ok((LuaVector3(screen), visible))
         });
     }

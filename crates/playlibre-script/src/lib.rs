@@ -67,6 +67,7 @@ pub mod web;
 mod world;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use mlua::Lua;
@@ -217,6 +218,36 @@ pub enum OutputLevel {
 pub struct OutputLine {
     pub level: OutputLevel,
     pub text: String,
+}
+
+/// Where on the screen (in whole pixels) scripts were told in the last step
+/// that places in the world are, while someone wants to know.
+static PLACES: std::sync::Mutex<Option<HashMap<(i32, i32), Vec3>>> = std::sync::Mutex::new(None);
+static PLACES_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn places() -> std::sync::MutexGuard<'static, Option<HashMap<(i32, i32), Vec3>>> {
+    PLACES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether to note such places from now on. Forgets those so far.
+pub fn note_places(on: bool) {
+    if PLACES_WANTED.swap(on, std::sync::atomic::Ordering::Relaxed) || on {
+        *places() = on.then(HashMap::new);
+    }
+}
+
+fn note_place(x: f32, y: f32, world: Vec3) {
+    if PLACES_WANTED.load(std::sync::atomic::Ordering::Relaxed)
+        && let Some(places) = &mut *places()
+    {
+        places.insert((x as i32, y as i32), world);
+        places.insert((x.round() as i32, y.round() as i32), world);
+    }
+}
+
+/// What in the world a script was told is at this place on the screen.
+pub fn placed_at(x: f32, y: f32) -> Option<Vec3> {
+    places().as_ref()?.get(&(x as i32, y as i32)).copied()
 }
 
 /// A key or mouse button, as the input service reports it.

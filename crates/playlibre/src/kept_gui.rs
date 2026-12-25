@@ -48,23 +48,25 @@ pub fn add(app: &mut App) {
         .add_systems(PostUpdate, begin.before(EguiPostUpdateSet::EndPass))
         .add_systems(Last, keep)
         .add_systems(Between, put_back);
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_systems(playlibre_engine::overlap::Turned, put_back_turned);
 }
 
 fn begin(motion: Res<Motion>) {
     with_marks(|m| {
-        m.on = motion.is_on();
+        m.on = motion.is_on() || motion.turns_late();
         m.marks.clear();
         m.clips.clear();
         m.lags.clear();
-        if m.on {
+        if motion.is_on() {
             m.lags.extend(motion.lags());
         }
     });
 }
 
-fn keep(motion: Res<Motion>, mut kept: ResMut<Kept>, outputs: Query<(Entity, &EguiRenderOutput)>) {
+fn keep(mut kept: ResMut<Kept>, outputs: Query<(Entity, &EguiRenderOutput)>) {
     kept.0.clear();
-    if !motion.is_on() {
+    if !wanted() {
         return;
     }
     with_marks(|m| {
@@ -109,14 +111,31 @@ pub fn hanging<R>(
     corner: egui::Pos2,
     draw: impl FnOnce() -> R,
 ) -> R {
-    if !with_marks(|m| m.on) {
+    if !wanted() {
         return draw();
     }
-    let (ctx, layer) = (ui.ctx(), ui.layer_id());
-    let next = || ctx.graphics(|g| g.get(layer).map_or(0, |list| list.next_idx().0));
+    let next = || ui.ctx().graphics(|g| g.get(ui.layer_id()).map_or(0, |list| list.next_idx().0));
     let start = next();
     let out = draw();
-    let end = next();
+    mark(ui, start..next(), part, world, drawn, corner);
+    out
+}
+
+/// Whether [`mark`] is of use in this frame.
+pub fn wanted() -> bool {
+    with_marks(|m| m.on)
+}
+
+/// As [`hanging`], for `shapes` that were drawn already.
+pub fn mark(
+    ui: &egui::Ui,
+    shapes: std::ops::Range<usize>,
+    part: Option<InstanceId>,
+    world: Vec3,
+    drawn: egui::Pos2,
+    corner: egui::Pos2,
+) {
+    let (ctx, layer) = (ui.ctx(), ui.layer_id());
     with_marks(|m| {
         let index = m.marks.len();
         m.marks.push(Mark {
@@ -130,7 +149,7 @@ pub fn hanging<R>(
         });
         ctx.graphics_mut(|g| {
             let Some(list) = g.get_mut(layer) else { return };
-            for i in start..end {
+            for i in shapes {
                 list.mutate_shape(egui::layers::ShapeIdx(i), |shape| {
                     let edge = &mut shape.clip_rect.max.y;
                     if edge.is_finite() && *edge > 1.0 {
@@ -141,28 +160,46 @@ pub fn hanging<R>(
             }
         });
     });
-    out
 }
 
 fn put_back(
     kept: Res<Kept>,
     motion: Res<Motion>,
     cameras: Query<(&Camera, &Transform), With<CameraRig>>,
+    outputs: Query<&mut EguiRenderOutput>,
+) {
+    let Some((camera, at)) = cameras.iter().next() else { return };
+    let lags = motion.lags().collect();
+    hang(&kept, &lags, camera, &GlobalTransform::from(*at), outputs);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn put_back_turned(
+    kept: Res<Kept>,
+    cameras: Query<(&Camera, &GlobalTransform), With<CameraRig>>,
+    outputs: Query<&mut EguiRenderOutput>,
+) {
+    let Some((camera, at)) = cameras.iter().next() else { return };
+    hang(&kept, &HashMap::new(), camera, at, outputs);
+}
+
+fn hang(
+    kept: &Kept,
+    lags: &HashMap<InstanceId, Vec3>,
+    camera: &Camera,
+    at: &GlobalTransform,
     mut outputs: Query<&mut EguiRenderOutput>,
 ) {
     if kept.0.iter().all(|(_, marked)| marked.is_empty()) {
         return;
     }
-    let Some((camera, at)) = cameras.iter().next() else { return };
-    let at = GlobalTransform::from(*at);
     with_marks(|m| {
-        let lags: HashMap<InstanceId, Vec3> = motion.lags().collect();
         let moves: Vec<Option<egui::Vec2>> = m
             .marks
             .iter()
             .map(|mark| {
                 let lag = mark.part.and_then(|p| lags.get(&p)).copied().unwrap_or_default();
-                let p = camera.world_to_viewport(&at, mark.world + lag).ok()? / mark.zoom;
+                let p = camera.world_to_viewport(at, mark.world + lag).ok()? / mark.zoom;
                 let whole = |at| whole_pixels(at, mark.pixels_per_point);
                 let to = mark.corner + (egui::pos2(p.x, p.y) - mark.drawn);
                 Some(whole(to) - whole(mark.corner))

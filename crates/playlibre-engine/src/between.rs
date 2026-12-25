@@ -186,12 +186,13 @@ impl Glide {
     }
 }
 
-struct Look {
-    camera: Entity,
+#[derive(Clone, Copy)]
+pub(crate) struct Look {
+    pub camera: Entity,
     /// The drawn part the camera goes along with, and where it was.
     root: Option<(Entity, Vec3)>,
-    translation: Vec3,
-    rotation: Quat,
+    pub translation: Vec3,
+    pub rotation: Quat,
 }
 
 /// What moves in the frames between.
@@ -215,6 +216,8 @@ pub struct Motion {
     /// Whether the mouse turns the camera, and what the sticks turn it by a second.
     pub(crate) turning: bool,
     pub(crate) turn_rate: Vec2,
+    /// The picture is finished after the next frame's input was read.
+    pub(crate) beside: bool,
     /// Between frames are being drawn.
     on: bool,
     /// The game steps on its own thread (see [`crate::aside`]): what physics
@@ -766,6 +769,16 @@ impl Motion {
             }));
         }
         froms.clear();
+    }
+
+    /// Whether the picture may be turned with the mouse once the UI is drawn.
+    pub fn turns_late(&self) -> bool {
+        self.beside && self.turning
+    }
+
+    /// Where the camera that follows the character was put.
+    pub(crate) fn look(&self) -> Option<Look> {
+        self.look
     }
 
     /// Whether frames between are being drawn.

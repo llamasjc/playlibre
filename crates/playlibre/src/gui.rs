@@ -38,6 +38,8 @@ pub struct TextBoxes {
     /// The object a controller has selected (the GUI service's
     /// SelectedObject), drawn with a highlight round it.
     pub navigated: Option<InstanceId>,
+    /// The shapes of what scripts put over places in the world, if wanted.
+    pub placed: Option<Vec<(std::ops::Range<usize>, Vec3)>>,
 }
 
 impl TextBoxes {
@@ -2717,13 +2719,28 @@ fn draw_children_now(
 ) -> Option<Rect> {
     // Whether all of it is out of sight, and where it could draw.
     let mut all = Some(Rect::NOTHING);
+    let placing = boxes.placed.is_some() && tree.class(parent) == Ok(ClassKind::ScreenGui);
     for (child, class, r) in arrange_scaled(tree, parent, rect, scale).iter() {
+        let over = if placing { placed_over(tree, child) } else { None };
+        let start = next_shape(painter).0;
         let one = crate::gui_pieces::piece(painter, child, r, scale, pointer, hit, boxes, |hit, boxes| {
             draw_child(painter, tree, (child, class, r), scale, pointer, selected, hit, boxes)
         });
+        if let (Some(world), Some(placed)) = (over, &mut boxes.placed) {
+            placed.push((start..next_shape(painter).0, world));
+        }
         all = all.zip(one).map(|(all, one)| all.union(one));
     }
     all
+}
+
+/// The place in the world a script put this over.
+fn placed_over(tree: &InstanceTree, id: InstanceId) -> Option<Vec3> {
+    let at = udim2(tree, id, Property::GuiPosition);
+    if at.x_scale != 0.0 || at.y_scale != 0.0 {
+        return None;
+    }
+    playlibre_script::placed_at(at.x_offset, at.y_offset)
 }
 
 /// Draws the GUI object `child`, which is at `r`, and everything in it.

@@ -29,9 +29,9 @@ use bevy::time::{TimeReceiver, TimeUpdateStrategy};
 use bevy::window::PrimaryWindow;
 use web_time::Instant;
 
-use crate::between::Choice;
-use crate::seen::Beside;
-use crate::view::{EngineState, PlayInput};
+use crate::between::{Choice, Look, Motion};
+use crate::seen::{Beside, Seen};
+use crate::view::{CameraRig, EngineState, PlayInput, first_person};
 
 /// Frames that take less than this, in seconds, are drawn so, and until they
 /// take more than that.
@@ -111,6 +111,8 @@ pub(crate) struct Overlap {
     started: bool,
     /// How big the window was when it stopped.
     window: Option<(Entity, UVec2)>,
+    /// How its camera looked, if it may still be turned.
+    look: Option<(Look, CameraRig)>,
     /// The time of its picture, which the clouds and such are drawn by.
     time: Time,
     clock: Clock,
@@ -129,6 +131,7 @@ impl Default for Overlap {
             choice: Choice::new(WORTH),
             started: false,
             window: None,
+            look: None,
             time: Time::default(),
             clock: Clock::default(),
         }
@@ -152,6 +155,10 @@ enum Clock {
 /// handed over.
 #[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
 struct HandedOver;
+
+/// Runs when the camera was turned after the UI was drawn.
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Turned;
 
 pub(crate) fn holds(path: &'static str) -> bool {
     HOLDS.contains(&path)
@@ -183,7 +190,8 @@ pub(crate) fn build(app: &mut App) {
         .init_resource::<Overlapping>()
         .init_resource::<Holding>()
         .init_resource::<HandOverLater>()
-        .add_schedule(after);
+        .add_schedule(after)
+        .init_schedule(Turned);
 }
 
 /// Runs `work`, the start of a frame, with the time taken as said by
@@ -300,7 +308,9 @@ fn run_frame(world: &mut World, lately: Lately) {
         && world.resource::<Overlap>().started
         && !crate::aside::crowded()
         && crate::aside::possible();
+    world.resource_mut::<Motion>().beside = on && possible;
     if !(on && possible) {
+        playlibre_script::note_places(false);
         if unfinished {
             world.resource_scope(|world, order: Mut<MainScheduleOrder>| finish(world, &order.labels));
         }
@@ -339,7 +349,9 @@ fn run_frame(world: &mut World, lately: Lately) {
             .next()
             .map(|(id, w)| (id, w.physical_size()));
         let time = *world.resource::<Time>();
+        let look = look_of(world);
         let mut overlap = world.resource_mut::<Overlap>();
+        overlap.look = look;
         overlap.time = time;
         overlap.unfinished = true;
         overlap.window = window;
@@ -373,10 +385,14 @@ fn run_and_hold(world: &mut World, label: impl ScheduleLabel) -> bool {
 /// Does what is left of the last frame and hands its picture over.
 fn finish(world: &mut World, labels: &[InternedScheduleLabel]) {
     let after = labels.iter().position(|l| *l == PostUpdate.intern()).unwrap_or(0);
+    let turned = turn(world);
     // The next frame's has begun already.
     let own = world.resource::<Overlap>().time;
     let time = std::mem::replace(world.resource_mut::<Time>().bypass_change_detection(), own);
     run_all(world, &labels[after..]);
+    if turned {
+        world.run_schedule(Turned);
+    }
     let window = world.resource_mut::<Overlap>().window.take();
     // The cameras were set up for the size the window had then.
     let now = window.and_then(|(id, was)| set_size(world, id, was).map(|now| (id, now)));
@@ -388,6 +404,45 @@ fn finish(world: &mut World, labels: &[InternedScheduleLabel]) {
     world.resource_mut::<Overlap>().unfinished = false;
     world.resource_mut::<HandOverLater>().0 = false;
     world.run_schedule(HandedOver);
+}
+
+fn look_of(world: &World) -> Option<(Look, CameraRig)> {
+    let motion = world.resource::<Motion>();
+    let look = motion.look().filter(|_| motion.turns_late())?;
+    let rig = *world.get::<CameraRig>(look.camera)?;
+    // (What scripts hold in front of the eye would stay behind.)
+    (!first_person(&rig)).then_some((look, rig))
+}
+
+/// Turns the camera of the picture being finished with what the mouse did
+/// since, as far as there is room in what was found to be in view. What the
+/// next frame goes on from stays as it is.
+fn turn(world: &mut World) -> bool {
+    let Some((look, was)) = world.resource_mut::<Overlap>().look.take() else { return false };
+    let Some(now) = world.get::<CameraRig>(look.camera).copied() else { return false };
+    let by = Vec2::new(crate::view::nearest_turn(was.yaw, now.yaw), now.pitch - was.pitch);
+    if by == Vec2::ZERO || now.following != was.following {
+        return false;
+    }
+    let Some(projection) = world.get::<Projection>(look.camera).cloned() else { return false };
+    let back = |turn: Quat| turn * Vec3::Z * was.shown;
+    let focus = look.translation - back(look.rotation);
+    for share in [1.0, 0.75, 0.5, 0.25] {
+        let turned = CameraRig { yaw: was.yaw + by.x * share, pitch: was.pitch + by.y * share, ..was };
+        let rotation = turned.rotation();
+        let place = GlobalTransform::from(
+            Transform::from_translation(focus + back(rotation)).with_rotation(rotation),
+        );
+        let frustum = projection.compute_frustum(&place);
+        let room = world.get_resource::<Seen>().and_then(|seen| seen.view(look.camera)?.room());
+        if !room.is_some_and(|room| room.holds(&frustum, &place.affine())) {
+            continue;
+        }
+        let Ok(mut camera) = world.get_entity_mut(look.camera) else { return false };
+        camera.insert((place, frustum));
+        return true;
+    }
+    false
 }
 
 /// Gives the window this size without anyone noticing. Returns the one it had,
@@ -406,6 +461,7 @@ fn set_size(world: &mut World, window: Entity, size: UVec2) -> Option<UVec2> {
 /// Steps the game on its own thread while `work` is done here.
 fn step_beside(world: &mut World, work: impl FnOnce(&mut World)) {
     let dt = world.resource::<Time>().delta_secs().min(0.1);
+    playlibre_script::note_places(world.resource::<Motion>().turns_late());
     let input = world.get_resource::<PlayInput>().map(|i| i.0).unwrap_or_default();
     let Some(engine) = world.remove_non_send::<EngineState>() else { return work(world) };
     let mut away = crate::aside::start(engine, dt, input);
