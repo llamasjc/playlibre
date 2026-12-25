@@ -981,6 +981,9 @@ impl super::Device {
     }
 }
 
+#[cfg(target_os = "android")]
+static COMPILING: Mutex<()> = Mutex::new(());
+
 const STAGING_KEPT: usize = 256;
 const STAGING_BYTES: u64 = 64 << 20;
 
@@ -2206,6 +2209,8 @@ impl crate::Device for super::Device {
 
         let mut raw_vec = {
             profiling::scope!("vkCreateGraphicsPipelines");
+            #[cfg(target_os = "android")]
+            let _compiling = COMPILING.lock();
             unsafe {
                 self.shared
                     .raw
@@ -2289,6 +2294,8 @@ impl crate::Device for super::Device {
 
         let mut raw_vec = {
             profiling::scope!("vkCreateComputePipelines");
+            #[cfg(target_os = "android")]
+            let _compiling = COMPILING.lock();
             unsafe {
                 self.shared
                     .raw
