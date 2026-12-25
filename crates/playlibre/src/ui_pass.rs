@@ -22,7 +22,7 @@ use bevy_egui::{
 };
 use playlibre_engine::seen::Beside;
 use playlibre_engine::view::{CameraRig, EngineSet, EngineState, GraphicsQuality, InputCapture};
-use playlibre_script::InputChange;
+use playlibre_script::{InputChange, UserInput};
 
 use crate::Editor;
 
@@ -35,11 +35,19 @@ pub struct UiAsks {
     pub quality: Option<GraphicsQuality>,
     /// The mouse, while it is over the game's view.
     pub mouse: Option<Mouse>,
+    /// The mouse buttons that went down (or up) in this frame that scripts
+    /// were told of before the step.
+    pub told: Vec<(UserInput, bool)>,
 }
 
 /// Where the UI found the mouse, for [`tell_mouse`].
 pub struct Mouse {
     pub on_ui: bool,
+    /// Where the game's GUI takes clicks, the view, and what the window's
+    /// logical pixels are divided by for these.
+    pub taken: Vec<egui::Rect>,
+    pub central: egui::Rect,
+    pub zoom: f32,
     /// The wheel scrolls something of the game's.
     pub scrolls: bool,
     /// The game's view, and how big a pixel of its GUI is, in the window's
@@ -134,18 +142,24 @@ pub fn settings() -> EguiContextSettings {
 #[derive(Resource, Default)]
 struct Triangles(Vec<bevy_egui::EguiPaintJob>, bevy_egui::output::KeptShapes);
 
-/// Tells the game's scripts where the mouse is and how it moved before they
-/// run, rather than when the UI is drawn after them.
+/// Tells the game's scripts where the mouse is, how it moved and what it
+/// clicked in the world before they run, rather than when the UI is drawn after
+/// them. (Clicks on the GUI wait for that.)
+#[allow(clippy::too_many_arguments)]
 fn tell_mouse(
     mut engine: NonSendMut<EngineState>,
-    asks: Res<UiAsks>,
+    mut asks: ResMut<UiAsks>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    mut contexts: EguiContexts,
     motion: Res<AccumulatedMouseMotion>,
     wheel: Res<AccumulatedMouseScroll>,
     window: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<CameraRig>>,
 ) {
+    let UiAsks { mouse, told, .. } = &mut *asks;
+    told.clear();
     let Some(session) = engine.session.as_mut() else { return };
-    let Some(mouse) = &asks.mouse else {
+    let Some(mouse) = mouse else {
         session.set_mouse_delta(0.0, 0.0);
         return;
     };
@@ -175,6 +189,38 @@ fn tell_mouse(
         session.input_changed(InputChange::Movement { dx, dy }, mouse.on_ui);
     }
     session.set_mouse_delta(dx, dy);
+    if mouse.follows
+        && let Some(at) = window.single().ok().and_then(Window::cursor_position)
+        && let Ok(ctx) = contexts.ctx_mut()
+        && mouse.on_world(ctx, egui::pos2(at.x, at.y) / mouse.zoom)
+    {
+        for (button, input) in [
+            (MouseButton::Left, UserInput::MouseButton1),
+            (MouseButton::Right, UserInput::MouseButton2),
+            (MouseButton::Middle, UserInput::MouseButton3),
+        ] {
+            let (down, up) = (buttons.just_pressed(button), buttons.just_released(button));
+            if down == up {
+                continue;
+            }
+            session.gui_input(input, down);
+            if down {
+                session.input_began(input, false);
+            } else {
+                session.input_ended(input, false);
+            }
+            told.push((input, down));
+        }
+    }
+}
+
+impl Mouse {
+    /// Whether a click there goes through to the world.
+    fn on_world(&self, ctx: &egui::Context, at: egui::Pos2) -> bool {
+        self.central.contains(at)
+            && ctx.layer_id_at(at).is_none_or(|l| l.order == egui::Order::Background)
+            && !self.taken.iter().any(|r| r.contains(at))
+    }
 }
 
 fn draw(

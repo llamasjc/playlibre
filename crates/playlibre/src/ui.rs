@@ -1336,20 +1336,26 @@ pub fn editor_ui(
                 (egui::PointerButton::Secondary, playlibre_script::UserInput::MouseButton2),
                 (egui::PointerButton::Middle, playlibre_script::UserInput::MouseButton3),
             ] {
-                if over_view && i.pointer.button_pressed(button) {
+                if over_view && i.pointer.button_pressed(button) && !asks.told.contains(&(input, true)) {
                     actions.push(Action::Mouse(input, true, on_ui));
                 }
-                if i.pointer.button_released(button) {
+                if i.pointer.button_released(button) && !asks.told.contains(&(input, false)) {
                     actions.push(Action::Mouse(input, false, on_ui || !over_view));
                 }
             }
         });
     }
+    asks.told.clear();
     asks.mouse = (playing && over_view).then(|| {
         let zoom = ctx.zoom_factor();
         let cursor = window.single().ok().and_then(Window::cursor_position);
+        let shown = hotbar_hit.iter().map(|h| h.1).chain(prompt_hits.iter().map(|h| h.1));
+        let taken = boxes.inputs.iter().map(|b| b.2).chain(shown);
         crate::ui_pass::Mouse {
             on_ui,
+            taken: taken.collect(),
+            central,
+            zoom,
             scrolls: boxes.scroll.is_some(),
             view: Rect::from_corners(
                 Vec2::new(central.min.x, central.min.y) * zoom,
