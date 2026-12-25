@@ -45,6 +45,40 @@ jobs:
           export SOAK_SECONDS=$((SOAK_SECONDS * 60))
           cargo test --locked -p playlibre-tests --test soak -- --nocapture --test-threads 1
 
+  record-play:
+    # Plays starter games in a build that notes which code runs, and keeps
+    # the recording for the Release workflow, which tunes the Linux build to
+    # it. That takes about a sixth off the processor's time for a frame.
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libwayland-dev libxkbcommon-dev libudev-dev libasound2-dev \
+            xvfb xauth mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
+      - uses: ./.github/actions/rust
+        with:
+          cache: record-play
+          save: "false"
+          targets: x86_64-unknown-linux-gnu
+          components: llvm-tools
+      - name: Build
+        # The profile and the target have to be those of the release.
+        env:
+          RUSTFLAGS: -C profile-generate=/tmp/play -C llvm-args=-vp-counters-per-site=4
+        run: cargo build --locked --profile dist -p playlibre --target x86_64-unknown-linux-gnu
+      - name: Play
+        run: packaging/ci/record-play.sh target/x86_64-unknown-linux-gnu/dist/playlibre play.profdata
+      - id: rust
+        run: echo "version=$(rustc -vV | sha256sum | head -c 16)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/save@v4
+        with:
+          path: play.profdata
+          key: play-${{ steps.rust.outputs.version }}-${{ github.run_id }}
+
   android-release-memory:
     # Linking the release's Android libraries once ran the runner out of
     # memory (with fat LTO) and dropped Android from v0.1.13 and v0.1.14. This
