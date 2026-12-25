@@ -18,7 +18,6 @@ wgpu_wrapper! {
     #[derive(Clone)]
     struct WgpuDevice(wgpu::Device);
 
-    #[derive(Default)]
     struct WgpuKeptBindGroups(Mutex<KeptBindGroups>);
 }
 

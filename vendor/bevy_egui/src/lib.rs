@@ -485,6 +485,12 @@ impl EguiSchedule {
 #[derive(Component, Clone, Debug, Default, Deref, DerefMut)]
 pub struct EguiInput(pub egui::RawInput);
 
+// SAFETY: only a dropped browser file keeps this from being `Send`, and none is ever put in it.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+unsafe impl Send for EguiInput {}
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+unsafe impl Sync for EguiInput {}
+
 /// Intermediate output buffer generated on an Egui pass end and consumed by the [`process_output_system`] system.
 #[derive(Component, Clone, Default, Deref, DerefMut)]
 pub struct EguiFullOutput(pub Option<egui::FullOutput>);
@@ -611,6 +617,12 @@ impl Default for EguiOutput {
 pub struct EguiContext {
     ctx: egui::Context,
 }
+
+// SAFETY: only a dropped browser file keeps this from being `Send`, and none is ever put in it.
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+unsafe impl Send for EguiContext {}
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+unsafe impl Sync for EguiContext {}
 
 impl EguiContext {
     /// Borrows the underlying Egui context immutably.

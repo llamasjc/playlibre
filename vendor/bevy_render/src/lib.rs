@@ -75,6 +75,8 @@ pub mod gpu_readback;
 pub mod material_bind_groups;
 pub mod mesh;
 pub mod occlusion_culling;
+#[cfg(target_arch = "wasm32")]
+pub mod drawn_here;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pipelined_rendering;
 pub mod render_asset;

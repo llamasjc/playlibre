@@ -95,6 +95,9 @@ wgpu_wrapper! {
     struct WgpuPipelineLayout(PipelineLayout);
 
     struct WgpuShaderModule(ShaderModule);
+
+    #[derive(Clone)]
+    struct WgpuPipelineCache(wgpu::PipelineCache);
 }
 
 #[derive(Default)]
@@ -230,7 +233,7 @@ pub struct PipelineCache {
     pub(crate) synchronous_pipeline_compilation: bool,
     /// If `true`, the shader cache needs to be repopulated from the main world's `Assets<Shader>`.
     needs_shader_reload: bool,
-    wgpu_cache: Option<wgpu::PipelineCache>,
+    wgpu_cache: Option<WgpuPipelineCache>,
 }
 
 impl PipelineCache {
@@ -290,7 +293,7 @@ impl PipelineCache {
 
     /// Builds the pipelines made from now on with this wgpu pipeline cache.
     pub fn set_wgpu_cache(&mut self, cache: Option<wgpu::PipelineCache>) {
-        self.wgpu_cache = cache;
+        self.wgpu_cache = cache.map(WgpuPipelineCache::new);
     }
 
     /// Builds the pipelines queued from now on before the frame is drawn, or in the background.
@@ -656,7 +659,7 @@ impl PipelineCache {
                             },
                         },
                     ),
-                    cache: wgpu_cache.as_ref(),
+                    cache: wgpu_cache.as_deref(),
                 };
 
                 Ok(Pipeline::RenderPipeline(
@@ -719,7 +722,7 @@ impl PipelineCache {
                         zero_initialize_workgroup_memory: descriptor
                             .zero_initialize_workgroup_memory,
                     },
-                    cache: wgpu_cache.as_ref(),
+                    cache: wgpu_cache.as_deref(),
                 };
 
                 Ok(Pipeline::ComputePipeline(
@@ -858,7 +861,7 @@ impl PipelineCache {
                             },
                         },
                     ),
-                    cache: wgpu_cache.as_ref(),
+                    cache: wgpu_cache.as_deref(),
                 };
 
                 Ok(Pipeline::MeshPipeline(

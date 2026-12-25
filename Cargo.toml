@@ -105,3 +105,5 @@ rbx_types = { path = "vendor/rbx_types" }
 rbx_mesh = { path = "vendor/rbx_mesh" }
 wgpu-hal = { path = "vendor/wgpu-hal" }
 wgpu-core = { path = "vendor/wgpu-core" }
+parking_lot_core = { path = "vendor/parking_lot_core" }
+web-task = { path = "vendor/web-task" }

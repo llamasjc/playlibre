@@ -4175,7 +4175,8 @@ pub fn prepare_mesh_bind_groups(
                     && render_lightmaps.slabs.is_empty() =>
             {
                 Some(MeshBindGroupsKey {
-                    model: (model.buffer.clone(), model.offset, model.size),
+                    model: model.buffer.clone().into(),
+                    range: (model.offset, model.size),
                     metadata: mesh_allocator
                         .metadata_slabs()
                         .map(|slab| {
@@ -4281,11 +4282,20 @@ pub fn prepare_mesh_bind_groups(
 }
 
 /// Creates the per-mesh bind groups for each type of mesh, for a single phase.
-#[derive(PartialEq)]
 pub struct MeshBindGroupsKey {
-    model: (wgpu::Buffer, u64, Option<core::num::NonZero<u64>>),
+    model: Buffer,
+    range: (u64, Option<core::num::NonZero<u64>>),
     metadata: Vec<(NonMaxU32, BufferId)>,
     skins: (BufferId, BufferId),
+}
+
+impl PartialEq for MeshBindGroupsKey {
+    fn eq(&self, other: &Self) -> bool {
+        *self.model == *other.model
+            && self.range == other.range
+            && self.metadata == other.metadata
+            && self.skins == other.skins
+    }
 }
 
 fn prepare_mesh_bind_groups_for_phase(
