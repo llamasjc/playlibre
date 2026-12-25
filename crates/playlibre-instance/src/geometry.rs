@@ -1096,8 +1096,15 @@ impl PartIndex {
             return;
         }
         let mut entered = 0.0;
+        let (mut block, _) = Grid::split(cell);
+        let mut cells = self.cells.0.get(&block);
         for _ in 0..max_cells {
-            if let Some(list) = self.cells.get(&cell) {
+            let (within, at) = Grid::split(cell);
+            if within != block {
+                block = within;
+                cells = self.cells.0.get(&block);
+            }
+            if let Some(list) = cells.and_then(|cells| cells.get(&at)) {
                 for part in list {
                     let last = &mut lately[part.to_bits() as usize & 63];
                     if *last != Some(*part) {
