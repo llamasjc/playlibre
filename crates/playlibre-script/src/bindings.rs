@@ -1473,9 +1473,9 @@ pub(crate) fn held_outside(lua: &Lua, ids: &[InstanceId]) -> Vec<InstanceId> {
 
 /// Every instance a VM that [`hears_nothing`](Host::hears_nothing) holds,
 /// as [`held`] would find them.
-pub(crate) fn holding(lua: &Lua) -> std::collections::HashSet<InstanceId> {
+pub(crate) fn holding(lua: &Lua) -> foldhash::HashSet<InstanceId> {
     let host = host(lua);
-    let mut all: std::collections::HashSet<InstanceId> = host.objects.all().collect();
+    let mut all: foldhash::HashSet<InstanceId> = host.objects.all().collect();
     all.extend(host.debris.borrow().iter().map(|(d, _)| *d));
     all.extend(host.tweens.borrow().list.iter().map(|t| t.instance));
     all

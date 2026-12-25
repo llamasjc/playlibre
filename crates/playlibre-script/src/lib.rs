@@ -409,7 +409,26 @@ pub fn device_memory_limit() -> usize {
     if cfg!(any(target_os = "android", target_os = "ios")) { MOBILE_MEMORY_LIMIT } else { MEMORY_LIMIT }
 }
 
+const LUAU_FLAGS: [&str; 6] = [
+    "LuauSplitTableLookups",
+    "LuauPcallOptimize",
+    "LuauOptimizeStringSplit",
+    "LuauCallLuauTm",
+    "LuauCodegenPropagateFallbackTags",
+    "LuauCodegenX64IntSpillRestore",
+];
+
+fn luau_flags() {
+    static SET: std::sync::Once = std::sync::Once::new();
+    SET.call_once(|| {
+        for flag in LUAU_FLAGS {
+            let _ = Lua::set_fflag(flag, true);
+        }
+    });
+}
+
 pub(crate) fn compiler() -> mlua::chunk::Compiler {
+    luau_flags();
     mlua::chunk::Compiler::new()
         .set_optimization_level(2)
         .set_debug_level(1)
@@ -424,6 +443,7 @@ pub(crate) fn compiler() -> mlua::chunk::Compiler {
 /// Makes a VM: the main one with new game-wide state, or an Actor lane's
 /// with the main VM's.
 pub(crate) fn new_vm(shares: bindings::Shares) -> mlua::Result<Lua> {
+    luau_flags();
     let lua = Lua::new();
     // First of all: a string asked for before then would stay without.
     known::install(&lua)?;

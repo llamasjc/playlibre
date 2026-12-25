@@ -330,7 +330,7 @@ inline float perlin_grad(int hash, float x, float y, float z)
     return g[0] * x + g[1] * y + g[2] * z;
 }
 
-static float perlin(float x, float y, float z)
+float luai_perlin(float x, float y, float z)
 {
     float xflr = floorf(x);
     float yflr = floorf(y);
@@ -388,7 +388,7 @@ static int math_noise(lua_State* L)
         z = fmod(z, 256.0);
     }
 
-    double r = perlin((float)x, (float)y, (float)z);
+    double r = luai_perlin((float)x, (float)y, (float)z);
 
     lua_pushnumber(L, r);
     return 1;

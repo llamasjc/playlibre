@@ -79,11 +79,11 @@ struct Away {
     mail: Vec<Mail>,
     destroyed: Vec<Change>,
     /// The instances its scripts may reach, once it has told.
-    holds: Option<HashSet<InstanceId>>,
+    holds: Option<foldhash::HashSet<InstanceId>>,
 }
 
 enum News {
-    Holds(HashSet<InstanceId>),
+    Holds(foldhash::HashSet<InstanceId>),
     /// A job wants to read the game.
     Want,
     Done(SendBox<Lua>, std::thread::Result<()>),

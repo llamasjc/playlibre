@@ -12,6 +12,8 @@
 #include "lvector.h"
 
 #include <math.h>
+
+LUAU_FASTFLAG(FixMathNoisePrecision)
 #include <string.h>
 
 #ifdef _MSC_VER
@@ -934,6 +936,31 @@ static int luauF_clamp(lua_State* L, StkId res, TValue* arg0, int nresults, StkI
             setnvalue(res, r);
             return 1;
         }
+    }
+
+    return -1;
+}
+
+float luai_perlin(float x, float y, float z);
+
+static int luauF_noise(lua_State* L, StkId res, TValue* arg0, int nresults, StkId args, int nparams)
+{
+    if (nparams >= 1 && nparams <= 3 && nresults <= 1 && ttisnumber(arg0) && (nparams < 2 || ttisnumber(args)) &&
+        (nparams < 3 || ttisnumber(args + 1)))
+    {
+        double x = nvalue(arg0);
+        double y = nparams >= 2 ? nvalue(args) : 0.0;
+        double z = nparams >= 3 ? nvalue(args + 1) : 0.0;
+
+        if (FFlag::FixMathNoisePrecision)
+        {
+            x = fmod(x, 256.0);
+            y = fmod(y, 256.0);
+            z = fmod(z, 256.0);
+        }
+
+        setnvalue(res, luai_perlin((float)x, (float)y, (float)z));
+        return 1;
     }
 
     return -1;
@@ -2740,6 +2767,8 @@ const luau_FastFunction luauF_table[256] = {
 
     luauF_bufferreadlong,
     luauF_bufferwritelong,
+
+    luauF_noise,
 
 // When adding builtins, add them above this line; what follows is 64 "dummy" entries with luauF_missing fallback.
 // This is important so that older versions of the runtime that don't support newer builtins automatically fall back via luauF_missing.

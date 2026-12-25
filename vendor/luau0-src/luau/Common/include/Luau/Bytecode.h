@@ -755,6 +755,9 @@ enum LuauBuiltinFunction
     // buffer.readinteger / buffer.writeinteger (int64_t)
     LBF_BUFFER_READINTEGER,
     LBF_BUFFER_WRITEINTEGER,
+
+    // math.noise
+    LBF_MATH_NOISE,
 };
 
 // Capture type, used in LOP_CAPTURE

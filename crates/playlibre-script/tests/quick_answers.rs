@@ -1237,3 +1237,25 @@ fn a_heard_member_fires_beside_one_that_is_not() {
     let out = if out.is_empty() { frame(&rt) } else { out };
     assert_eq!(out, ["3 5 false"]);
 }
+
+#[test]
+fn math_noise_called_directly_matches_a_plain_call() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local plain = { f = math.noise }
+        local same = true
+        for i = 1, 200 do
+            local x, y, z = i * 0.37 - 20, i * 0.11, i * -0.53
+            if math.noise(x) ~= plain.f(x) or math.noise(x, y) ~= plain.f(x, y)
+                or math.noise(x, y, z) ~= plain.f(x, y, z) or math.noise(x, nil, z) ~= plain.f(x, nil, z) then
+                same = false
+            end
+        end
+        print(same, pcall(math.noise, "a"))
+        "#,
+    );
+    assert_eq!(out.len(), 1);
+    assert!(out[0].starts_with("true false"), "{out:?}");
+}

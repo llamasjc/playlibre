@@ -613,7 +613,8 @@ pub fn play_ui(
             bevy::input::mouse::MouseScrollUnit::Pixel => wheel.delta.y / 100.0,
         };
         if notches != 0.0 {
-            session.input_changed(playlibre_script::InputChange::Wheel(notches), on_ui || scrolling.is_some());
+            session
+                .input_changed(playlibre_script::InputChange::Wheel(notches), on_ui || scrolling.is_some());
         }
         let (dx, dy) = (motion.delta.x, motion.delta.y);
         if motion.delta != Vec2::ZERO {

@@ -87,21 +87,24 @@ static LuaNode* hashpointer(const LuaTable* t, const void* p)
     return hashpow2(t, h);
 }
 
-static LuaNode* hashnum(const LuaTable* t, double n)
+// playlibre: eight whole numbers in a row get neighbouring nodes
+static LUAU_FORCEINLINE LuaNode* hashwhole(const LuaTable* t, long long k)
 {
-    // playlibre: eight whole numbers in a row get neighbouring nodes
+    uint64_t x = uint64_t(k) >> 3;
+    x ^= x >> 32;
+    x *= 0x9E3779B97F4A7C15ull;
+    uint32_t h = uint32_t(x >> 32);
+    h ^= h >> 15;
+    return hashpow2(t, h + uint32_t(k & 7));
+}
+
+static LUAU_FORCEINLINE LuaNode* hashnum(const LuaTable* t, double n)
+{
     if (n > -9007199254740992.0 && n < 9007199254740992.0)
     {
         long long k = (long long)n;
         if (double(k) == n)
-        {
-            uint64_t x = uint64_t(k) >> 3;
-            x ^= x >> 32;
-            x *= 0x9E3779B97F4A7C15ull;
-            uint32_t h = uint32_t(x >> 32);
-            h ^= h >> 15;
-            return hashpow2(t, h + uint32_t(k & 7));
-        }
+            return hashwhole(t, k);
     }
 
     static_assert(sizeof(double) == sizeof(unsigned int) * 2, "expected a 8-byte double");
@@ -1219,7 +1222,7 @@ const TValue* luaH_getnum(LuaTable* t, int key)
     else if (t->node != dummynode)
     {
         double nk = cast_num(key);
-        LuaNode* n = hashnum(t, nk);
+        LuaNode* n = hashwhole(t, key);
         for (;;)
         { // check whether `key' is somewhere in the chain
             if (ttisnumber(gkey(n)) && luai_numeq(nvalue(gkey(n)), nk))

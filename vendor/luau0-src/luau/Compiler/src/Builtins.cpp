@@ -165,6 +165,8 @@ static int getBuiltinFunctionId(const Builtin& builtin, const CompileOptions& op
             return LBF_MATH_ROUND;
         if (builtin.method == "lerp")
             return LBF_MATH_LERP;
+        if (builtin.method == "noise")
+            return LBF_MATH_NOISE;
         if (builtin.method == "isnan")
             return LBF_MATH_ISNAN;
         if (builtin.method == "isinf")
@@ -655,6 +657,9 @@ BuiltinInfo getBuiltinInfo(int bfid)
 
     case LBF_BUFFER_READINTEGER:
         return {2, 1, BuiltinInfo::Flag_NoneSafe};
+
+    case LBF_MATH_NOISE:
+        return {-1, 1};
 
     case LBF_VECTOR_MAGNITUDE:
     case LBF_VECTOR_NORMALIZE:
