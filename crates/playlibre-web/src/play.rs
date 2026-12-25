@@ -974,6 +974,8 @@ fn pause_menu(
                             ui.vertical_centered(|ui| {
                                 crate::game_menu::graphics_picker(ui, quality);
                                 ui.add_space(10.0);
+                                crate::game_menu::volume_slider(ui);
+                                ui.add_space(10.0);
                                 crate::game_menu::access_picker(ui, false);
                                 ui.add_space(10.0);
                                 if crate::game_menu::send_button(ui, &web.sending) {

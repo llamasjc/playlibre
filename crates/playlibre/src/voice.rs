@@ -333,6 +333,7 @@ where
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
                 let mut mix = shared.mix.lock().unwrap();
+                let volume = playlibre_engine::sounds::volume();
                 for frame in data.chunks_mut(channels) {
                     frac += step;
                     while frac >= 1.0 {
@@ -340,7 +341,7 @@ where
                         prev = cur;
                         cur = mix.next();
                     }
-                    frame.fill(T::from_sample_(prev + (cur - prev) * frac));
+                    frame.fill(T::from_sample_((prev + (cur - prev) * frac) * volume));
                 }
             },
             |_| {},

@@ -291,6 +291,20 @@ impl Access {
     }
 }
 
+pub fn volume_slider(ui: &mut egui::Ui) {
+    use playlibre_engine::sounds;
+    theme::label_caps(ui, "Volume");
+    ui.add_space(4.0);
+    let mut percent = (sounds::volume() * 100.0).round();
+    let response = ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).step_by(1.0).suffix("%"));
+    if response.changed() {
+        sounds::set_volume(percent / 100.0);
+    }
+    if response.drag_stopped() || (response.changed() && !response.dragged()) {
+        crate::save_volume(sounds::volume());
+    }
+}
+
 pub fn access_picker(ui: &mut egui::Ui, scale: bool) {
     let mut access = crate::access();
     let was = access;

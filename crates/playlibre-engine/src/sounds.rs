@@ -647,6 +647,17 @@ impl Plugin for SoundPlugin {
 /// locked): it makes no sound and doesn't listen.
 static SILENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static VOLUME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+pub fn volume() -> f32 {
+    f32::from_bits(VOLUME.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn set_volume(volume: f32) {
+    let volume = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 1.0 };
+    VOLUME.store(volume.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether the app is in the background, where it is silent.
 pub fn silent() -> bool {
     SILENT.load(std::sync::atomic::Ordering::Relaxed)

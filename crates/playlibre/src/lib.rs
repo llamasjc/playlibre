@@ -745,6 +745,7 @@ fn open(args: Vec<String>) {
     };
 
     playlibre_script::cores::exact_waits();
+    load_volume();
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -1099,6 +1100,24 @@ fn background_threads() -> bevy::app::TaskPoolPlugin {
         pool.on_thread_spawn = Some(std::sync::Arc::new(playlibre_script::cores::stay_back));
     }
     bevy::app::TaskPoolPlugin { task_pool_options: options }
+}
+
+#[cfg(feature = "app")]
+fn volume_file() -> std::path::PathBuf {
+    server::data_dir().join("volume")
+}
+
+#[cfg(feature = "app")]
+fn load_volume() {
+    if let Some(v) = std::fs::read_to_string(volume_file()).ok().and_then(|t| t.trim().parse().ok()) {
+        playlibre_engine::sounds::set_volume(v);
+    }
+}
+
+#[cfg(feature = "app")]
+pub(crate) fn save_volume(volume: f32) {
+    let _ = std::fs::create_dir_all(server::data_dir());
+    let _ = std::fs::write(volume_file(), volume.to_string());
 }
 
 #[cfg(feature = "app")]

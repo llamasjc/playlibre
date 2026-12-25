@@ -152,6 +152,7 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
     app.insert_resource(RenderAssetBytesPerFrame::new(UPLOAD_PER_FRAME));
     wake::setup(&mut app);
     kept_gui::add(&mut app);
+    load_volume();
     app.add_plugins(EguiPlugin::default())
         .insert_resource(load_graphics())
         .init_resource::<render_scale::RenderScale>()
@@ -260,6 +261,21 @@ pub(crate) fn save_access(access: game_menu::Access) {
     SAVED_ACCESS.set(Some(game_menu::Access { scale: 1.0, ..access }));
     if let Some(storage) = storage() {
         let _ = storage.set_item(ACCESS, &access.to_text());
+    }
+}
+
+const VOLUME: &str = "playlibre.volume";
+
+fn load_volume() {
+    let saved = storage().and_then(|s| s.get_item(VOLUME).ok().flatten());
+    if let Some(v) = saved.and_then(|t| t.trim().parse().ok()) {
+        playlibre_engine::sounds::set_volume(v);
+    }
+}
+
+pub(crate) fn save_volume(volume: f32) {
+    if let Some(storage) = storage() {
+        let _ = storage.set_item(VOLUME, &volume.to_string());
     }
 }
 

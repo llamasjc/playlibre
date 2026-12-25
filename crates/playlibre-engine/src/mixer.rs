@@ -751,8 +751,9 @@ impl Mixer {
                 None => self.echoing = 0.0,
             }
         }
+        let volume = crate::sounds::volume();
         for frame in &mut self.out {
-            *frame = frame.map(soften);
+            *frame = frame.map(|x| soften(x * volume));
         }
     }
 

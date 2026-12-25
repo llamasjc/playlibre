@@ -2442,6 +2442,8 @@ fn pause_settings(
             crate::game_menu::graphics_picker(ui, quality);
             ui.add_space(10.0);
         }
+        crate::game_menu::volume_slider(ui);
+        ui.add_space(10.0);
         crate::voice::toggle(ui);
         ui.add_space(6.0);
         crate::private_join::toggle(ui, editor.platform.under_13());
