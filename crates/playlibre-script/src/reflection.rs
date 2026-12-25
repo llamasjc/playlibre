@@ -75,6 +75,11 @@ pub(crate) fn has_property(class: &str, key: &str) -> bool {
     find(class, key).is_some() || newer(class, key).is_some()
 }
 
+/// Whether setting `key` keeps it within limits.
+pub(crate) fn has_range(class: &str, key: &str) -> bool {
+    find(class, key).is_none() && newer(class, key).is_some()
+}
+
 fn newer(class: &str, key: &str) -> Option<&'static lens::Member> {
     lens::MEMBERS.iter().find(|m| m.key == key && class_is_a(class, m.class))
 }

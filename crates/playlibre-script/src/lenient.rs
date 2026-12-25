@@ -732,15 +732,22 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
             Ok(!matches!(waits, Ok(Some(PropertyValue::Bool(false)))))
         })?,
     )?;
-    // Whether scripts bound anything to the render step, and that one drew
-    // on a picture: with neither, the engine leaves this VM alone there.
     layer.set(
-        "render_steps_bound",
-        lua.create_function(|lua, bound: bool| {
-            crate::bindings::host(lua).render_steps.set(bound);
+        "bind_render_step",
+        lua.create_function(|lua, (name, priority, f): (mlua::LuaString, f64, Function)| {
+            crate::bindings::bind_render_step(lua, &name.as_bytes(), priority, f);
             Ok(())
         })?,
     )?;
+    layer.set(
+        "unbind_render_step",
+        lua.create_function(|lua, name: mlua::LuaString| {
+            crate::bindings::unbind_render_step(lua, &name.as_bytes());
+            Ok(())
+        })?,
+    )?;
+    // Whether a script drew on a picture: if not, the engine leaves this VM
+    // alone there.
     layer.set(
         "picture_drawn",
         lua.create_function(|lua, ()| {
@@ -776,7 +783,6 @@ pub(crate) fn install(lua: &Lua, enum_lib: &Table) -> mlua::Result<()> {
     crate::web::add_to_layer(lua, &layer)?;
     crate::styles::add_to_layer(lua, &layer)?;
     let _ = crate::bindings::host(lua).every_step.set(EveryStep {
-        run_render_steps: layer.get("run_render_steps")?,
         flush_editables: layer.get("flush_editables")?,
         gui_selected: layer.get("gui_selected")?,
         mouse_behavior: layer.get("mouse_behavior")?,
@@ -803,7 +809,6 @@ pub(crate) fn layer(lua: &Lua) -> mlua::Result<Table> {
 /// The layer's functions the engine calls every step, kept so that they
 /// aren't looked up by name each time.
 pub(crate) struct EveryStep {
-    run_render_steps: Function,
     flush_editables: Function,
     gui_selected: Function,
     mouse_behavior: Function,
@@ -1067,7 +1072,9 @@ pub(crate) fn new_index(
             let _ = host.tree.borrow_mut().set_extra(id, key, plain);
             if in_database {
                 note_plain(lua, &api_name, key, &groups)?;
-                host.fast.note_plain_set(&api_name, key);
+                if !crate::reflection::has_range(&api_name, key) {
+                    host.fast.note_plain_set(&api_name, key);
+                }
             }
             fire_changed(lua, id, key)?;
             return Ok(true);
@@ -1191,7 +1198,13 @@ pub(crate) fn changed_signal(lua: &Lua, id: InstanceId, key: &str) -> mlua::Resu
     if key == "LocalTransparencyModifier" {
         crate::bindings::host(lua).fast.fade_heard.set(true);
     }
-    crate::bindings::host(lua).fast.heard.borrow_mut().insert(id);
+    {
+        let mut heard = crate::bindings::host(lua).fast.heard.borrow_mut();
+        let keys = heard.entry(id).or_default();
+        if !keys.iter().any(|k| **k == *key) {
+            keys.push(key.into());
+        }
+    }
     if WORKED_SIZES.contains(&key) {
         let now = worked_size(lua, id, key);
         let mut heard = crate::bindings::host(lua).sizes_heard.borrow_mut();
@@ -1264,18 +1277,18 @@ pub(crate) fn input_action_changed(lua: &Lua, object: &Value) -> mlua::Result<()
 }
 
 pub(crate) fn fire_changed(lua: &Lua, id: InstanceId, key: &str) -> mlua::Result<()> {
-    if !may_hear(crate::bindings::host(lua), id) {
+    if !may_hear(crate::bindings::host(lua), id, key) {
         return Ok(());
     }
     every_step(lua)?.fire_changed.call((instance_key(lua, id), key))
 }
 
-/// Whether anything in the layer may care that a member of `id` changed: a
-/// script asked for the event of one, or it is of a class the layer makes
+/// Whether anything in the layer may care that `key` of `id` changed: a
+/// script asked for its event, or it is of a class the layer makes
 /// itself (such as input actions).
-fn may_hear(host: &crate::bindings::Host, id: InstanceId) -> bool {
+fn may_hear(host: &crate::bindings::Host, id: InstanceId, key: &str) -> bool {
     host.tree.borrow().plain_class(id).is_none_or(|class| class == ClassKind::Other)
-        || host.fast.heard.borrow().contains(&id)
+        || host.fast.is_heard(id, key.as_bytes())
 }
 
 /// Hands the pictures scripts drew since the last call to the renderer.
@@ -1453,13 +1466,6 @@ pub(crate) fn mouse_behavior(lua: &Lua) -> (String, bool) {
     every_step(lua).and_then(|l| l.mouse_behavior.call(())).unwrap_or_else(|_| ("Default".into(), true))
 }
 
-pub(crate) fn run_render_steps(lua: &Lua, dt: f64) -> mlua::Result<()> {
-    if !crate::bindings::host(lua).render_steps.get() {
-        return Ok(());
-    }
-    every_step(lua)?.run_render_steps.call(dt)
-}
-
 pub(crate) fn flush_drawn(lua: &Lua) -> mlua::Result<()> {
     if !crate::bindings::host(lua).drawn.replace(false) {
         return Ok(());
@@ -1552,17 +1558,20 @@ pub(crate) fn dress_service(lua: &Lua, t: &Table, name: &'static str) -> mlua::R
     meta.set("__typeof", "Instance")?;
     meta.set(
         "__index",
-        lua.create_function(move |lua, (_t, key): (Value, String)| {
-            let (found, value): (bool, Value) =
-                layer(lua)?.get::<Function>("service_extra")?.call((name, key.as_str()))?;
-            if found {
-                return crate::reflection::or_default(lua, name, &key, value);
-            }
-            if crate::reflection::has_property(name, &key) {
-                return Ok(crate::reflection::default_value(lua, name, &key)?.unwrap_or(Value::Nil));
-            }
-            Err(mlua::Error::runtime(format!("{key} is not a valid member of {name}")))
-        })?,
+        layer(lua)?.get::<Function>("service_reader")?.call::<Function>((
+            name,
+            lua.create_function(move |lua, (_t, key): (Value, String)| {
+                let (found, value): (bool, Value) =
+                    layer(lua)?.get::<Function>("service_extra")?.call((name, key.as_str()))?;
+                if found {
+                    return crate::reflection::or_default(lua, name, &key, value);
+                }
+                if crate::reflection::has_property(name, &key) {
+                    return Ok(crate::reflection::default_value(lua, name, &key)?.unwrap_or(Value::Nil));
+                }
+                Err(mlua::Error::runtime(format!("{key} is not a valid member of {name}")))
+            })?,
+        ))?,
     )?;
     meta.set(
         "__newindex",

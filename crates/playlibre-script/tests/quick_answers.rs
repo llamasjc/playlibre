@@ -1161,3 +1161,79 @@ fn colours_and_sizes_made_quickly_are_the_same() {
         ]
     );
 }
+
+#[test]
+fn render_steps_count_as_their_scripts_time() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"game:GetService("RunService"):BindToRenderStep("busy", 1, function()
+            local t = os.clock()
+            while os.clock() - t < 0.005 do end
+        end)"#,
+    );
+    frame(&rt);
+    let times = rt.script_times();
+    assert!(times.iter().any(|(name, seconds, _)| name == "test" && *seconds >= 0.005), "{times:?}");
+}
+
+#[test]
+fn a_failing_render_step_does_not_stop_the_others() {
+    let rt = runtime();
+    run(
+        &rt,
+        r#"
+        local RunService = game:GetService("RunService")
+        RunService:BindToRenderStep("fails", 1, function() error("oops") end)
+        RunService:BindToRenderStep("waits", 2, function() task.wait() print("waited") end)
+        RunService:BindToRenderStep("after", 3, function() print("after") end)
+        "#,
+    );
+    let errors = rt.step(1.0 / 60.0);
+    assert!(errors.iter().any(|e| format!("{e:?}").contains("oops")), "{errors:?}");
+    rt.step(1.0 / 60.0);
+    let out: Vec<String> = rt.take_output().into_iter().map(|l| l.text).collect();
+    assert!(out.iter().any(|l| l == "after"), "{out:?}");
+    assert!(out.iter().any(|l| l == "waited"), "{out:?}");
+}
+
+#[test]
+fn members_with_limits_keep_to_them_when_set_again() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local cam = workspace.CurrentCamera
+        local sizes = {}
+        for _, size in { 20, 0, 30, 0 } do
+            cam.OrthographicSize = size
+            table.insert(sizes, cam.OrthographicSize)
+        end
+        print(table.concat(sizes, " "))
+        "#,
+    );
+    assert_eq!(out, ["20 0.001 30 0.001"]);
+}
+
+#[test]
+fn a_heard_member_fires_beside_one_that_is_not() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local cam = workspace.CurrentCamera
+        cam.HeadLocked = true
+        cam.HeadScale = 2
+        local n = 0
+        cam:GetPropertyChangedSignal("HeadScale"):Connect(function() n += 1 end)
+        for i = 3, 5 do
+            cam.HeadLocked = i % 2 == 0
+            cam.HeadScale = i
+        end
+        task.wait()
+        print(n, cam.HeadScale, cam.HeadLocked)
+        "#,
+    );
+    let out = if out.is_empty() { frame(&rt) } else { out };
+    assert_eq!(out, ["3 5 false"]);
+}

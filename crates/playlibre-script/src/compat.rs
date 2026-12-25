@@ -2119,6 +2119,7 @@ fn actions(lua: &Lua, t: &Table) -> mlua::Result<()> {
         lua.set_named_registry_value(ACTIONS_ORDER_KEY, order)?;
         entry.set(ACTION_ORDER, order)?;
         entry.set(ACTION_PRIORITY, priority)?;
+        crate::bindings::host(lua).character_actions.set(None);
         bound.set(name, entry)
     };
     method(
@@ -2139,6 +2140,7 @@ fn actions(lua: &Lua, t: &Table) -> mlua::Result<()> {
     )?;
     method(lua, t, UNBIND_ACTION, |lua, name: String| {
         cancel_action(lua, &name)?;
+        crate::bindings::host(lua).character_actions.set(None);
         let bound: Table = lua.named_registry_value(ACTIONS_KEY)?;
         bound.set(name, Value::Nil)
     })?;
@@ -2165,6 +2167,7 @@ fn actions(lua: &Lua, t: &Table) -> mlua::Result<()> {
         for name in names {
             cancel_action(lua, &name)?;
         }
+        crate::bindings::host(lua).character_actions.set(None);
         lua.set_named_registry_value(ACTIONS_KEY, lua.create_table()?)
     })?;
     // How an action's touch button looks and where it sits.
@@ -2192,6 +2195,16 @@ fn actions(lua: &Lua, t: &Table) -> mlua::Result<()> {
 /// (`Enum.PlayerActions.CharacterForward` and the like), so the player's own
 /// controls don't move it.
 pub(crate) fn bound_character_actions(lua: &Lua) -> mlua::Result<(bool, bool)> {
+    let known = &crate::bindings::host(lua).character_actions;
+    if let Some(known) = known.get() {
+        return Ok(known);
+    }
+    let found = find_character_actions(lua)?;
+    known.set(Some(found));
+    Ok(found)
+}
+
+fn find_character_actions(lua: &Lua) -> mlua::Result<(bool, bool)> {
     let Value::Table(bound) = lua.named_registry_value::<Value>(ACTIONS_KEY)? else {
         return Ok((false, false));
     };

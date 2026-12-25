@@ -41,7 +41,7 @@ pub(crate) struct Members {
     pub(crate) fade_heard: Cell<bool>,
     /// What scripts listen to for a change of some member that isn't one of
     /// the saved properties.
-    pub(crate) heard: RefCell<foldhash::HashSet<InstanceId>>,
+    pub(crate) heard: RefCell<foldhash::HashMap<InstanceId, Vec<Box<str>>>>,
     kinds: RefCell<Vec<foldhash::HashMap<Box<[u8]>, bool>>>,
     /// The plain properties of `reads` again, by class and the number of
     /// their name (see [`known`]).
@@ -344,6 +344,11 @@ impl Members {
         {
             known.settable = true;
         }
+    }
+
+    /// Whether a script asked for the change event of such a member of `id`.
+    pub(crate) fn is_heard(&self, id: InstanceId, key: &[u8]) -> bool {
+        self.heard.borrow().get(&id).is_some_and(|keys| keys.iter().any(|k| k.as_bytes() == key))
     }
 
     /// What such a member of `id` reads as, and whether it is known to be
@@ -682,6 +687,12 @@ fn worked_out(
             let v = root.map_or(Vec3::ZERO, |root| crate::world::velocity_in(host, tree, root));
             let ground = root.map_or(Vec3::ZERO, |root| crate::world::ground_in(host, root));
             Some(Read::Vector(crate::compat::move_direction(v - ground)))
+        }
+        b"FloorMaterial" if class == ClassKind::Humanoid => {
+            match tree.extras(id).ok()?.get("FloorMaterial") {
+                Some(PropertyValue::Enum(item @ EnumValue::Material(_))) => Some(Read::Enum(*item)),
+                _ => None,
+            }
         }
         b"WorldPosition"
             if class == ClassKind::Attachment && !playlibre_instance::skin::is_bone(tree, id) =>
@@ -1564,7 +1575,7 @@ fn write_plain(host: &Host, id: InstanceId, key: &[u8], value: PropertyValue) ->
         || std::mem::discriminant(&before) != std::mem::discriminant(&value)
         || tree.plain_class(id).is_none_or(|class| class == ClassKind::Other)
         || crate::parallel::active()
-        || host.fast.heard.borrow().contains(&id)
+        || host.fast.is_heard(id, key)
     {
         return false;
     }

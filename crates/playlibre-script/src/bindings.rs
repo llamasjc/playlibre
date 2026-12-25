@@ -552,8 +552,11 @@ pub(crate) struct Host {
     pub(crate) script_time: RefCell<ScriptTimes>,
     pub(crate) lenient_keys: RefCell<foldhash::HashSet<InstanceId>>,
     pub(crate) every_step: std::cell::OnceCell<crate::lenient::EveryStep>,
-    /// Whether scripts bound anything to the render step.
-    pub(crate) render_steps: Cell<bool>,
+    /// What scripts bound to the render step, in the order it runs.
+    render_steps: RefCell<Rc<[Rc<RenderStep>]>>,
+    /// What `compat::bound_character_actions` last found, until an action is
+    /// bound or unbound.
+    pub(crate) character_actions: Cell<Option<(bool, bool)>>,
     /// Whether a script drew on a picture since they were last sent.
     pub(crate) drawn: Cell<bool>,
     /// Worked out sizes with a change event, and what they last were (see
@@ -3101,6 +3104,51 @@ struct Handler {
     since: u64,
 }
 
+/// A function bound to the render step.
+struct RenderStep {
+    name: Box<[u8]>,
+    priority: f64,
+    bound: Cell<bool>,
+    handler: Handler,
+}
+
+/// Binds `func` to the render step, in place of what has that name.
+pub(crate) fn bind_render_step(lua: &Lua, name: &[u8], priority: f64, func: Function) {
+    unbind_render_step(lua, name);
+    let host = host(lua);
+    let script = host.current_script.borrow().clone();
+    let handler =
+        Handler { time: time_of(host, &script), script, owner: host.current_owner.get(), func, since: 0 };
+    let step = Rc::new(RenderStep { name: name.into(), priority, bound: Cell::new(true), handler });
+    let mut steps = host.render_steps.borrow_mut();
+    let mut list = steps.to_vec();
+    let at = list.partition_point(|s| s.priority <= priority);
+    list.insert(at, step);
+    *steps = list.into();
+}
+
+pub(crate) fn unbind_render_step(lua: &Lua, name: &[u8]) {
+    let mut steps = host(lua).render_steps.borrow_mut();
+    if let Some(step) = steps.iter().find(|s| *s.name == *name) {
+        step.bound.set(false);
+        *steps = steps.iter().filter(|s| s.bound.get()).cloned().collect();
+    }
+}
+
+/// Runs what is bound to the render step: lowest priority first, then in
+/// the order it was bound.
+fn run_render_steps(lua: &Lua, dt: f64) {
+    let host = host(lua);
+    let steps = host.render_steps.borrow().clone();
+    if steps.is_empty() {
+        return;
+    }
+    let args = std::iter::once(Value::Number(dt)).collect();
+    for step in steps.iter().filter(|s| s.bound.get()) {
+        run_handlers(lua, host, std::slice::from_ref(&step.handler), &args);
+    }
+}
+
 /// A signal's handlers, as of the tree's `destroys`th destroyed instance.
 struct Ready {
     destroys: u64,
@@ -3476,7 +3524,8 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         script_time: RefCell::new(Default::default()),
         lenient_keys: RefCell::new(Default::default()),
         every_step: std::cell::OnceCell::new(),
-        render_steps: Cell::new(false),
+        render_steps: RefCell::new(Rc::new([])),
+        character_actions: Cell::new(None),
         drawn: Cell::new(false),
         sizes_heard: RefCell::new(Vec::new()),
         drawn_keys: Default::default(),
@@ -4651,7 +4700,7 @@ pub(crate) fn render_step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
     let frame = || Ok(std::iter::once(Value::Number(dt)).collect());
     fire(lua, SignalKind::PreRender, frame);
     fire(lua, SignalKind::RenderStepped, frame);
-    let _ = crate::lenient::run_render_steps(lua, dt);
+    run_render_steps(lua, dt);
     crate::styles::step(lua, host(lua).clock.get());
     // Last, so pictures drawn in this frame's Heartbeat or RenderStepped
     // show this frame, together with the moves and turns of the labels

@@ -3191,36 +3191,6 @@ plain_signals("DataModel", { "Loaded", "GraphicsQualityChangeRequest" })
 -- Services that are objects of their own rather than instances
 ------------------------------------------------------------------------------
 
--- Functions bound to the render step run each frame in priority order
--- (lowest first, then in the order they were bound), after RenderStepped.
-local render_steps = {}
-local render_order = 0
--- The same functions in the order they run, until one comes or goes.
-local render_list = nil
-local function in_order()
-	local list = {}
-	for _, step in pairs(render_steps) do
-		table.insert(list, step)
-	end
-	table.sort(list, function(a, b)
-		if a.priority == b.priority then
-			return a.order < b.order
-		end
-		return a.priority < b.priority
-	end)
-	render_list = list
-	return list
-end
-function L.run_render_steps(dt)
-	for _, step in ipairs(render_list or in_order()) do
-		if render_steps[step.name] == step then
-			local ok, err = pcall(step.fn, dt)
-			if not ok then
-				task.spawn(error, err, 0)
-			end
-		end
-	end
-end
 add(methods, "RunService", {
 	BindToRenderStep = function(self, name, priority, fn)
 		if type(name) ~= "string" then
@@ -3232,15 +3202,12 @@ add(methods, "RunService", {
 		if typeof(priority) == "EnumItem" then
 			priority = priority.Value
 		end
-		render_order += 1
-		render_steps[name] = { name = name, priority = tonumber(priority) or 0, order = render_order, fn = fn }
-		render_list = nil
-		L.render_steps_bound(true)
+		L.bind_render_step(name, tonumber(priority) or 0, fn)
 	end,
 	UnbindFromRenderStep = function(_, name)
-		render_steps[name] = nil
-		L.render_steps_bound(next(render_steps) ~= nil)
-		render_list = nil
+		if type(name) == "string" then
+			L.unbind_render_step(name)
+		end
 	end,
 	IsRunMode = function()
 		return false
@@ -5815,6 +5782,28 @@ function L.service_extra(name, key)
 		end
 	end
 	return found, v
+end
+
+-- `__index` of a compat.rs service: its plain numbers and booleans, which
+-- games ask for every frame, and `rest` for all else.
+function L.service_reader(name, rest)
+	local def = SERVICE_EXTRAS[name]
+	local props = def and def.props
+	if not props then
+		return rest
+	end
+	local values = slot("service:" .. name).values
+	return function(self, key)
+		local v = values[key]
+		if v == nil then
+			v = props[key]
+		end
+		local t = type(v)
+		if t == "boolean" or t == "number" then
+			return v
+		end
+		return rest(self, key)
+	end
 end
 
 -- Sets member `key` of a compat.rs service: true if it's one it has.
