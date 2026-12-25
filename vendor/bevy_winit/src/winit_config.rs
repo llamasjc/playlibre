@@ -1,5 +1,10 @@
 use bevy_ecs::resource::Resource;
+use bevy_platform::time::Instant;
 use core::time::Duration;
+
+/// The soonest the next update may start.
+#[derive(Debug, Resource, Clone, Copy, Default)]
+pub struct NotBefore(pub Option<Instant>);
 
 /// Settings for the [`WinitPlugin`](super::WinitPlugin).
 #[derive(Debug, Resource, Clone)]

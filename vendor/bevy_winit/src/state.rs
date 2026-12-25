@@ -45,8 +45,8 @@ use crate::{
     converters::{self, convert_touch_phase},
     create_windows,
     system::{create_monitors, CachedWindow, WinitWindowPressedKeys},
-    AppSendEvent, CreateMonitorParams, CreateWindowParams, RawWinitWindowEvent, UpdateMode,
-    WinitSettings, WinitUserEvent, WINIT_WINDOWS,
+    AppSendEvent, CreateMonitorParams, CreateWindowParams, NotBefore, RawWinitWindowEvent,
+    UpdateMode, WinitSettings, WinitUserEvent, WINIT_WINDOWS,
 };
 
 /// Persistent state that is used to run the [`App`] according to the current
@@ -650,6 +650,22 @@ impl WinitAppRunnerState {
         if self.lifecycle != self.previous_lifecycle {
             self.previous_lifecycle = self.lifecycle;
             self.bevy_window_events.send(self.lifecycle);
+        }
+
+        if should_update
+            && update_mode == UpdateMode::Continuous
+            && self.startup_forced_updates == 0
+            && self.lifecycle == AppLifecycle::Running
+            && let Some(at) = self.world().get_resource::<NotBefore>().and_then(|n| n.0)
+        {
+            let left = at.saturating_duration_since(Instant::now());
+            if left > Duration::from_millis(1) {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+                self.focused_windows_state = Some(focused_windows_state);
+                return;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            std::thread::sleep(left);
         }
 
         // This is recorded before running app.update(), to run the next cycle after a correct timeout.

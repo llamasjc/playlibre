@@ -864,7 +864,7 @@ fn open(args: Vec<String>) {
         })
         .add_systems(Update, follow_lifecycle);
     }
-    // (Only on phones does this wait, which it has to do in every frame.)
+    app.init_resource::<bevy::winit::NotBefore>();
     #[cfg(any(target_os = "android", target_os = "ios"))]
     app.add_systems(Last, cap_frame_rate);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -931,8 +931,9 @@ fn follow_screen_reader(
 fn cap_frame_rate(
     monitors: Query<&bevy::window::Monitor, With<bevy::window::PrimaryMonitor>>,
     mut quality: ResMut<playlibre_engine::view::GraphicsQuality>,
-    mut last: Local<Option<std::time::Instant>>,
+    mut last: Local<Option<bevy::platform::time::Instant>>,
     mut fits_for: Local<f32>,
+    mut not_before: ResMut<bevy::winit::NotBefore>,
     time: Res<Time>,
 ) {
     let saving = power::saving();
@@ -946,12 +947,9 @@ fn cap_frame_rate(
     // the screen can show.
     let scrolling = fling::MOVING.load(std::sync::atomic::Ordering::Relaxed);
     let frame = if MOBILE { power::frame_time(saving, hz, scrolling) } else { None };
-    if let Some(frame) = frame
-        && let Some(rest) = last.and_then(|at| frame.checked_sub(at.elapsed()))
-    {
-        std::thread::sleep(rest);
-    }
-    *last = Some(std::time::Instant::now());
+    let now = bevy::platform::time::Instant::now();
+    not_before.0 = frame.zip(*last).map(|(frame, at)| at + frame).filter(|at| *at > now);
+    *last = Some(not_before.0.unwrap_or(now));
 }
 
 #[cfg(feature = "app")]
