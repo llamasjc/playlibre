@@ -401,7 +401,7 @@ pub fn worker_tids() -> Vec<i32> {
     WORKER_TIDS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-fn worker(workers: &Workers, i: usize) -> std::sync::mpsc::Sender<Task> {
+fn worker(workers: &Workers, i: usize, ready: fn()) -> std::sync::mpsc::Sender<Task> {
     let mut workers = workers.lock().unwrap_or_else(|e| e.into_inner());
     while workers.len() <= i {
         let (tx, rx) = std::sync::mpsc::channel::<Task>();
@@ -409,6 +409,7 @@ fn worker(workers: &Workers, i: usize) -> std::sync::mpsc::Sender<Task> {
             .name("parallel scripts".into())
             .spawn(move || {
                 crate::cores::stay_fast();
+                ready();
                 #[cfg(target_os = "android")]
                 WORKER_TIDS.lock().unwrap_or_else(|e| e.into_inner()).push(crate::cores::tid());
                 while let Ok(task) = rx.recv() {
@@ -422,9 +423,11 @@ fn worker(workers: &Workers, i: usize) -> std::sync::mpsc::Sender<Task> {
 }
 
 /// Runs `task` on a thread for work the main thread doesn't wait for, each
-/// `i` on its own.
+/// `i` on its own. On a computer with few cores the threads that draw and
+/// step the game go first.
 pub(crate) fn run_loose(i: usize, task: Task) {
-    worker(&LOOSE_WORKERS, i).send(task).expect("a thread for parallel scripts");
+    let ready = if cfg!(target_os = "android") { || () } else { crate::cores::stay_back };
+    worker(&LOOSE_WORKERS, i, ready).send(task).expect("a thread for parallel scripts");
 }
 
 pub(crate) fn run_all<T: Send, F: FnOnce() -> T + Send>(mut jobs: Vec<F>) -> Vec<T> {
@@ -439,7 +442,7 @@ pub(crate) fn run_all<T: Send, F: FnOnce() -> T + Send>(mut jobs: Vec<F>) -> Vec
         // SAFETY: every task reports back, even on a panic, and all are
         // waited for before returning.
         let task: Task = unsafe { std::mem::transmute(task) };
-        worker(&WORKERS, i).send(task).expect("a thread for parallel scripts");
+        worker(&WORKERS, i, || ()).send(task).expect("a thread for parallel scripts");
     }
     let mine = std::panic::catch_unwind(std::panic::AssertUnwindSafe(last));
     let mut theirs: Vec<Option<std::thread::Result<T>>> = (0..n).map(|_| None).collect();
