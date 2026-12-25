@@ -3606,7 +3606,10 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
             let parent = parent.as_ref().and_then(as_instance);
             let id = {
                 let host = host(lua);
-                let mut tree = host.tree.borrow_mut();
+                let mut tree = host
+                    .tree
+                    .try_borrow_mut()
+                    .map_err(|_| mlua::Error::runtime("Instance.new can't be called here"))?;
                 let name = if let Some(name) = crate::starts::name(&api_name) {
                     name
                 } else if other || shape.is_none() && names::stand_in(&api_name).is_some() {

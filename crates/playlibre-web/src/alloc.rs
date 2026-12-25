@@ -233,5 +233,33 @@ unsafe impl GlobalAlloc for Shared {
     }
 }
 
+struct Watched(Shared);
+
+fn watched(at: *mut u8, size: usize) -> *mut u8 {
+    if at.is_null() {
+        crate::out_of_memory(size);
+    }
+    at
+}
+
+// SAFETY: every call goes straight to `Shared`.
+unsafe impl GlobalAlloc for Watched {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        watched(unsafe { self.0.alloc(layout) }, layout.size())
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        watched(unsafe { self.0.alloc_zeroed(layout) }, layout.size())
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        unsafe { self.0.dealloc(at, layout) }
+    }
+
+    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        watched(unsafe { self.0.realloc(at, layout, size) }, size)
+    }
+}
+
 #[global_allocator]
-static ALLOC: Shared = Shared(TalcLock::new(WasmGrowAndExtend::new()));
+static ALLOC: Watched = Watched(Shared(TalcLock::new(WasmGrowAndExtend::new())));

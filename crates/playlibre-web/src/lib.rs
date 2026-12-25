@@ -76,6 +76,16 @@ use playlibre_engine::view::{EnginePlugin, EngineState, GraphicsQuality, RenderP
 use playlibre_instance::InstanceTree;
 use wasm_bindgen::prelude::*;
 
+static OUT_OF_MEMORY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn out_of_memory(size: usize) {
+    if !OUT_OF_MEMORY.swap(true, Ordering::Relaxed) {
+        let text = format!("Out of memory ({} MB more asked for)", size.div_ceil(1 << 20));
+        report_crash(&text);
+        report::out_of_memory(&text);
+    }
+}
+
 /// The phone and tablet layout isn't used in a browser yet.
 const MOBILE: bool = false;
 

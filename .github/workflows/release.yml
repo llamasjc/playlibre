@@ -119,7 +119,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libwayland-dev libxkbcommon-dev libudev-dev libasound2-dev
+            pkg-config libwayland-dev libxkbcommon-dev libudev-dev libasound2-dev libxkbcommon-x11-0
 
       - name: Make room for the LTO build
         # With fat LTO the link needed more memory than an ARM runner has, and
@@ -183,6 +183,10 @@ jobs:
           appdir="PlayLibre.AppDir"
           mkdir -p "$appdir/usr/bin" "$appdir/usr/share/applications" "$appdir/usr/share/icons/hicolor/256x256/apps"
           install -m 755 "$bin" "$appdir/usr/bin/playlibre"
+          mkdir -p "$appdir/usr/lib"
+          for lib in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
+            cp -L "$(/sbin/ldconfig -p | awk -v lib="$lib" '$1 == lib { print $NF; exit }')" "$appdir/usr/lib/$lib"
+          done
           install -m 755 packaging/linux/AppRun "$appdir/AppRun"
           cp packaging/linux/playlibre.desktop "$appdir/playlibre.desktop"
           cp packaging/linux/playlibre.desktop "$appdir/usr/share/applications/"

@@ -21,16 +21,25 @@ window.playlibreCrash = (text, version) => {
   panicked = true;
   sendCrash(HUB, text, version);
 };
-window.addEventListener('error', (e) => {
+function crashText(error) {
+  const stack = String(error?.stack || '');
+  const message = error instanceof Error ? String(error) : String(error?.message || error || '');
+  return stack.startsWith(message) ? stack : `${message}\n${stack}`.trim();
+}
+
+function failed(error) {
   if (panicked) return;
-  sendCrash(HUB, e.error?.stack || e.message);
+  const text = crashText(error);
+  if (/Module terminated|requestPointerLock/.test(text)) return;
+  sendCrash(HUB, text);
   // The player can also stop without a word of its own, by running out of memory for one.
-  if (e.error instanceof WebAssembly.RuntimeError) {
+  if (error instanceof WebAssembly.RuntimeError) {
     panicked = true;
-    stopped(String(e.error.message || e.error));
+    stopped(String(error.message || error));
   }
-});
-window.addEventListener('unhandledrejection', (e) => panicked || sendCrash(HUB, e.reason?.stack || e.reason));
+}
+window.addEventListener('error', (e) => failed(e.error || e.message));
+window.addEventListener('unhandledrejection', (e) => failed(e.reason));
 
 const sounds = [];
 if (window.AudioContext) {
@@ -97,12 +106,16 @@ async function hubSeconds() {
   return Math.floor((Date.now() + (await skew)) / 1000);
 }
 
-function browserCanPlay() {
-  const canvas = document.createElement('canvas');
-  return typeof WebAssembly === 'object' && ('gpu' in navigator || !!canvas.getContext('webgl2')) && 'WebSocket' in window;
+function webgl2() {
+  return !!document.createElement('canvas').getContext('webgl2');
+}
+
+async function browserCanPlay() {
+  return typeof WebAssembly === 'object' && 'WebSocket' in window && (webgl2() || (await webgpu()));
 }
 
 const NO_GPU = 'playlibre.webgl';
+const NO_GRAPHICS = 'This browser can’t run PlayLibre games (it needs WebGPU or WebGL 2, and WebAssembly). Try a recent Chrome, Edge, Firefox or Safari, or download the app.';
 const REJOIN = 'playlibre.rejoin';
 const REJOIN_REST = 60_000;
 const NO_THREADS = 'playlibre.nothreads';
@@ -114,6 +127,7 @@ let joinedAt = Infinity;
 let leaving = false;
 
 function useWebGL() {
+  if (!webgl2()) return false;
   try {
     sessionStorage.setItem(NO_GPU, '1');
     if (sessionStorage.getItem(NO_GPU) !== '1') return false;
@@ -348,12 +362,13 @@ async function init(gpu) {
       /* WebGL 2 below */
     }
   }
-  $('game').getContext('webgl2', {
+  const gl = $('game').getContext('webgl2', {
     antialias: false,
     depth: false,
     stencil: false,
     powerPreference: 'high-performance',
   });
+  if (!gl) throw new Error(NO_GRAPHICS);
   return loadKind('playlibre_web');
 }
 
@@ -437,8 +452,8 @@ async function main() {
     say('No game was chosen. Pick one on PlayLibre and press Play in browser.', true);
     return;
   }
-  if (!browserCanPlay()) {
-    say('This browser can’t run PlayLibre games (it needs WebGPU or WebGL 2, and WebAssembly). Try a recent Chrome, Edge, Firefox or Safari, or download the app.', true);
+  if (!(await browserCanPlay())) {
+    say(NO_GRAPHICS, true);
     return;
   }
   let player = loadPlayer();
@@ -460,7 +475,7 @@ async function main() {
   const name = me?.name || `Player${1000 + Math.floor(Math.random() * 9000)}`;
   say(me ? `Playing as ${name}.` : 'Playing as a guest. Sign in on PlayLibre to play as yourself and chat.');
   let started = start(player, me, name, title);
-  started.catch(() => {});
+  started.catch((e) => e?.message === NO_GRAPHICS && say(NO_GRAPHICS, true));
   $('go').disabled = false;
   $('go').addEventListener('click', async () => {
     if (leaving) return;

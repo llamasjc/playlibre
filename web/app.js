@@ -1015,7 +1015,7 @@ function scrub(text) {
     .split('\n')
     .map((line) => line
       .replace(/((?:password|passwd|token|secret|authorization|bearer|api_?key)[^:=\n]*[:=]).*/i, '$1 [hidden]')
-      .replace(/[^\s"'()<>\[\],;`]+@[^\s"'()<>\[\],;`]+\.[A-Za-z]{2,}/g, '[email]')
+      .replace(/[^\s"'()<>\[\],;`/:@]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![\w:/-]|\.\w)/g, '[email]')
       .replace(/\b[0-9a-fA-F]{32,}\b/g, '[hidden]')
       .replace(/[A-Za-z0-9_\-+/=]{24,}/g, (w) => (/\d/.test(w) && /[a-z]/.test(w) && /[A-Z]/.test(w) ? '[hidden]' : w)))
     .join('\n');
@@ -1043,7 +1043,9 @@ function reportLink(error) {
 function crashed(error) {
   // Answers still on their way when someone signs out find nobody signed in.
   if (leaving) return;
-  const text = String(error?.stack || error?.message || error || 'Error');
+  const stack = String(error?.stack || '');
+  const first = error instanceof Error ? String(error) : String(error?.message || error || 'Error');
+  const text = stack.startsWith(first) ? stack : `${first}\n${stack}`.trim();
   remember(text.split('\n')[0]);
   document.getElementById('crash')?.remove();
   const close = el('button', { class: 'link', 'aria-label': 'Close' }, icon(ICON.x));

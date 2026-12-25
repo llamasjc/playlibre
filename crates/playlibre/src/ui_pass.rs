@@ -269,12 +269,21 @@ fn place_view(mut asks: ResMut<UiAsks>, mut cameras: Query<&mut Camera, With<Cam
     let Some(view) = asks.view.take() else { return };
     for mut camera in &mut cameras {
         if !same_place(&camera, &view) {
-            camera.viewport = Some(view.clone());
+            camera.viewport = Some(fitted(&camera, &view));
         }
     }
 }
 
+fn fitted(camera: &Camera, view: &Viewport) -> Viewport {
+    let mut view = view.clone();
+    if let Some(size) = camera.physical_target_size() {
+        view.clamp_to_size(size);
+    }
+    view
+}
+
 fn same_place(camera: &Camera, view: &Viewport) -> bool {
+    let view = fitted(camera, view);
     camera.viewport.as_ref().is_some_and(|old| {
         old.physical_position == view.physical_position && old.physical_size == view.physical_size
     })

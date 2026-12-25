@@ -68,7 +68,12 @@ fn hide(word: &str) -> String {
 
 fn is_email(word: &str) -> bool {
     let Some((name, domain)) = word.rsplit_once('@') else { return false };
-    !name.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
+    !name.is_empty()
+        && !name.contains(['/', ':'])
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && domain.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
 }
 
 fn is_secret(word: &str) -> bool {
@@ -90,5 +95,12 @@ mod tests {
         assert_eq!(scrub("at /home/pat/x.rs and /Users/kim/y"), "at /home/~/x.rs and /Users/~/y");
         assert_eq!(scrub("C:\\Users\\Bob Smith\\AppData"), "C:\\Users\\~\\AppData");
         assert_eq!(scrub("ends /home/"), "ends /home/");
+    }
+
+    #[test]
+    fn keeps_stack_frames() {
+        let frame = "real@https://playlibre.net/player/playlibre_web.js?v=90d1:3143:20";
+        assert_eq!(scrub(frame), frame);
+        assert_eq!(scrub("from bob@example.com."), "from [email].");
     }
 }

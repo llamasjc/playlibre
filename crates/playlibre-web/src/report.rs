@@ -94,6 +94,11 @@ pub fn crashed(text: &str) {
     let _ = call("playlibreCrashed", body(String::new(), text.to_owned(), None));
 }
 
+pub fn out_of_memory(text: &str) {
+    let _ =
+        call("playlibreCrashed", json!({ "version": env!("CARGO_PKG_VERSION"), "crash": text }).to_string());
+}
+
 pub fn graphics_lost(text: &str) {
     let _ = call("playlibreGraphicsLost", body(String::new(), text.to_owned(), None));
 }
