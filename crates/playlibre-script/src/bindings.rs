@@ -845,12 +845,37 @@ pub(crate) enum Side {
 /// a local script's code (and modules it requires) is the client's, a
 /// script's is the server's. None for code no script started.
 pub(crate) fn running_side(lua: &Lua) -> Option<Side> {
-    let owner = host(lua).current_owner.get()?;
-    match host(lua).tree.borrow().class(owner).ok()? {
+    side_of(host(lua), &host(lua).tree.borrow())
+}
+
+fn side_of(host: &Host, tree: &playlibre_instance::InstanceTree) -> Option<Side> {
+    match tree.class(host.current_owner.get()?).ok()? {
         ClassKind::LocalScript => Some(Side::Client),
         ClassKind::Script => Some(Side::Server),
         _ => None,
     }
+}
+
+/// Whether a joint of a character that the running code is about to turn is
+/// turned for this screen alone: the code is a local script's, on a computer
+/// that is the server too. None where nothing has to be noted.
+pub(crate) fn turns_here(
+    host: &Host,
+    tree: &playlibre_instance::InstanceTree,
+    joint: InstanceId,
+) -> Option<bool> {
+    if host.net.borrow().role != crate::net::NetRole::Server {
+        return None;
+    }
+    let here = side_of(host, tree)? == Side::Client;
+    let mut over = tree.parent(joint).ok()?;
+    while let Some(id) = over {
+        if tree.find_first_child_of_class(id, ClassKind::Humanoid).ok()?.is_some() {
+            return Some(here);
+        }
+        over = tree.parent(id).ok()?;
+    }
+    None
 }
 
 pub(crate) fn resume_held(lua: &Lua, thread: Thread, script: &Rc<str>, owner: Option<InstanceId>) {

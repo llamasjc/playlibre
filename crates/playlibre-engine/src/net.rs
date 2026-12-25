@@ -1934,7 +1934,7 @@ pub enum SharedValue {
 
 fn snapshot(tree: &InstanceTree, id: InstanceId) -> Option<Sent> {
     Some(Sent {
-        kept: tree.keep(id)?,
+        kept: tree.keep(id)?.as_shared(),
         revision: tree.revision(id).ok()?,
         parent: tree.parent(id).ok()?,
         voxels: tree.voxels(id).ok()?.version(),
@@ -3181,6 +3181,9 @@ impl Replicator {
         let (mut shifted, mut turned) = (false, false);
         let split = self.split_motion;
         old.kept.follow(tree, id, |property, now| {
+            if tree.turned_here(id, property) {
+                return false;
+            }
             if split && matches!(property, Property::Position | Property::Orientation) {
                 if hold {
                     held = true;
@@ -3207,7 +3210,7 @@ impl Replicator {
             if was.attributes() != now.attributes() {
                 write_map_changes(&mut w.a, Some(was.attributes()), now.attributes());
             }
-            if was.extras() != now.extras() {
+            if was.extras() != now.extras() && !tree.transformed_here(id) {
                 write_map_changes(&mut w.e, Some(was.extras()), now.extras());
             }
             if was.tags() != now.tags() {

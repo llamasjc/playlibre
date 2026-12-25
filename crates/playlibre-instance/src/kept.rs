@@ -129,7 +129,25 @@ pub(crate) struct Rare {
     pub(crate) extras: NamedValues,
     /// Labels for grouping instances, kept sorted.
     pub(crate) tags: Vec<String>,
+    /// For a joint the server's own player turned with a local script.
+    pub(crate) turned: Option<Box<Turned>>,
 }
+
+/// A joint that a local script turned on the computer that is the server too:
+/// the other players aren't told, as each computer's local scripts turn joints
+/// for its own screen.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Turned {
+    /// The C0 and C1 (position, orientation) the others are to have, where it
+    /// is another one here.
+    pub(crate) shared: [Option<(Vec3, Vec3)>; 2],
+    /// Its `Transform` is a local script's too.
+    pub(crate) transform: bool,
+}
+
+/// The two halves of a joint's C0 and of its C1.
+pub(crate) const JOINT_HALVES: [(Property, Property); 2] =
+    [(Property::C0Position, Property::C0Orientation), (Property::C1Position, Property::C1Orientation)];
 
 /// What an instance without any of [`Rare`] reads.
 static NONE_RARE: std::sync::LazyLock<Rare> = std::sync::LazyLock::new(Rare::default);
@@ -207,6 +225,29 @@ impl Kept {
     pub fn get(&self, property: Property) -> Option<&PropertyValue> {
         let slot = crate::tree::prop_slot(self.class, property)?;
         self.values.get(slot).or_else(|| starting_props(self.class).get(slot))
+    }
+
+    /// Puts back what local scripts here changed for this screen alone, so
+    /// that it is as the other players are to have it.
+    pub fn as_shared(mut self) -> Self {
+        let Some(turned) = self.rare.get().turned.clone() else { return self };
+        for ((pos, turn), shared) in JOINT_HALVES.into_iter().zip(turned.shared) {
+            let Some(shared) = shared else { continue };
+            for (property, value) in [(pos, shared.0), (turn, shared.1)] {
+                let slot = crate::tree::prop_slot(self.class, property);
+                if let Some((slot, start)) = slot.and_then(|s| Some((s, starting_props(self.class).get(s)?)))
+                {
+                    self.values.store(slot, PropertyValue::Vec3(value), start);
+                }
+            }
+        }
+        if turned.transform {
+            let extras = &mut self.rare.make().extras;
+            for name in crate::tree::TRANSFORM {
+                extras.remove(name);
+            }
+        }
+        self
     }
 
     pub fn attributes(&self) -> &NamedValues {
@@ -353,6 +394,31 @@ mod tests {
         assert!(kept.follow_named(&tree, part).is_some_and(|was| was.tags().is_empty()));
         assert_eq!(kept.tags(), ["Lava"]);
         kept.follow(&tree, part, |p, _| panic!("{p:?} was taken over already"));
+    }
+
+    #[test]
+    fn a_joint_turned_here_is_kept_as_the_others_have_it() {
+        let mut tree = InstanceTree::new();
+        let joint = tree.create(ClassKind::Motor6D, "RootJoint").unwrap();
+        let up = |y| PropertyValue::Vec3(Vec3::new(0.0, y, 0.0));
+        let [(c0, _), (c1, _)] = JOINT_HALVES;
+        tree.set(joint, c0, up(1.0)).unwrap();
+        tree.note_turn(joint, false, true);
+        tree.set(joint, c0, up(2.0)).unwrap();
+        tree.note_turn(joint, false, true);
+        tree.set(joint, c0, up(3.0)).unwrap();
+        tree.note_transform(joint, true);
+        tree.set_extra(joint, crate::tree::TRANSFORM[0], Some(up(5.0))).unwrap();
+        assert!(tree.turned_here(joint, c0) && !tree.turned_here(joint, c1));
+        let shared = tree.keep(joint).unwrap().as_shared();
+        assert_eq!(shared.get(c0), Some(&up(1.0)));
+        assert!(shared.extras().is_empty());
+        assert_eq!(tree.get_vec3(joint, c0), Some(Vec3::new(0.0, 3.0, 0.0)));
+
+        tree.note_turn(joint, false, false);
+        tree.set(joint, c0, up(4.0)).unwrap();
+        assert!(!tree.turned_here(joint, c0));
+        assert_eq!(tree.keep(joint).unwrap().as_shared().get(c0), Some(&up(4.0)));
     }
 
     #[test]

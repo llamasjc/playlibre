@@ -894,7 +894,7 @@ impl Dress<'_> {
 
 /// The camera, for how far away parts are.
 type ViewCamera = (&'static GlobalTransform, &'static Projection);
-type MainCamera = (With<Camera3d>, Without<PartLink>);
+pub(crate) type MainCamera = (With<Camera3d>, Without<PartLink>, Without<crate::rehearse::Understudy>);
 
 fn put_at(
     entity: Entity,
@@ -1497,6 +1497,7 @@ impl Plugin for RenderPlugin {
         crate::seen::build(app);
         crate::ready::add(app);
         crate::pipelines::add(app);
+        crate::rehearse::build(app);
         crate::schedules::build(app);
         // (The light itself says when it changes.)
         crate::again::leave_unwatched::<LightLink>(app);
@@ -2825,10 +2826,14 @@ fn auto_quality(
     mut shadow_map: ResMut<bevy::light::DirectionalLightShadowMap>,
     mut point_map: ResMut<bevy::light::PointLightShadowMap>,
     mut cameras: Query<(Entity, &mut Projection, &mut Msaa, &mut Camera3d), With<CameraRig>>,
+    mut understudies: Query<(Entity, &mut Camera), With<crate::rehearse::Understudy>>,
+    mut images: ResMut<Assets<Image>>,
+    mut coming: ResMut<crate::rehearse::Rehearsing>,
     gpu: Option<(Res<bevy::render::renderer::RenderAdapter>, Res<bevy::render::renderer::RenderDevice>)>,
     mut sun: Query<(&mut DirectionalLight, &mut bevy::light::CascadeShadowConfig), With<Sun>>,
     mut commands: Commands,
 ) {
+    use crate::rehearse::Next;
     let cap = FPS_CAP.load(std::sync::atomic::Ordering::Relaxed);
     let paced = SCREEN_PACED.load(std::sync::atomic::Ordering::Relaxed);
     if !WEB && !quality.is_phone() && cap == 0 && !paced {
@@ -2841,21 +2846,53 @@ fn auto_quality(
         || LOADING_SCREEN.load(std::sync::atomic::Ordering::Relaxed)
         || MENU_SCREEN.load(std::sync::atomic::Ordering::Relaxed)
         || VIEW_FILLING.load(std::sync::atomic::Ordering::Relaxed);
-    if busy {
+    // In the middle of play the shaders of a new look are made first, unseen.
+    let rehearsed = quality.auto && quality.applied.is_some() && !busy && !WEB && cameras.iter().len() == 1;
+    let mut next = None;
+    if let Some((to, rehearsal)) = coming.0.as_mut() {
+        let step = rehearsal.next(time.delta_secs(), crate::rehearse::coming());
+        for (understudy, mut camera) in &mut understudies {
+            if step == Next::Draw && rehearsed {
+                camera.is_active = true;
+            } else if step != Next::Wait || !rehearsed {
+                commands.entity(understudy).despawn();
+            }
+        }
+        if step == Next::Change && rehearsed {
+            to.target = quality.target;
+            to.upscaled = quality.upscaled;
+            *quality = to.clone();
+        }
+        if step == Next::Change || !rehearsed {
+            coming.0 = None;
+        }
+        quality.hold(GraphicsQuality::SETTLE);
+    } else if busy {
         quality.hold(GraphicsQuality::SETTLE);
     } else {
+        let was = quality.clone();
         quality.frame(between.0.unwrap_or(time.delta_secs() - step.0).max(0.0));
+        if rehearsed && quality.look() != was.look() {
+            next = Some(quality.clone());
+            *quality = was;
+            quality.hold(GraphicsQuality::SETTLE);
+        }
     }
     if !quality.auto || quality.look.is_none() {
         quality.look = Some(quality.level);
     }
-    let look = quality.look();
-    let upscaled = quality.upscaled;
+    let rehearse = next.is_some();
+    let mut shown = next.unwrap_or_else(|| quality.clone());
+    let (look, upscaled) = (shown.look(), shown.upscaled);
     if quality.applied == Some((look, upscaled)) {
         return;
     }
-    quality.applied = Some((look, upscaled));
-    LOOK_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !rehearse {
+        shown.applied = Some((look, upscaled));
+        *quality = shown.clone();
+        LOOK_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let quality = &shown;
     let oit = quality.sorted_glass()
         && gpu.is_some_and(|(adapter, device)| {
             bevy::core_pipeline::oit::resolve::is_oit_supported(&adapter, &device, false)
@@ -2871,11 +2908,16 @@ fn auto_quality(
         },
         denoise: quality.sharpen(),
     };
-    for (entity, mut projection, mut samples, mut camera) in &mut cameras {
-        if let Projection::Perspective(p) = &mut *projection {
-            p.far = lens_reach(quality.view_distance(), p.fov);
-        }
-        let mut entity = commands.entity(entity);
+    for (id, mut projection, mut samples, mut camera) in &mut cameras {
+        let mut entity = if rehearse {
+            let understudy = crate::rehearse::understudy(&mut commands, id, &mut images);
+            commands.entity(understudy)
+        } else {
+            if let Projection::Perspective(p) = &mut *projection {
+                p.far = lens_reach(quality.view_distance(), p.fov);
+            }
+            commands.entity(id)
+        };
         entity.insert((quality.shadow_filter(), finish));
         if quality.small_colours() {
             entity.insert(bevy::render::camera::SmallHdr);
@@ -2896,13 +2938,23 @@ fn auto_quality(
             entity.remove::<bevy::core_pipeline::prepass::DepthPrepass>();
         }
         if oit {
-            camera.depth_texture_usages.0 |=
+            let mut lens = camera.clone();
+            lens.depth_texture_usages.0 |=
                 bevy::render::render_resource::TextureUsages::TEXTURE_BINDING.bits();
+            if rehearse {
+                entity.insert(lens);
+            } else {
+                *camera = lens;
+            }
             entity.insert(bevy::core_pipeline::oit::OrderIndependentTransparencySettings {
                 fragments_per_pixel_average: 3.0,
                 ..default()
             });
-            samples.set_if_neq(msaa);
+            if rehearse {
+                entity.insert(msaa);
+            } else {
+                samples.set_if_neq(msaa);
+            }
         } else {
             entity.remove::<bevy::core_pipeline::oit::OrderIndependentTransparencySettings>();
             if *samples != msaa {
@@ -2914,6 +2966,10 @@ fn auto_quality(
         } else {
             entity.remove::<bevy::anti_alias::smaa::Smaa>();
         }
+    }
+    if rehearse {
+        coming.0 = Some((shown, default()));
+        return;
     }
     let (cascades, size) = quality.shadow_detail();
     if shadow_map.size != size {

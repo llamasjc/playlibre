@@ -1582,6 +1582,9 @@ fn write_joint(host: &Host, id: InstanceId, key: &str, cf: CFrame) -> bool {
     else {
         return false;
     };
+    if let Some(here) = crate::bindings::turns_here(host, &tree, id) {
+        tree.note_turn(id, key == names::joint::C1, here);
+    }
     tree.set(id, pos, PropertyValue::Vec3(cf.pos)).is_ok()
         && tree.set(id, turn, PropertyValue::Vec3(cf.rot.to_orientation())).is_ok()
 }

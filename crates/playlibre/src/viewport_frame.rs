@@ -1,13 +1,16 @@
 //! Viewport frames: the little 3D pictures GUIs show (item icons and the
 //! like). The parts inside a ViewportFrame are drawn as its camera sees
 //! them, lit by its Ambient, LightColor and LightDirection, into a picture
-//! that is made again only when something in it changes.
+//! that is made again only when something in it changes. Pictures are made
+//! away from the frame (a detailed one takes tens of milliseconds), and the
+//! one before stays up until the new one is ready.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use bevy::tasks::{AsyncComputeTaskPool, Task, TaskPool, block_on, poll_once};
 use bevy_egui::egui;
 use playlibre_engine::mesh_files::{self, Model};
 use playlibre_engine::pictures;
@@ -24,25 +27,15 @@ const SAMPLES: usize = 3;
 const FORGET_AFTER: u64 = 600;
 /// Frames shown fainter than this (1 - ImageTransparency) draw nothing.
 const FAINT: f32 = 0.05;
-/// Seconds of picture making a frame may spend; once one picture has been
-/// made, the rest wait for later frames, so a screen full of new pictures
-/// fills in over a few frames instead of stalling one.
-const BUDGET: f64 = 0.004;
+/// The most pictures being made at once: the same threads do other work the
+/// game waits for.
+const AT_ONCE: usize = if cfg!(target_arch = "wasm32") { 1 } else { 4 };
 
-thread_local! {
-    /// The drawing pass the budget is for, and how much of it was used.
-    static SPENT: std::cell::Cell<(u64, f64)> = const { std::cell::Cell::new((0, 0.0)) };
-}
-
-fn within_budget(pass: u64) -> bool {
-    let (at, spent) = SPENT.get();
-    at != pass || spent < BUDGET
-}
-
-fn spend(pass: u64, began: bevy::platform::time::Instant) {
-    let (at, spent) = SPENT.get();
-    let spent = if at == pass { spent } else { 0.0 };
-    SPENT.set((pass, spent + began.elapsed().as_secs_f64()));
+/// A picture being made.
+struct Making {
+    signature: u64,
+    quick: Option<u64>,
+    task: Task<egui::ColorImage>,
 }
 
 struct Made {
@@ -51,7 +44,9 @@ struct Made {
     /// downloads it was made with: while these match, nothing inside
     /// changed and the picture is used as it is, without looking at its parts.
     quick: Option<u64>,
-    handle: egui::TextureHandle,
+    /// None until the first one is ready.
+    handle: Option<egui::TextureHandle>,
+    making: Option<Making>,
     used: u64,
 }
 
@@ -63,46 +58,51 @@ struct Picture {
 #[derive(Default)]
 struct Files {
     seen: pictures::Seen,
-    models: HashMap<String, Option<Rc<Model>>>,
-    pictures: HashMap<String, Option<Rc<Picture>>>,
+    models: HashMap<String, Option<Arc<Model>>>,
+    pictures: HashMap<String, Option<Arc<Picture>>>,
 }
+
+static FILES: Mutex<Option<Files>> = Mutex::new(None);
 
 thread_local! {
     static MADE: RefCell<(u64, HashMap<InstanceId, Made>)> = RefCell::new((0, HashMap::new()));
-    static FILES: RefCell<Files> = RefCell::new(Files::default());
 }
 
 fn files<T>(f: impl FnOnce(&mut Files) -> T) -> T {
-    FILES.with_borrow_mut(|files| {
-        match files.seen.check() {
-            pictures::Forget::All => {
-                files.models.clear();
-                files.pictures.clear();
-            }
-            pictures::Forget::Missing => {
-                files.models.retain(|_, m| m.is_some());
-                files.pictures.retain(|_, p| p.is_some());
-            }
-            pictures::Forget::Nothing => {}
+    let mut files = FILES.lock().unwrap_or_else(PoisonError::into_inner);
+    let files = files.get_or_insert_default();
+    match files.seen.check() {
+        pictures::Forget::All => {
+            files.models.clear();
+            files.pictures.clear();
         }
-        f(files)
-    })
+        pictures::Forget::Missing => {
+            files.models.retain(|_, m| m.is_some());
+            files.pictures.retain(|_, p| p.is_some());
+        }
+        pictures::Forget::Nothing => {}
+    }
+    f(files)
 }
 
-fn model(name: &str) -> Option<Rc<Model>> {
-    files(|f| f.models.entry(name.to_owned()).or_insert_with(|| mesh_files::load(name).map(Rc::new)).clone())
+fn model(name: &str) -> Option<Arc<Model>> {
+    if let Some(known) = files(|f| f.models.get(name).cloned()) {
+        return known;
+    }
+    let model = mesh_files::load(name).map(Arc::new);
+    files(|f| f.models.insert(name.to_owned(), model.clone()));
+    model
 }
 
-fn picture(name: &str) -> Option<Rc<Picture>> {
-    files(|f| {
-        f.pictures
-            .entry(name.to_owned())
-            .or_insert_with(|| {
-                let (size, pixels) = pictures::decode_png(&pictures::bytes_for(name)?)?;
-                Some(Rc::new(Picture { size, pixels }))
-            })
-            .clone()
-    })
+fn picture(name: &str) -> Option<Arc<Picture>> {
+    if let Some(known) = files(|f| f.pictures.get(name).cloned()) {
+        return known;
+    }
+    let picture = pictures::bytes_for(name)
+        .and_then(|bytes| pictures::decode_png(&bytes))
+        .map(|(size, pixels)| Arc::new(Picture { size, pixels }));
+    files(|f| f.pictures.insert(name.to_owned(), picture.clone()));
+    picture
 }
 
 /// Whether `id` is a ViewportFrame.
@@ -120,8 +120,24 @@ struct Solid {
     shape: PartShape,
     colour: Color3,
     alpha: f32,
-    model: Option<Rc<Model>>,
-    picture: Option<Rc<Picture>>,
+    model: Option<Arc<Model>>,
+    picture: Option<Arc<Picture>>,
+}
+
+/// A solid, and the names of its mesh and its picture, still to be found.
+struct Unread {
+    solid: Solid,
+    mesh: String,
+    texture: String,
+}
+
+impl Unread {
+    fn read(self) -> Solid {
+        let Self { mut solid, mesh, texture } = self;
+        solid.model = (!mesh.is_empty()).then(|| model(&mesh)).flatten();
+        solid.picture = (solid.model.is_some() && !texture.is_empty()).then(|| picture(&texture)).flatten();
+        solid
+    }
 }
 
 fn extra_color(tree: &InstanceTree, id: InstanceId, key: &str, fallback: Color3) -> Color3 {
@@ -162,7 +178,29 @@ pub fn made(what: &For) -> Option<egui::TextureId> {
     MADE.with_borrow_mut(|(clock, made)| {
         let m = made.get_mut(&what.id).filter(|m| m.quick == quick)?;
         m.used = *clock;
-        Some(m.handle.id())
+        m.handle.as_ref().map(egui::TextureHandle::id)
+    })
+}
+
+/// Puts up the picture of `id` made in the meantime. Returns whether one is
+/// being made that is still right for `quick`, and the picture there is.
+fn finished(id: InstanceId, quick: Option<u64>, ctx: &egui::Context) -> (bool, Option<egui::TextureId>) {
+    MADE.with_borrow_mut(|(_, made)| {
+        let Some(m) = made.get_mut(&id) else { return (false, None) };
+        if let Some(making) = m.making.take_if(|making| making.task.is_finished())
+            && let Some(image) = block_on(poll_once(making.task))
+        {
+            match &mut m.handle {
+                Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
+                None => {
+                    let name = format!("viewport:{id:?}");
+                    m.handle = Some(ctx.load_texture(name, image, egui::TextureOptions::LINEAR));
+                }
+            }
+            (m.signature, m.quick) = (making.signature, making.quick);
+        }
+        let going = m.making.as_ref().is_some_and(|making| quick.is_some() && making.quick == quick);
+        (going, m.handle.as_ref().map(egui::TextureHandle::id))
     })
 }
 
@@ -210,8 +248,16 @@ pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: 
         paint(texture);
         return;
     }
-    // Made now, or still to be made.
+    // Being made, or still to be made.
     crate::gui_pieces::note_moving();
+    painter.ctx().request_repaint();
+    let (going, shown) = finished(id, quick, painter.ctx());
+    if going || quick.is_some() && MADE.with_borrow(|(_, m)| m.get(&id).is_some_and(|m| m.quick == quick)) {
+        if let Some(texture) = shown {
+            paint(texture);
+        }
+        return;
+    }
     let mut solids = Vec::new();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (w, h, pictures::generation(), pictures::arrivals()).hash(&mut hasher);
@@ -245,60 +291,44 @@ pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: 
         }
         [colour.r, colour.g, colour.b, alpha].map(f32::to_bits).hash(&mut hasher);
         (shape as u8, &mesh, &texture).hash(&mut hasher);
-        let model = (!mesh.is_empty()).then(|| model(&mesh)).flatten();
-        let picture = (model.is_some() && !texture.is_empty()).then(|| picture(&texture)).flatten();
-        solids.push(Solid {
+        let solid = Solid {
             cf: CFrame::new(pos, Rotation::from_orientation(orientation)),
             size,
             shape,
             colour,
             alpha,
-            model,
-            picture,
-        });
+            model: None,
+            picture: None,
+        };
+        solids.push(Unread { solid, mesh, texture });
     }
     let signature = hasher.finish();
 
-    let texture = MADE.with_borrow_mut(|(clock, made)| {
+    MADE.with_borrow_mut(|(clock, made)| {
         *clock += 1;
         let now = *clock;
         // Pictures of frames that went away are let go now and then.
         if now.is_multiple_of(120) {
             made.retain(|_, m| now - m.used < FORGET_AFTER);
         }
-        let pass = painter.ctx().cumulative_pass_nr();
-        if let Some(m) = made.get_mut(&id) {
-            m.used = now;
-            // Over this frame's budget the old picture stays up a little
-            // longer, and is made again on a later frame.
-            if m.signature == signature {
-                m.quick = quick;
-            } else if within_budget(pass) {
-                let began = bevy::platform::time::Instant::now();
-                m.handle.set(
-                    render(&solids, cam_cf, fov, w, h, ambient, light, light_dir),
-                    egui::TextureOptions::LINEAR,
-                );
-                spend(pass, began);
-                m.signature = signature;
-                m.quick = quick;
-            }
-            return Some(m.handle.id());
+        let busy = made.values().filter(|m| m.making.is_some()).count();
+        let m =
+            made.entry(id).or_insert(Made { signature, quick: None, handle: None, making: None, used: now });
+        m.used = now;
+        if m.handle.is_some() && m.signature == signature {
+            m.quick = quick;
+        } else if m.making.is_none() && busy < AT_ONCE {
+            let pool = AsyncComputeTaskPool::get_or_init(TaskPool::default);
+            let task = pool.spawn(async move {
+                let solids: Vec<Solid> = solids.into_iter().map(Unread::read).collect();
+                render(&solids, cam_cf, fov, w, h, ambient, light, light_dir)
+            });
+            m.making = Some(Making { signature, quick, task });
         }
-        if !within_budget(pass) {
-            return None;
-        }
-        let began = bevy::platform::time::Instant::now();
-        let image = render(&solids, cam_cf, fov, w, h, ambient, light, light_dir);
-        spend(pass, began);
-        let handle =
-            painter.ctx().load_texture(format!("viewport:{id:?}"), image, egui::TextureOptions::LINEAR);
-        let tex = handle.id();
-        made.insert(id, Made { signature, quick, handle, used: now });
-        Some(tex)
     });
-    let Some(texture) = texture else { return };
-    paint(texture);
+    if let Some(texture) = shown {
+        paint(texture);
+    }
 }
 
 /// Triangles in a part's own space: corners, their normals and texture spots.
@@ -589,8 +619,8 @@ mod tests {
         let pyramid = "v -1 -1 -1\nv 1 -1 -1\nv 1 -1 1\nv -1 -1 1\nv 0 1 0\n\
             vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvt 0.5 0.5\n\
             f 1/1 2/2 3/3 4/4\nf 1/1 2/2 5/5\nf 2/2 3/3 5/5\nf 3/3 4/4 5/5\nf 4/4 1/1 5/5\n";
-        let model = Rc::new(mesh_files::parse_obj(pyramid).unwrap());
-        let green = Rc::new(Picture { size: [2, 2], pixels: [0, 255, 0, 255].repeat(4) });
+        let model = Arc::new(mesh_files::parse_obj(pyramid).unwrap());
+        let green = Arc::new(Picture { size: [2, 2], pixels: [0, 255, 0, 255].repeat(4) });
         let solids = [Solid {
             cf: CFrame::new(Vec3::new(0.0, 0.0, -10.0), Rotation::IDENTITY),
             size: Vec3::new(4.0, 4.0, 4.0),
@@ -651,13 +681,15 @@ mod tests {
         let (tree, frames) = frames_scene(6);
         let ctx = egui::Context::default();
         let made = |ids: &[InstanceId]| {
-            MADE.with_borrow(|(_, m)| ids.iter().filter(|id| m.contains_key(id)).count())
+            MADE.with_borrow(|(_, m)| {
+                ids.iter().filter(|id| m.get(id).is_some_and(|m| m.handle.is_some())).count()
+            })
         };
-        let mut after_first = 0;
-        for pass in 0..30 {
+        let mut at_once = 0;
+        let began = std::time::Instant::now();
+        while made(&frames[1..]) < 5 && began.elapsed().as_secs() < 60 {
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
                 for (i, frame) in frames.iter().enumerate() {
-                    // Big frames: each picture takes longer than the budget.
                     let at = egui::pos2(i as f32 * 310.0, 0.0);
                     draw(
                         ui.painter(),
@@ -667,12 +699,12 @@ mod tests {
                     );
                 }
             });
-            if pass == 0 {
-                after_first = made(&frames[1..]);
-            }
+            at_once =
+                at_once.max(MADE.with_borrow(|(_, m)| m.values().filter(|m| m.making.is_some()).count()));
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert_eq!(made(&frames[..1]), 0, "an almost see-through frame makes no picture");
-        assert!((1..5).contains(&after_first), "one frame makes only some of the pictures: {after_first}");
+        assert_eq!(at_once, AT_ONCE, "only some of the pictures are made at once");
         assert_eq!(made(&frames[1..]), 5, "the rest follow on later frames");
     }
 }
