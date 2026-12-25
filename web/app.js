@@ -5291,15 +5291,15 @@ function platform() {
 }
 
 const REPO = (document.querySelector('meta[name="playlibre-repo"]')?.content || '').trim();
-let release = null; // The newest release with every installer on it, once GitHub has said.
+let release = null; // The newest release, with each platform's newest installer, once GitHub has said.
 
 const INSTALLERS = ['-windows-x86_64-setup.exe', '-macos-universal.dmg', '-linux-x86_64.AppImage', '-linux-x86_64.deb'];
 const RELEASE_KEY = 'playlibre-release';
 const assetFor = (r, end) => (r.assets || []).find((a) => a.name.startsWith('playlibre-') && a.name.endsWith(end));
 
 /**
- * Asks GitHub for the newest release that has the installer for every
- * platform, once. Drafts and pre-releases are left out. The last good
+ * Asks GitHub for the newest installer for each platform, once: a release
+ * can lack one. Drafts and pre-releases are left out. The last good
  * answer is kept for when GitHub can't be asked (it allows 60 questions an
  * hour from each address).
  */
@@ -5309,17 +5309,18 @@ function loadRelease() {
   fetch(`https://api.github.com/repos/${REPO}/releases?per_page=30`, { cache: 'no-cache', headers: { Accept: 'application/vnd.github+json' } })
     .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`GitHub answered ${r.status}`))))
     .then((list) => {
-      const r = (Array.isArray(list) ? list : [])
-        .filter((x) => !x.draft && !x.prerelease && INSTALLERS.every((end) => assetFor(x, end)))
-        .sort((x, y) => new Date(y.published_at) - new Date(x.published_at))[0];
-      if (!r) throw new Error('none');
-      release = { tag: r.tag_name, assets: r.assets.map((a) => ({ name: a.name, browser_download_url: a.browser_download_url })) };
+      const all = (Array.isArray(list) ? list : [])
+        .filter((x) => !x.draft && !x.prerelease && INSTALLERS.some((end) => assetFor(x, end)))
+        .sort((x, y) => new Date(y.published_at) - new Date(x.published_at));
+      if (!all.length) throw new Error('none');
+      const assets = INSTALLERS.map((end) => all.map((x) => assetFor(x, end)).find(Boolean)).filter(Boolean);
+      release = { tag: all[0].tag_name, assets: assets.map((a) => ({ name: a.name, browser_download_url: a.browser_download_url })) };
       try { localStorage.setItem(RELEASE_KEY, JSON.stringify(release)); } catch { /* private window */ }
     })
     .catch((e) => fetch('/release.json', { cache: 'no-cache' })
       .then((r) => (r.ok ? r.json() : Promise.reject(e)))
       .then((r) => {
-        if (!r?.tag || !INSTALLERS.every((end) => assetFor(r, end))) throw e;
+        if (!r?.tag || !INSTALLERS.some((end) => assetFor(r, end))) throw e;
         release = r;
       })
       .catch(() => {

@@ -467,6 +467,7 @@ fn check(wait: Duration) -> Result<Option<Staged>, String> {
     }
     let entry = &json["files"][kind.key()];
     let (Some(name), Some(sha)) = (entry["name"].as_str(), entry["sha256"].as_str()) else {
+        *LATEST.lock().unwrap() = None;
         return Ok(None);
     };
     if name.contains(['/', '\\']) || name.starts_with('.') {

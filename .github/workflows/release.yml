@@ -545,7 +545,6 @@ jobs:
     name: Build (Android)
     needs: [check, android-lib]
     runs-on: ubuntu-latest
-    # No continue-on-error: a release without the Android app must not publish.
     timeout-minutes: 120
     env:
       PLAY: ${{ needs.check.outputs.release == 'true' && secrets.PLAY_SERVICE_ACCOUNT != '' && secrets.ANDROID_KEYSTORE != '' }}
@@ -657,7 +656,6 @@ jobs:
     needs: check
     if: needs.check.outputs.skip != 'true'
     runs-on: macos-latest
-    # No continue-on-error: a release without the iOS app must not publish.
     env:
       SIGN: ${{ secrets.IOS_CERTIFICATE != '' && secrets.IOS_PROFILE != '' }}
       UPLOAD: ${{ needs.check.outputs.release == 'true' && secrets.IOS_CERTIFICATE != '' && secrets.IOS_PROFILE != '' && secrets.APP_STORE_CONNECT_KEY != '' }}
@@ -811,14 +809,9 @@ jobs:
 
   publish:
     name: Publish
-    # The community servers and the ARM builds may be missing, also when
-    # their job was cancelled for want of a machine, which GitHub otherwise
-    # takes as a reason to skip this one. "Check files" below makes sure
-    # that everything else is there.
     if: >-
       !cancelled() && needs.check.outputs.release == 'true' && needs.build.result != 'failure'
-      && needs.mac.result == 'success' && needs.hub.result == 'success' && needs.android.result == 'success'
-      && needs.ios.result == 'success' && needs.web-player.result == 'success'
+      && needs.hub.result == 'success' && needs.web-player.result == 'success'
     needs: [check, build, mac, hub, server, android, ios, web-player]
     runs-on: ubuntu-latest
     permissions:
@@ -832,11 +825,12 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Check files
-        # Every platform but the optional ARM builds must be here, or nothing publishes.
         run: |
-          for end in -windows-x86_64-setup.exe -macos-universal.dmg -macos-universal.app.tar.gz -linux-x86_64.AppImage -linux-x86_64.deb \
-            -android.apk -android.aab "-ios*.ipa"; do
+          for end in -windows-x86_64-setup.exe -linux-x86_64.AppImage -linux-x86_64.deb; do
             compgen -G "dist/playlibre-*$end" >/dev/null || { echo "::error::Missing playlibre-*$end"; exit 1; }
+          done
+          for end in -macos-universal.dmg -macos-universal.app.tar.gz -android.apk "-ios*.ipa"; do
+            compgen -G "dist/playlibre-*$end" >/dev/null || echo "::warning::Missing playlibre-*$end"
           done
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
@@ -872,7 +866,26 @@ jobs:
           gh api "repos/$GH_REPO/releases?per_page=100" \
             --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id" |
             while read -r id; do gh api -X DELETE "repos/$GH_REPO/releases/$id"; done
+      - name: Add to published release
+        id: add
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          draft=$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq .draft 2>/dev/null) || draft=""
+          [[ "$draft" == false ]] || exit 0
+          gh release download "$TAG" --pattern SHA256SUMS.txt --output have.txt
+          cd dist
+          mapfile -t new < <(grep -vxFf ../have.txt SHA256SUMS.txt | sed 's/^[0-9a-f]*  //')
+          if ((${#new[@]})); then
+            gh release upload "$TAG" --clobber "${new[@]}"
+            lists=(SHA256SUMS.txt)
+            if [[ -f latest.json.sig ]]; then lists+=(latest.json latest.json.sig); fi
+            gh release upload "$TAG" --clobber "${lists[@]}"
+          fi
+          echo "done=true" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v2
+        if: steps.add.outputs.done != 'true'
         with:
           files: dist/*
           draft: true
@@ -893,6 +906,7 @@ jobs:
           tag_name: ${{ needs.check.outputs.tag }}
           prerelease: ${{ contains(needs.check.outputs.tag, '-') }}
       - name: Publish
+        if: steps.add.outputs.done != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
