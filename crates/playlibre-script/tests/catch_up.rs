@@ -324,3 +324,35 @@ fn particle_values_ranges_and_sequences() {
     assert_eq!(emits.len(), 2);
     assert_eq!((emits[0].1, emits[1].1), (12, 16));
 }
+
+#[test]
+fn long_remote_handlers_spread_over_frames() {
+    let rt = runtime_with_player();
+    run(
+        &rt,
+        r#"
+        local re = Instance.new("RemoteEvent")
+        re.Parent = workspace
+        local heard = {}
+        re.OnClientEvent:Connect(function(i)
+            local t = os.clock()
+            while os.clock() - t < 0.003 do end
+            table.insert(heard, i)
+            workspace:SetAttribute("Heard", table.concat(heard, ","))
+        end)
+        for i = 1, 20 do re:FireAllClients(i) end
+        "#,
+    );
+    let heard = || match rt.tree().borrow().get_attribute(rt.tree().borrow().workspace(), "Heard").unwrap() {
+        Some(PropertyValue::String(s)) => s,
+        _ => String::new(),
+    };
+    assert!(rt.step(1.0 / 60.0).is_empty());
+    let first = heard().split(',').filter(|s| !s.is_empty()).count();
+    assert!(first > 0 && first < 20, "{first} heard in the first frame");
+    for _ in 0..20 {
+        assert!(rt.step(1.0 / 60.0).is_empty());
+    }
+    let all: Vec<String> = (1..=20).map(|i| i.to_string()).collect();
+    assert_eq!(heard(), all.join(","));
+}

@@ -520,3 +520,38 @@ fn a_game_can_end_during_a_long_message_job() {
         drop(rt);
     }
 }
+
+#[test]
+fn long_event_handlers_spread_over_frames() {
+    let mut tree = InstanceTree::new();
+    let workspace = tree.workspace();
+    let done = tree.create(ClassKind::BindableEvent, "Done").unwrap();
+    tree.set_parent(done, Some(workspace)).unwrap();
+    add_script(
+        &mut tree,
+        workspace,
+        "Main",
+        r#"
+        local heard = {}
+        workspace.Done.Event:Connect(function(i)
+            local t = os.clock()
+            while os.clock() - t < 0.003 do end
+            table.insert(heard, i)
+            workspace:SetAttribute("Heard", table.concat(heard, ","))
+        end)
+        "#,
+    );
+    add_actor(&mut tree, "Worker", "for i = 1, 20 do workspace.Done:Fire(i) end");
+    let rt = start(tree);
+    let heard = |rt: &ScriptRuntime| match rt.tree().borrow().get_attribute(workspace, "Heard").unwrap() {
+        Some(PropertyValue::String(s)) => s.split(',').count(),
+        _ => 0,
+    };
+    play(&rt, 2);
+    let first = heard(&rt);
+    assert!(first > 0 && first < 20, "{first} heard in the first frame");
+    play(&rt, 20);
+    let all: Vec<String> = (1..=20).map(|i| i.to_string()).collect();
+    let heard = rt.tree().borrow().get_attribute(workspace, "Heard").unwrap();
+    assert_eq!(heard, Some(PropertyValue::String(all.join(","))));
+}

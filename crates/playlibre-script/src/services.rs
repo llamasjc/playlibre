@@ -1507,11 +1507,29 @@ pub(crate) fn fire_args_everywhere(
 }
 
 /// Hands over the server's messages to this computer's player from the last step.
+/// Like messages from a server, those sent in one step arrive over the
+/// next ones when their handlers are long.
 pub(crate) fn deliver_to_client(lua: &Lua) {
     let queued = std::mem::take(&mut *host(lua).to_client.borrow_mut());
-    for (remote, args) in queued {
+    let share = if host(lua).steady.get() {
+        std::time::Duration::MAX
+    } else if crate::RENDERING_3D.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::bindings::RESUME_BUDGET
+    } else {
+        crate::bindings::LOADING_BUDGET
+    };
+    let began = web_time::Instant::now();
+    let mut queued = queued.into_iter();
+    for (remote, args) in queued.by_ref() {
         fire_args_everywhere(lua, SignalKind::ClientEvent(remote), None, args);
+        if began.elapsed() >= share {
+            break;
+        }
     }
+    let mut to_client = host(lua).to_client.borrow_mut();
+    let sent_since = std::mem::take(&mut *to_client);
+    to_client.extend(queued);
+    to_client.extend(sent_since);
 }
 
 pub(crate) fn fire_args(lua: &Lua, signal: SignalKind, first: Option<InstanceId>, args: MultiValue) {

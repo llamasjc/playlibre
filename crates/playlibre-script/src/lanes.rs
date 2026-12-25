@@ -158,6 +158,10 @@ pub(crate) struct HostLanes {
     /// Mail for the other VMs. Behind a lock: Actor messages may be sent
     /// from parallel code.
     pub(crate) mail: Arc<Mutex<Vec<Mail>>>,
+    /// The main VM's: events left for the next step, and how long this
+    /// step's took so far.
+    later: RefCell<Vec<Mail>>,
+    mail_spent: Cell<Duration>,
     /// `SharedTableRegistry`: tables by name, for every VM.
     pub(crate) registry: Arc<Mutex<HashMap<String, crate::shared_table::SharedTable>>>,
 }
@@ -178,6 +182,8 @@ impl HostLanes {
             serial: RefCell::default(),
             to_stop: Shared::new(Vec::new(), "disabling scripts"),
             mail: Arc::default(),
+            later: RefCell::default(),
+            mail_spent: Cell::new(Duration::ZERO),
             registry: Arc::default(),
         }
     }
@@ -197,6 +203,8 @@ impl HostLanes {
             serial: RefCell::default(),
             to_stop: self.to_stop.share(),
             mail: self.mail.clone(),
+            later: RefCell::default(),
+            mail_spent: Cell::new(Duration::ZERO),
             registry: self.registry.clone(),
         }
     }
@@ -555,16 +563,33 @@ fn errors_of(lua: &Lua, extra: impl IntoIterator<Item = ScriptError>) -> Vec<Scr
 
 /// Hands the mail to every VM, those made since the step began too: a new
 /// Actor may be sent something in the step its scripts start in.
+///
+/// Events go on only while the step's share lasts: when workers finish
+/// many jobs at once, their handlers are spread over the next frames.
 fn deliver_mail(vms: &[Lua]) -> Vec<ScriptError> {
     let mut errors = Vec::new();
+    let main = host(&vms[0]);
+    let share = if main.steady.get() {
+        Duration::MAX
+    } else if crate::RENDERING_3D.load(std::sync::atomic::Ordering::Relaxed) {
+        RESUME_BUDGET
+    } else {
+        LOADING_BUDGET
+    };
     for _ in 0..8 {
-        let mail = std::mem::take(&mut *host(&vms[0]).lanes.mail.lock().unwrap_or_else(|e| e.into_inner()));
+        let mail = std::mem::take(&mut *main.lanes.mail.lock().unwrap_or_else(|e| e.into_inner()));
         if mail.is_empty() {
             break;
         }
         let vms = vms_here(&vms[0]);
         for m in mail {
             let Some(m) = keep_for_away(&vms[0], m) else { continue };
+            let spent = main.lanes.mail_spent.get();
+            if matches!(m, Mail::Signal { .. }) && (spent >= share || !main.lanes.later.borrow().is_empty()) {
+                main.lanes.later.borrow_mut().push(m);
+                continue;
+            }
+            let began = web_time::Instant::now();
             for lua in &vms {
                 let i = host(lua).lanes.index.get();
                 let result = match &m {
@@ -582,9 +607,25 @@ fn deliver_mail(vms: &[Lua]) -> Vec<ScriptError> {
                 }
                 errors.extend(crate::bindings::take_errors(lua));
             }
+            if matches!(m, Mail::Signal { .. }) {
+                main.lanes.mail_spent.set(spent + began.elapsed());
+            }
         }
     }
     errors
+}
+
+/// Puts the events left last step first in line again.
+fn bring_back_mail(main: &Lua) {
+    let lanes = &host(main).lanes;
+    lanes.mail_spent.set(Duration::ZERO);
+    let mut later = std::mem::take(&mut *lanes.later.borrow_mut());
+    if later.is_empty() {
+        return;
+    }
+    let mut mail = lanes.mail.lock().unwrap_or_else(|e| e.into_inner());
+    later.append(&mut mail);
+    *mail = later;
 }
 
 /// Keeps a message for an Actor whose lane is away until that is back.
@@ -722,6 +763,7 @@ pub(crate) fn step(main: &Lua, dt: f64) -> Vec<ScriptError> {
 /// The serial part of a step, up to RenderStepped.
 pub(crate) fn advance(main: &Lua, dt: f64) -> Vec<ScriptError> {
     stop_disabled(main);
+    bring_back_mail(main);
     bring_back(main, |_| false);
     let vms = vms_here(main);
     for vm in &vms {
