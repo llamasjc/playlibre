@@ -1307,17 +1307,29 @@ impl PlaySession {
     /// The player clicked a part. Fires its click detector if it has one and
     /// the character is close enough. Returns whether the part was clickable.
     pub fn click_part(&mut self, part: InstanceId) -> bool {
-        if self.runtime.net_role() == NetRole::Client {
-            let clickable = click_detector(&self.runtime.tree().borrow(), part).is_some();
-            if clickable {
-                self.send_to_server(crate::net::ClientSays::Click(part));
-            }
-            return clickable;
+        // (The player's own scripts hear it here, the server's there.)
+        let clickable = click_detector(&self.runtime.tree().borrow(), part).is_some();
+        if clickable && self.runtime.net_role() == NetRole::Client {
+            self.send_to_server(crate::net::ClientSays::Click(part));
         }
-        match self.local() {
-            Some(index) => self.click_part_for(index, part),
-            None => false,
+        if let Some(index) = self.local() {
+            self.click_part_for(index, part);
         }
+        clickable
+    }
+
+    /// The part a press along the cursor ray from `origin` along `dir`
+    /// lands on: the nearest one, seen or not, that isn't the player's own
+    /// character and that rays can hit (`CanQuery`).
+    pub fn pointed_at(&self, origin: Vec3, dir: Vec3) -> Option<InstanceId> {
+        let own = self.character().map(|c| c.model);
+        let tree = self.runtime.tree().borrow();
+        self.physics.look_again(&tree);
+        let hit = self.physics.raycast(&tree, origin, dir * 5000.0, |part| {
+            tree.get_bool(part, Property::CanQuery) != Some(false)
+                && own.is_none_or(|own| !tree.is_descendant_of(part, own).unwrap_or(false))
+        });
+        hit.map(|hit| hit.part)
     }
 
     /// Whether pressing on `part` would drag it (it, or the model it is
@@ -2661,6 +2673,12 @@ impl PlaySession {
             let physics_began = web_time::Instant::now();
             let result = self.physics.step(&mut tree, dt);
             physics_time = physics_began.elapsed().as_secs_f64();
+            for avatar in &self.avatars {
+                if let Some(c) = avatar.character.filter(|_| avatar.moves_itself(&tree)) {
+                    self.physics.feel_ground(&tree, c.model, c.root);
+                    c.share_moving(&mut tree, &self.physics);
+                }
+            }
             for part in self.breaking.hit(&tree, &result.touches, &before) {
                 self.breaking.shatter(&mut tree, &mut self.physics, part, None);
             }

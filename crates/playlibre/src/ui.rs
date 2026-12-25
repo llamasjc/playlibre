@@ -1094,7 +1094,10 @@ pub fn editor_ui(
                 return false;
             };
             gui::ray_at(&ctx, (cam, gt), p)
-                .and_then(|ray| viewport::pick(&tree_rc.borrow(), ray))
+                .and_then(|ray| {
+                    let (o, d) = cursor_ray(ray);
+                    session.pointed_at(o, d)
+                })
                 .is_some_and(|part| session.draggable(part))
         };
         let touched = editor.touch.show(&ctx, central, &input_rects, drags);
@@ -1102,18 +1105,18 @@ pub fn editor_ui(
             let ray = |p: egui::Pos2| {
                 let (cam, gt, _, _) = cameras.single().ok()?;
                 let ray = gui::ray_at(&ctx, (cam, gt), p)?;
-                Some((ray, cursor_ray(ray)))
+                Some(cursor_ray(ray))
             };
             match drag {
                 crate::touch::DragTouch::Start(p) => {
-                    if let Some((ray, (o, d))) = ray(p)
-                        && let Some(part) = viewport::pick(&tree_rc.borrow(), ray)
+                    if let Some((o, d)) = ray(p)
+                        && let Some(part) = engine.session.as_ref().and_then(|s| s.pointed_at(o, d))
                     {
                         actions.push(Action::DragStart(part, o, d, false));
                     }
                 }
                 crate::touch::DragTouch::Move(p) => {
-                    if let Some((_, (o, d))) = ray(p) {
+                    if let Some((o, d)) = ray(p) {
                         actions.push(Action::DragMove(o, d, false));
                     }
                 }
@@ -1427,20 +1430,22 @@ pub fn editor_ui(
                     actions.push(Action::FocusTextBox(Some(id), false));
                 }
             }
-            Some(_) if playing => {}
+            // (A see-through panel over the screen lets the click through.)
+            _ if playing && boxes.input.is_some() => {}
+            _ if playing => {
+                let (o, d) = cursor_ray(ray);
+                if let Some(part) = engine.session.as_ref().and_then(|s| s.pointed_at(o, d)) {
+                    actions.push(Action::ClickPart(part));
+                }
+            }
             Some((id, _)) => {
                 editor.reveal_selection = true;
                 actions.push(Action::Select(Some(id)));
             }
             None => {
                 let hit = viewport::pick(&tree_rc.borrow(), ray);
-                match hit {
-                    Some(part) if playing => actions.push(Action::ClickPart(part)),
-                    _ => {
-                        editor.reveal_selection = hit.is_some();
-                        actions.push(Action::Select(hit));
-                    }
-                }
+                editor.reveal_selection = hit.is_some();
+                actions.push(Action::Select(hit));
             }
         }
     }
@@ -1456,14 +1461,11 @@ pub fn editor_ui(
         if pressed
             && !dragging
             && over_view
-            && gui_hit.is_none()
-            && on_hotbar.is_none()
-            && on_prompt.is_none()
-            && let Some(ray) = ray
-            && let Some(part) = viewport::pick(&tree_rc.borrow(), ray)
-            && engine.session.as_ref().is_some_and(|s| s.draggable(part))
+            && !on_ui
+            && let Some((o, d)) = ray.map(cursor_ray)
+            && let Some(session) = engine.session.as_ref()
+            && let Some(part) = session.pointed_at(o, d).filter(|p| session.draggable(*p))
         {
-            let (o, d) = cursor_ray(ray);
             actions.push(Action::DragStart(part, o, d, ctrl));
         } else if dragging && down {
             if let Some(ray) = ray {

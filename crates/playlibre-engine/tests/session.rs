@@ -234,6 +234,34 @@ fn guis_are_copied_and_parts_can_be_clicked() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+/// Games click machines by an invisible box round them, and hang effects on
+/// big parts round the camera that rays don't see.
+#[test]
+fn a_press_lands_on_invisible_boxes_but_not_on_parts_rays_miss() {
+    let mut tree = InstanceTree::new();
+    let ws = tree.workspace();
+    let slab = |tree: &mut InstanceTree, name: &str, y: f32| {
+        let part = tree.create(ClassKind::Part, name).unwrap();
+        tree.set(part, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+        tree.set(part, Property::Size, PropertyValue::Vec3(Vec3::new(8.0, 1.0, 8.0))).unwrap();
+        tree.set(part, Property::Position, PropertyValue::Vec3(Vec3::new(0.0, y, 0.0))).unwrap();
+        tree.set_parent(part, Some(ws)).unwrap();
+        part
+    };
+    slab(&mut tree, "Chest", 0.0);
+    let hitbox = slab(&mut tree, "Hitbox", 5.0);
+    let weather = slab(&mut tree, "Weather", 20.0);
+    for part in [hitbox, weather] {
+        tree.set(part, Property::Transparency, PropertyValue::Number(1.0)).unwrap();
+        tree.set(part, Property::CanCollide, PropertyValue::Bool(false)).unwrap();
+    }
+    tree.set(weather, Property::CanQuery, PropertyValue::Bool(false)).unwrap();
+    let session = start_on(tree, false).unwrap();
+    let down = Vec3::new(0.0, -1.0, 0.0);
+    assert_eq!(session.pointed_at(Vec3::new(0.0, 50.0, 0.0), down), Some(hitbox));
+    assert_eq!(session.pointed_at(Vec3::new(30.0, 50.0, 0.0), down), None);
+}
+
 #[test]
 fn a_click_detector_in_a_model_clicks_its_parts() {
     let mut tree = world();
