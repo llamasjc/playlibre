@@ -28,6 +28,7 @@ use bevy::platform::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
 use web_time::Instant;
 
@@ -1600,6 +1601,8 @@ pub(crate) struct Joined {
     started: HashSet<InstanceId>,
     /// The input last sent.
     sent_input: Option<(CharacterInput, Instant)>,
+    /// Something the player did is on its way out.
+    called: bool,
     /// Seconds since movers last pushed parts here (they do each physics tick).
     movers_wait: f32,
     /// Whether the lost connection has been reported.
@@ -1814,6 +1817,26 @@ const PARTS_PER_MESSAGE: usize = 5;
 /// times as fast, and looking through the game for changes every one of
 /// those frames would slow it down for nothing.
 const SEND_EVERY: f32 = 1.0 / 64.0;
+
+/// A player on this computer did something its server should hear of.
+static CALLED: Mutex<bool> = Mutex::new(false);
+static CALL: Condvar = Condvar::new();
+
+/// Call before a step: it hears of everything done until now.
+pub fn hear_calls() {
+    *CALLED.lock().unwrap_or_else(PoisonError::into_inner) = false;
+}
+
+/// Waits until `end`, or from `soonest` on for a player on this computer to do
+/// something. Returns whether one did.
+pub fn wait_for_call(soonest: Instant, end: Instant) -> bool {
+    std::thread::sleep(soonest.min(end).saturating_duration_since(Instant::now()));
+    let called = CALLED.lock().unwrap_or_else(PoisonError::into_inner);
+    let left = end.saturating_duration_since(Instant::now());
+    let (mut called, _) =
+        CALL.wait_timeout_while(called, left, |called| !*called).unwrap_or_else(PoisonError::into_inner);
+    std::mem::take(&mut *called)
+}
 
 /// Counts the time since the last send. Gives back how much game time the
 /// send that is due now covers, if one is.
@@ -3544,6 +3567,14 @@ impl Focus<'_> {
 }
 
 impl Joined {
+    fn send_now(&mut self) {
+        self.conn.flush();
+        if std::mem::take(&mut self.called) && self.conn.is_local() {
+            *CALLED.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            CALL.notify_all();
+        }
+    }
+
     pub(crate) fn local(&self, bits: u64) -> Option<InstanceId> {
         self.ids.get(&bits).copied()
     }
@@ -4479,6 +4510,7 @@ impl PlaySession {
             me: None,
             started: HashSet::new(),
             sent_input: None,
+            called: false,
             movers_wait: 0.0,
             reported: false,
             owning: false,
@@ -5033,6 +5065,14 @@ impl PlaySession {
             },
         };
         joined.conn.send(&message);
+        joined.called = true;
+    }
+
+    /// Has the next step's changes sent whenever the last ones were.
+    pub fn answer_now(&mut self) {
+        if let Link::Host(host) = &mut self.link {
+            host.sends.owed = host.sends.owed.max(SEND_EVERY);
+        }
     }
 
     // --- Hosting -----------------------------------------------------------
@@ -5834,6 +5874,50 @@ impl PlaySession {
 
     // --- Joined ------------------------------------------------------------
 
+    /// Sends the host what scripts here fired and asked it.
+    fn send_calls(&mut self, joined: &mut Joined) {
+        let tree = self.runtime.tree().clone();
+        for message in self.runtime.take_net_messages() {
+            match message {
+                NetMessage::ServerEvent { remote, mut args } => {
+                    let Some(r) = joined.back.get(&remote).copied() else { continue };
+                    joined.to_host(&mut args);
+                    let fire = json!({ "t": "fire", "r": r, "a": args, "v": joined.timeline.shown().map(clock_json) });
+                    let unreliable = playlibre_script::is_unreliable(&tree.borrow(), remote);
+                    if !(unreliable && joined.send_fast(&fire, Instant::now())) {
+                        joined.conn.send(&fire);
+                        joined.called |= !unreliable;
+                    }
+                }
+                NetMessage::Invoke { call, remote, mut args } => {
+                    let Some(r) = joined.back.get(&remote).copied() else {
+                        // Made here, so the server has never heard of it.
+                        self.runtime.deliver_invoke_result(
+                            call,
+                            false,
+                            json!("that RemoteFunction isn't on the server"),
+                        );
+                        continue;
+                    };
+                    if joined.conn.closed {
+                        self.runtime.deliver_invoke_result(
+                            call,
+                            false,
+                            json!("lost the connection to the server"),
+                        );
+                        continue;
+                    }
+                    joined.to_host(&mut args);
+                    let seen = joined.timeline.shown().map(clock_json);
+                    joined.conn.send(&json!({ "t": "invoke", "call": call, "r": r, "a": args, "v": seen }));
+                    joined.calls.insert(call);
+                    joined.called = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// One step of a joined game: take in what the host sent, run our local
     /// scripts, and send our input and what our scripts sent.
     pub(crate) fn client_step(&mut self, dt: f32, input: CharacterInput) {
@@ -5841,6 +5925,11 @@ impl PlaySession {
         self.note_writes(true);
         let tree = self.runtime.tree().clone();
         let started = Instant::now();
+        // What the player just did needn't wait for this step to be done.
+        if joined.me.is_some() {
+            self.send_calls(&mut joined);
+            joined.send_now();
+        }
         let read_before = joined.conn.bytes_read;
         let incoming = joined.conn.receive_all();
         let received = started.elapsed().as_secs_f64();
@@ -6295,43 +6384,7 @@ impl PlaySession {
             joined.sent_input = Some((input, now));
             joined.conn.send(&move_json(input));
         }
-        for message in self.runtime.take_net_messages() {
-            match message {
-                NetMessage::ServerEvent { remote, mut args } => {
-                    let Some(r) = joined.back.get(&remote).copied() else { continue };
-                    joined.to_host(&mut args);
-                    let fire = json!({ "t": "fire", "r": r, "a": args, "v": joined.timeline.shown().map(clock_json) });
-                    let unreliable = playlibre_script::is_unreliable(&tree.borrow(), remote);
-                    if !(unreliable && joined.send_fast(&fire, Instant::now())) {
-                        joined.conn.send(&fire);
-                    }
-                }
-                NetMessage::Invoke { call, remote, mut args } => {
-                    let Some(r) = joined.back.get(&remote).copied() else {
-                        // Made here, so the server has never heard of it.
-                        self.runtime.deliver_invoke_result(
-                            call,
-                            false,
-                            json!("that RemoteFunction isn't on the server"),
-                        );
-                        continue;
-                    };
-                    if joined.conn.closed {
-                        self.runtime.deliver_invoke_result(
-                            call,
-                            false,
-                            json!("lost the connection to the server"),
-                        );
-                        continue;
-                    }
-                    joined.to_host(&mut args);
-                    let seen = joined.timeline.shown().map(clock_json);
-                    joined.conn.send(&json!({ "t": "invoke", "call": call, "r": r, "a": args, "v": seen }));
-                    joined.calls.insert(call);
-                }
-                _ => {}
-            }
-        }
+        self.send_calls(&mut joined);
         let out = std::mem::take(&mut self.voice.out);
         if joined.me.is_some() {
             for d in out {
@@ -6355,7 +6408,7 @@ impl PlaySession {
         if joined.conn.due_keep_alive(now) {
             joined.conn.send(&json!({ "t": "ka" }));
         }
-        joined.conn.flush();
+        joined.send_now();
         self.link = Link::Client(joined);
     }
 

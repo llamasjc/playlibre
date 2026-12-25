@@ -12,6 +12,8 @@ use playlibre_engine::{CharacterInput, LogEntry, LogLevel, PlaySession};
 use playlibre_instance::InstanceTree;
 
 const KEEP_DATA_EVERY: Duration = Duration::from_secs(10);
+/// A server with steps longer than this takes each in its turn.
+const SLOW_STEP: Duration = Duration::from_millis(8);
 
 pub struct LocalServer {
     pub address: SocketAddr,
@@ -83,6 +85,7 @@ fn run(session: &mut PlaySession, stop: &AtomicBool, log: &mpsc::Sender<LogEntry
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f32().min(0.25);
         last = now;
+        playlibre_engine::net::hear_calls();
         let stepped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             session.step(dt, CharacterInput::default())
         }));
@@ -108,10 +111,14 @@ fn run(session: &mut PlaySession, stop: &AtomicBool, log: &mpsc::Sender<LogEntry
         }
         next += frame;
         let now = Instant::now();
-        if next > now {
-            std::thread::sleep(next - now);
-        } else {
+        if next <= now {
             next = now;
+        } else {
+            let soonest = if now - last > SLOW_STEP { next } else { last + frame / 2 };
+            if playlibre_engine::net::wait_for_call(soonest, next) {
+                session.answer_now();
+                next = next.min(Instant::now());
+            }
         }
     }
     session.stop();
