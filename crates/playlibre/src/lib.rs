@@ -16,6 +16,7 @@
 
 #![cfg_attr(not(feature = "app"), allow(dead_code))]
 
+#[cfg(not(target_os = "android"))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

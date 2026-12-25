@@ -58,6 +58,8 @@ qrcode = { version = "0.14", default-features = false }
 # Which language the computer is set to, for the app's text.
 sys-locale = { version = "0.3", optional = true }
 cpal = { version = "0.17", optional = true }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
 mimalloc.workspace = true
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
