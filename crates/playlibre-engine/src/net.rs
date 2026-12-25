@@ -84,6 +84,7 @@ const PACKED_HEAD: usize = 5;
 const MAX_BACKLOG: usize = 64 * 1024 * 1024;
 const MAX_QUEUED: usize = 100_000;
 const SEND_AHEAD: usize = 2 * 1024 * 1024;
+const WRITER_GIVES_UP: Duration = Duration::from_secs(10);
 /// A player's connection is behind when more than [`BEHIND`] is unsent, or
 /// more than [`ON_WAY`] is on the way and not yet taken in, past what it
 /// took in over the last [`RATE_TIME`]: its changes wait and go together
@@ -365,6 +366,71 @@ pub(crate) struct Conn {
     /// The datagram lane beside this connection, once the keys are agreed
     /// (see [`crate::lane`]).
     pub(crate) lane: Option<Lane>,
+    writer: Option<Writer>,
+}
+
+struct Writer {
+    bytes: Sender<Vec<u8>>,
+    waiting: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    gone: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Writer {
+    fn start(mut stream: TcpStream) -> Option<Self> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (bytes, inbox) = channel::<Vec<u8>>();
+        let waiting = std::sync::Arc::new(AtomicUsize::new(0));
+        let failed = std::sync::Arc::new(AtomicBool::new(false));
+        let gone = std::sync::Arc::new(AtomicBool::new(false));
+        let (left, broke, quit) = (waiting.clone(), failed.clone(), gone.clone());
+        std::thread::Builder::new()
+            .name("net writer".into())
+            .spawn(move || {
+                for buf in inbox {
+                    let mut at = 0;
+                    let mut stuck: Option<Instant> = None;
+                    while at < buf.len() {
+                        match stream.write(&buf[at..]) {
+                            Ok(0) => return broke.store(true, Ordering::Relaxed),
+                            Ok(n) => {
+                                count_out(n);
+                                at += n;
+                                left.fetch_sub(n, Ordering::Relaxed);
+                                stuck = None;
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                let since = *stuck.get_or_insert_with(Instant::now);
+                                if quit.load(Ordering::Relaxed) && since.elapsed() > WRITER_GIVES_UP {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                            Err(_) => return broke.store(true, Ordering::Relaxed),
+                        }
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { bytes, waiting, failed, gone })
+    }
+
+    fn waiting(&self) -> usize {
+        self.waiting.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn send(&self, bytes: Vec<u8>) -> bool {
+        let n = bytes.len();
+        self.waiting.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        !self.failed.load(std::sync::atomic::Ordering::Relaxed) && self.bytes.send(bytes).is_ok()
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.gone.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 static NET_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -543,6 +609,7 @@ impl Conn {
             keeps_alive: false,
             typed: false,
             lane: None,
+            writer: None,
         };
         if side == Side::Joining {
             conn.unsent.extend_from_slice(MAGIC);
@@ -620,7 +687,7 @@ impl Conn {
             self.plain_out.push(b'\n');
         }
         self.said = Instant::now();
-        if self.unsent.len() + self.plain_out.len() > MAX_BACKLOG {
+        if self.unsent_len() > MAX_BACKLOG {
             self.closed = true;
         }
     }
@@ -635,7 +702,7 @@ impl Conn {
 
     /// How much is waiting to go out, so a newcomer's world can be paced.
     fn unsent_len(&self) -> usize {
-        self.plain_out.len() + self.unsent.len()
+        self.plain_out.len() + self.unsent.len() + self.writer.as_ref().map_or(0, Writer::waiting)
     }
 
     /// Plain bytes straight into the outgoing stream, for tests that need
@@ -668,7 +735,7 @@ impl Conn {
             }
             self.plain_out.clear();
         }
-        if self.unsent.len() + self.plain_out.len() > MAX_BACKLOG {
+        if self.unsent_len() > MAX_BACKLOG {
             self.closed = true;
         }
     }
@@ -717,6 +784,15 @@ impl Conn {
 
     pub(crate) fn flush(&mut self) {
         self.seal();
+        if let Some(writer) = &self.writer {
+            if !self.closed && !self.unsent.is_empty() {
+                self.bytes_sent += self.unsent.len() as u64;
+                if !writer.send(std::mem::take(&mut self.unsent)) {
+                    self.closed = true;
+                }
+            }
+            return;
+        }
         while !self.closed && !self.unsent.is_empty() {
             match self.stream.write(&self.unsent) {
                 Ok(0) => self.closed = true,
@@ -725,7 +801,19 @@ impl Conn {
                     self.unsent.drain(..n);
                     self.bytes_sent += n as u64;
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if self.side == Side::Hosting
+                        && self.ready()
+                        && cfg!(not(target_arch = "wasm32"))
+                        && let Wire::Tcp(stream) = &self.stream
+                    {
+                        self.writer = stream.try_clone().ok().and_then(Writer::start);
+                        if self.writer.is_some() {
+                            self.flush();
+                        }
+                    }
+                    break;
+                }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => self.closed = true,
             }
