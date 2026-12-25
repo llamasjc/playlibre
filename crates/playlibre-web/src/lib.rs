@@ -14,6 +14,7 @@
 //! `packaging/web/build-player.sh`.
 #![cfg(target_arch = "wasm32")]
 
+mod alloc;
 mod assets;
 #[path = "../../playlibre/src/emoji.rs"]
 mod emoji;
@@ -73,13 +74,6 @@ use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryE
 use playlibre_engine::view::{EnginePlugin, EngineState, GraphicsQuality, RenderPlugin, Upkeep, slow_card};
 use playlibre_instance::InstanceTree;
 use wasm_bindgen::prelude::*;
-
-#[cfg(target_feature = "atomics")]
-mod alloc;
-
-#[cfg(not(target_feature = "atomics"))]
-#[global_allocator]
-static ALLOC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
 
 /// The phone and tablet layout isn't used in a browser yet.
 const MOBILE: bool = false;
