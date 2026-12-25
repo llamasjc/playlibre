@@ -4278,11 +4278,11 @@ fn camera_controls(
         let looking = held || (first_person(&rig) && !capture.keyboard);
         motion_between.turning |= looking;
         if looking {
-            rig.yaw -= motion.delta.x * 0.005;
-            rig.pitch = (rig.pitch - motion.delta.y * 0.005).clamp(-1.4, 1.4);
+            rig.yaw -= motion.delta.x * crate::camera::MOUSE_TURN.0;
+            rig.pitch -= motion.delta.y * crate::camera::MOUSE_TURN.1;
         }
         rig.yaw -= turn.x;
-        rig.pitch = (rig.pitch + turn.y).clamp(-1.4, 1.4);
+        rig.pitch = (rig.pitch + turn.y).clamp(-crate::camera::MOST_PITCH, crate::camera::MOST_PITCH);
         // Following, the comma and full stop keys swing the camera round
         // in steps, and I and O zoom, as well as the mouse.
         let mut zoom_lines = scroll_lines + pad_zoom;
@@ -4995,13 +4995,14 @@ fn turn_with_script(rig: &mut CameraRig, told: Option<CameraPose>, orientation: 
         let tilt = orientation.x - before.x;
         if turn.is_finite() && tilt.is_finite() {
             rig.yaw += turn.to_radians();
-            rig.pitch = (rig.pitch + tilt.to_radians()).clamp(-1.4, 1.4);
+            rig.pitch =
+                (rig.pitch + tilt.to_radians()).clamp(-crate::camera::MOST_PITCH, crate::camera::MOST_PITCH);
         }
     } else {
         let (yaw, pitch, _) = crate::physics::orientation_quat(orientation).to_euler(EulerRot::YXZ);
         if yaw.is_finite() && pitch.is_finite() {
             rig.yaw = yaw;
-            rig.pitch = pitch.clamp(-1.4, 1.4);
+            rig.pitch = pitch.clamp(-crate::camera::MOST_PITCH, crate::camera::MOST_PITCH);
         }
     }
 }
@@ -5315,7 +5316,7 @@ fn lock_cursor(
         } else if locked_at.is_none() {
             *locked_at = window.cursor_position();
         }
-        let lock = window.focused && (first || (turning && !WEB) || scripted != MouseLock::Free);
+        let lock = window.focused && (first || turning || scripted != MouseLock::Free);
         let mode =
             if lock { bevy::window::CursorGrabMode::Locked } else { bevy::window::CursorGrabMode::None };
         let drawn = CURSOR_DRAWN.load(std::sync::atomic::Ordering::Relaxed);

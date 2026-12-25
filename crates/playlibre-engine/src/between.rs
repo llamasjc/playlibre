@@ -667,11 +667,13 @@ fn advance(world: &mut World, cursor: &MessageCursor<MouseMotion>, since: f32) -
                 .root
                 .and_then(|(root, was)| Some(world.get::<Transform>(root)?.translation - was))
                 .unwrap_or_default();
-            let turn = turned.unwrap_or_default() * 0.005 + motion.turn_rate * since * Vec2::new(1.0, -1.0);
+            let (x, y) = crate::camera::MOUSE_TURN;
+            let turn = turned.unwrap_or_default() * Vec2::new(x, y)
+                + motion.turn_rate * since * Vec2::new(1.0, -1.0);
             let Some((shown, rotation)) = world.get::<CameraRig>(look.camera).map(|rig| {
                 let mut rig = *rig;
                 rig.yaw -= turn.x;
-                rig.pitch = (rig.pitch - turn.y).clamp(-1.4, 1.4);
+                rig.pitch = (rig.pitch - turn.y).clamp(-crate::camera::MOST_PITCH, crate::camera::MOST_PITCH);
                 (rig.shown, rig.rotation())
             }) else {
                 return changed;

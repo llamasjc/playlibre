@@ -13,6 +13,10 @@ pub const MIN_DISTANCE: f32 = 0.5;
 pub const MAX_DISTANCE: f32 = 128.0;
 /// At or below this, the camera is in first person.
 pub const FIRST_PERSON: f32 = 1.0;
+/// Radians the camera turns for each pixel the mouse moves, across and up.
+pub const MOUSE_TURN: (f32, f32) = (0.008_726_646, 0.008_726_646 * 0.77);
+/// How far up or down the camera tilts.
+pub const MOST_PITCH: f32 = 1.396_263_4;
 /// How high above the root part the camera looks at (studs): the head.
 pub const FOCUS_HEIGHT: f32 = 2.55;
 /// Within this distance of the head, the character starts to fade.
