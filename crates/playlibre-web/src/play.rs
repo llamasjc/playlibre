@@ -194,7 +194,7 @@ pub fn play_ui(
         }
         let idle = web.url.is_none() && web.warm.done();
         crate::wake::idle(idle);
-        playlibre_engine::view::VIEW_COVERED.store(idle, std::sync::atomic::Ordering::Relaxed);
+        playlibre_engine::view::MENU_SCREEN.store(idle, std::sync::atomic::Ordering::Relaxed);
         let ready = !playlibre_engine::pipelines::building() || crate::wake::now() - web.asked > LONGEST_WARM;
         if web.frames > 3.max(web.join_at)
             && ready

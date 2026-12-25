@@ -363,8 +363,6 @@ struct PartSync {
     /// Every part of the workspace, and where it is.
     spots: Spots,
     frames: u64,
-    /// Frames the view was hidden (see [`view_hidden`]).
-    hidden_frames: u64,
     /// Where it last read the tree's log of what came, went or was resized,
     /// and that log's epoch.
     arranged_read: usize,
@@ -926,6 +924,7 @@ fn sync_parts(
     mut dress: Dress,
     mut motion: ResMut<crate::between::Motion>,
     beat: Res<Beat>,
+    frame: Res<bevy::diagnostic::FrameCount>,
 ) {
     let _timed = TimedSync::copying();
     let mut tree = engine.tree.borrow_mut();
@@ -938,11 +937,8 @@ fn sync_parts(
     // the loading itself.
     let loading = LOADING_SCREEN.load(std::sync::atomic::Ordering::Relaxed);
     let arriving = engine.session.as_ref().is_some_and(|s| s.shown().joining().is_some());
-    if engine.is_playing() && view_hidden() && (arriving || !loading) {
-        sync.hidden_frames += 1;
-        if !sync.hidden_frames.is_multiple_of(10) {
-            return;
-        }
+    if engine.is_playing() && view_hidden() && (arriving || !loading) && !peeking(frame.0) {
+        return;
     }
 
     // Most frames most of a big map is unchanged: only parts whose properties
@@ -1611,9 +1607,19 @@ pub fn view_hidden() -> bool {
         || !playlibre_script::RENDERING_3D.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn cover_view(mut cameras: Query<&mut Camera, With<CameraRig>>) {
-    let covered = VIEW_COVERED.load(std::sync::atomic::Ordering::Relaxed)
-        || !playlibre_script::RENDERING_3D.load(std::sync::atomic::Ordering::Relaxed)
+const PEEK_EVERY: u32 = 10;
+
+fn peeking(frame: u32) -> bool {
+    frame.is_multiple_of(PEEK_EVERY)
+}
+
+fn cover_view(mut cameras: Query<&mut Camera, With<CameraRig>>, frame: Res<bevy::diagnostic::FrameCount>) {
+    let hidden = if VIEW_COVERED.load(std::sync::atomic::Ordering::Relaxed) {
+        !peeking(frame.0)
+    } else {
+        !playlibre_script::RENDERING_3D.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let covered = hidden
         || LOADING_SCREEN.load(std::sync::atomic::Ordering::Relaxed)
         || MENU_SCREEN.load(std::sync::atomic::Ordering::Relaxed);
     for mut camera in &mut cameras {

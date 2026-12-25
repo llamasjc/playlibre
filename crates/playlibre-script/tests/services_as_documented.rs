@@ -259,7 +259,7 @@ fn render_steps_run_lowest_priority_first() {
 }
 
 #[test]
-fn render_steps_run_after_render_stepped() {
+fn render_steps_run_before_render_stepped() {
     let rt = runtime();
     run(
         &rt,
@@ -275,7 +275,7 @@ fn render_steps_run_after_render_stepped() {
     "#,
     );
     play(&rt, 0.2);
-    assert_eq!(printed(&rt), ["stepped last"]);
+    assert_eq!(printed(&rt), ["last stepped"]);
 }
 
 #[test]
