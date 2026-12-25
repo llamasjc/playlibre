@@ -467,7 +467,7 @@ pub fn play_ui(
                 egui::TouchPhase::Move => playlibre_script::TouchPhase::Moved,
                 egui::TouchPhase::End | egui::TouchPhase::Cancel => playlibre_script::TouchPhase::Ended,
             };
-            let at = pos - central.min;
+            let at = (pos - central.min) / gui::screen_px(&ctx, central);
             screen_touches.touches.push(playlibre_engine::devices::ScreenTouch {
                 id,
                 phase,
@@ -534,7 +534,8 @@ pub fn play_ui(
         }
     }
     session.gui_hover(gui_hit.map(|(id, _)| id).filter(|_| over_view));
-    session.set_viewport(central.width(), central.height());
+    let px = gui::screen_px(&ctx, central);
+    session.set_viewport(central.width() / px, central.height() / px);
 
     // Where the mouse points, for scripts' `Player:GetMouse()`.
     let ray = pointer
@@ -546,8 +547,8 @@ pub fn play_ui(
             playlibre_script::MouseRay {
                 origin: V3::new(o.x, o.y, o.z),
                 direction: V3::new(d.x, d.y, d.z),
-                x: pointer.map_or(0.0, |p| p.x - central.min.x),
-                y: pointer.map_or(0.0, |p| p.y - central.min.y),
+                x: pointer.map_or(0.0, |p| (p.x - central.min.x) / px),
+                y: pointer.map_or(0.0, |p| (p.y - central.min.y) / px),
             }
         });
     session.set_mouse(ray);

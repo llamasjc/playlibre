@@ -243,6 +243,11 @@ pub fn gui_px(ctx: &egui::Context) -> f32 {
     }
 }
 
+pub fn screen_px(ctx: &egui::Context, area: Rect) -> f32 {
+    let wide = area.width() / area.height().max(1.0);
+    gui_px(ctx) * (wide * 9.0 / 16.0).clamp(0.75, 1.0)
+}
+
 /// Where `world` is on screen, in the UI's points.
 pub fn to_screen(
     ctx: &egui::Context,
@@ -1919,7 +1924,7 @@ pub fn draw(
     COVER.set((area, false));
     sizes_on(tree);
     // Offsets, text sizes and the top bar are in the game's pixels.
-    let px = gui_px(ui.ctx());
+    let px = screen_px(ui.ctx(), area);
     crate::gui_pieces::begin(ui.ctx(), {
         use std::hash::{BuildHasher, Hash, Hasher};
         let mut h = foldhash::fast::FixedState::with_seed(0x51).build_hasher();
@@ -4506,7 +4511,7 @@ mod tests {
         let ctx = egui::Context::default();
         let head_at = |tree: &InstanceTree| {
             let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0))),
                 ..Default::default()
             };
             let mut boxes = TextBoxes::default();
@@ -4938,7 +4943,7 @@ mod tests {
             PropertyValue::UDim2(UDim2::new(0.0, 100.0, 0.0, 100.0)),
         );
         set(&mut tree, button, Property::GuiSize, PropertyValue::UDim2(UDim2::new(0.0, 200.0, 0.0, 80.0)));
-        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
         let ctx = egui::Context::default();
         // (Below the top bar the GUI starts under.)
         let at = Pos2::new(150.0, 100.0 + GUI_INSET + 30.0);
@@ -4966,6 +4971,31 @@ mod tests {
         assert_eq!(under[0], (Some(button), Some(button)), "pressed on the button");
         assert_eq!(under[1], (Some(button), Some(button)), "still on it as the finger lifts");
         assert_eq!(under[2].0, None, "and gone the frame after");
+    }
+
+    #[test]
+    fn narrow_screens_shrink_to_fit() {
+        let mut tree = InstanceTree::new();
+        let root = tree.root();
+        let screen = gui(&mut tree, ClassKind::ScreenGui, root, "Screen");
+        let button = gui(&mut tree, ClassKind::TextButton, screen, "Play");
+        set(&mut tree, button, Property::GuiSize, PropertyValue::UDim2(UDim2::new(0.0, 200.0, 0.0, 80.0)));
+        let ctx = egui::Context::default();
+        let drawn = |w: f32, h: f32| {
+            let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h));
+            let input = egui::RawInput { screen_rect: Some(area), ..Default::default() };
+            let mut boxes = TextBoxes::default();
+            let mut px = 0.0;
+            let _ = ctx.run_ui(input, |ui| {
+                draw(ui, &tree, root, area, None, &mut boxes);
+                px = screen_px(ui.ctx(), area) / gui_px(ui.ctx());
+            });
+            let size = boxes.rects.iter().find(|(id, _)| *id == button).unwrap().1.size();
+            (px, size)
+        };
+        assert_eq!(drawn(1280.0, 720.0), (1.0, egui::vec2(200.0, 80.0)));
+        assert_eq!(drawn(1024.0, 768.0), (0.75, egui::vec2(200.0, 80.0)));
+        assert_eq!(drawn(400.0, 800.0).0, 0.75);
     }
 
     /// A class PlayLibre keeps by name (UIFlexItem, UIShadow) inside `parent`.

@@ -1144,7 +1144,7 @@ pub fn editor_ui(
                 egui::TouchPhase::Move => playlibre_script::TouchPhase::Moved,
                 egui::TouchPhase::End | egui::TouchPhase::Cancel => playlibre_script::TouchPhase::Ended,
             };
-            let at = (pos - central.min) / gui::gui_px(&ctx);
+            let at = (pos - central.min) / gui::screen_px(&ctx, central);
             screen_touches.touches.push(playlibre_engine::devices::ScreenTouch {
                 id,
                 phase,
@@ -1201,8 +1201,8 @@ pub fn editor_ui(
     }
     editor.gizmo_active = gizmo_hot;
     if let Some(session) = engine.session.as_mut() {
-        // In the game's GUI pixels (see `gui::gui_px`).
-        let px = gui::gui_px(&ctx);
+        // In the game's GUI pixels (see `gui::screen_px`).
+        let px = gui::screen_px(&ctx, central);
         session.set_viewport(central.width() / px, central.height() / px);
     }
 
@@ -1217,8 +1217,8 @@ pub fn editor_ui(
                 playlibre_script::MouseRay {
                     origin: playlibre_instance::Vec3::new(o.x, o.y, o.z),
                     direction: playlibre_instance::Vec3::new(d.x, d.y, d.z),
-                    x: pointer.map_or(0.0, |p| (p.x - central.min.x) / gui::gui_px(&ctx)),
-                    y: pointer.map_or(0.0, |p| (p.y - central.min.y) / gui::gui_px(&ctx)),
+                    x: pointer.map_or(0.0, |p| (p.x - central.min.x) / gui::screen_px(&ctx, central)),
+                    y: pointer.map_or(0.0, |p| (p.y - central.min.y) / gui::screen_px(&ctx, central)),
                 }
             });
         session.set_mouse(ray);
@@ -1370,7 +1370,7 @@ pub fn editor_ui(
                 Vec2::new(central.min.x, central.min.y) * zoom,
                 Vec2::new(central.max.x, central.max.y) * zoom,
             ),
-            gui_px: gui::gui_px(&ctx) * zoom,
+            gui_px: gui::screen_px(&ctx, central) * zoom,
             follows: !editor.touch.has_pointer()
                 && pointer.zip(cursor).is_some_and(|(p, c)| (Vec2::new(p.x, p.y) * zoom).distance(c) < 1.0),
         }
