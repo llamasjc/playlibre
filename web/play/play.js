@@ -105,6 +105,7 @@ function browserCanPlay() {
 const NO_GPU = 'playlibre.webgl';
 const REJOIN = 'playlibre.rejoin';
 const REJOIN_REST = 60_000;
+const NO_THREADS = 'playlibre.nothreads';
 const STARTING_MS = 20_000;
 let onGpu = false;
 let pressed = false;
@@ -300,12 +301,47 @@ function startWorker(url, wasm) {
   }
 }
 
+const CORES = navigator.hardwareConcurrency || 1;
+
+function canShare() {
+  try {
+    if (sessionStorage.getItem(NO_THREADS)) return false;
+  } catch {
+    return false;
+  }
+  return window.crossOriginIsolated && typeof SharedArrayBuffer === 'function' && typeof Atomics.waitAsync === 'function'
+    && CORES >= 4 && !matchMedia('(pointer: coarse)').matches;
+}
+
+async function startThreads(web, url, wasm, memory) {
+  const count = Math.min(6, CORES - 1);
+  for (let i = 0; i < count; i++) {
+    new Worker('/play/thread.js', { type: 'module' }).postMessage({ url, wasm, memory });
+  }
+  for (let i = 0; web.threads_ready() < count && i < 500; i++) await sleep(10);
+}
+
+async function loadKind(name) {
+  if (canShare()) {
+    try {
+      const [web, wasm, url] = await fetchPlayer(`${name}_threads`, 1);
+      const { memory } = await web.default({ module_or_path: wasm });
+      await startThreads(web, url, wasm, memory);
+      return web;
+    } catch {
+      /* the one without threads */
+    }
+  }
+  const [web, wasm, url] = await fetchPlayer(name);
+  await web.default({ module_or_path: wasm });
+  startWorker(url, wasm);
+  return web;
+}
+
 async function init(gpu) {
   if (gpu) {
     try {
-      const [web, wasm, url] = await fetchPlayer('playlibre_web_webgpu');
-      await web.default({ module_or_path: wasm });
-      startWorker(url, wasm);
+      const web = await loadKind('playlibre_web_webgpu');
       onGpu = true;
       return web;
     } catch {
@@ -318,10 +354,7 @@ async function init(gpu) {
     stencil: false,
     powerPreference: 'high-performance',
   });
-  const [web, wasm, url] = await fetchPlayer('playlibre_web');
-  await web.default({ module_or_path: wasm });
-  startWorker(url, wasm);
-  return web;
+  return loadKind('playlibre_web');
 }
 
 function loadPlayer() {
@@ -368,6 +401,11 @@ $('game').addEventListener('webglcontextlost', () => {
 });
 
 window.playlibreCrashed = (json) => {
+  try {
+    sessionStorage.setItem(NO_THREADS, '1');
+  } catch {
+    /* no storage */
+  }
   if (!stopped(JSON.parse(json).crash)) return;
   const send = $('send');
   send.hidden = false;

@@ -50,6 +50,7 @@ function check(mode) {
     const began = Date.now();
     const profile = mkdtempSync(join(tmpdir(), 'check-player-'));
     let drewWith = 'nothing';
+    let threads = false;
     let browser;
     let timer;
     const end = (problem) => {
@@ -60,11 +61,13 @@ function check(mode) {
         server.close();
         server.closeAllConnections?.();
         rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
-        resolve({ problem, drewWith, seconds: (Date.now() - began) / 1000 });
+        resolve({ problem, drewWith, threads, seconds: (Date.now() - began) / 1000 });
       });
       browser.kill('SIGKILL');
     };
     const server = createServer((request, response) => {
+      response.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+      response.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
       const path = decodeURIComponent(new URL(request.url, 'http://check').pathname);
       if (request.method === 'POST') {
         let body = '';
@@ -88,6 +91,7 @@ function check(mode) {
         response.statusCode = 404;
         return response.end();
       }
+      if (path.endsWith('_threads_bg.wasm')) threads = true;
       if (path.endsWith('_bg.wasm')) drewWith = path.includes('webgpu') ? 'webgpu' : 'webgl';
       response.setHeader('Content-Type', TYPES[extname(file)] || 'application/octet-stream');
       if (extname(file) !== '.html') return createReadStream(file).pipe(response);
@@ -111,7 +115,7 @@ function check(mode) {
 
 let failed = false;
 for (const mode of wanted) {
-  const { problem, drewWith, seconds } = await check(mode);
+  const { problem, drewWith, threads, seconds } = await check(mode);
   if (problem) {
     failed = true;
     console.log(`::error::The browser player stopped with ${mode}: ${problem.split('\n').slice(0, 2).join(' ')}`);
@@ -119,7 +123,7 @@ for (const mode of wanted) {
   } else if (drewWith !== mode) {
     console.log(`::warning::This Chrome has no ${mode} to check the browser player with (it drew with ${drewWith})`);
   } else {
-    console.log(`${mode}: started in ${(seconds - RUNS_ON_MS / 1000).toFixed(1)} s and kept running`);
+    console.log(`${mode}${threads ? ' with threads' : ''}: started in ${(seconds - RUNS_ON_MS / 1000).toFixed(1)} s and kept running`);
   }
 }
 process.exit(failed ? 1 : 0);

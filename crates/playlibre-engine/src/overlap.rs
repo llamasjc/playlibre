@@ -21,8 +21,10 @@
 use bevy::app::MainScheduleOrder;
 use bevy::ecs::schedule::{Holding, InternedScheduleLabel, ScheduleLabel, SingleThreadedExecutor};
 use bevy::prelude::*;
-use bevy::render::pipelined_rendering::{HandOverLater, RenderAppChannels, hand_over};
-use bevy::render::renderer::HoldBack;
+#[cfg(target_arch = "wasm32")]
+use bevy::render::drawn_here::{DrawnHere as Drawing, HandOverLater, hand_over};
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::render::pipelined_rendering::{HandOverLater, RenderAppChannels as Drawing, hand_over};
 use bevy::time::{TimeReceiver, TimeUpdateStrategy};
 use bevy::window::PrimaryWindow;
 use web_time::Instant;
@@ -41,6 +43,21 @@ const HELD_BACK: f32 = 0.000_1;
 /// How much sooner frames have to come. With other threads in the way there is
 /// little gain, and input takes some tenths of a millisecond longer to show.
 const WORTH: f32 = 0.1;
+
+/// In a browser every frame waits for the screen, so it is only done where a
+/// frame's work and step would take more than this much of the time between
+/// two of the screen's, and until they take less than the second.
+const FULL: f32 = 0.8;
+const ROOM: f32 = 0.6;
+/// Not for steps quicker than this, in seconds.
+const SHORT: f32 = 0.000_7;
+
+/// Nanoseconds between two pictures of the screen.
+static SCREEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16_666_667);
+
+pub fn set_screen(seconds: f64) {
+    SCREEN.store((seconds * 1e9) as u32, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Where a frame can stop: at the game step in `Update`, and in `PostUpdate`
 /// once the UI is drawn. No system after that, in `Last` neither, can count on
@@ -74,6 +91,9 @@ pub(crate) struct Overlap {
     quick: bool,
     on: bool,
     held_back: f32,
+    /// What the main thread does in a frame, without the step or waiting for it.
+    work: f32,
+    waited: f32,
     choice: Choice,
     /// A whole [`bevy::app::Main`] ran, which is also what starts the app up.
     started: bool,
@@ -91,6 +111,8 @@ impl Default for Overlap {
             quick: false,
             on: false,
             held_back: 0.0,
+            work: 0.0,
+            waited: 0.0,
             choice: Choice::new(WORTH),
             started: false,
             window: None,
@@ -183,12 +205,41 @@ fn on_the_clock(world: &mut World, on: bool, work: impl FnOnce(&mut World)) {
     world.insert_resource(sent);
 }
 
+impl Overlap {
+    fn choose_for_screen(&mut self, may: bool, step: f32) -> bool {
+        let screen = SCREEN.load(std::sync::atomic::Ordering::Relaxed) as f32 * 1e-9;
+        let full = screen * if self.on { ROOM } else { FULL };
+        may && step > SHORT && self.work + step > full
+    }
+}
+
 /// Runs the whole of [`bevy::app::Main`], or as much of it as should be done
 /// now. `took` is how long frames take lately, `since` how long the last one
 /// did, and `may` whether nothing speaks against it in this frame.
 pub(crate) fn run(world: &mut World, took: f32, since: f32, may: bool) {
+    let began = Instant::now();
+    #[cfg(target_arch = "wasm32")]
+    let drawn = world.get_resource::<Drawing>().map_or(0.0, |d| d.took.as_secs_f32());
+    #[cfg(not(target_arch = "wasm32"))]
+    let drawn = 0.0;
+    let late = !world.resource::<Overlap>().unfinished;
+    run_frame(world, took, since, may);
+    let step = world.get_resource::<crate::view::StepTime>().map_or(0.0, |s| s.0);
+    let mut overlap = world.resource_mut::<Overlap>();
+    let waited = std::mem::take(&mut overlap.waited);
+    let all = began.elapsed().as_secs_f32();
+    let work = if late { all - step + drawn } else { all - waited };
+    overlap.work += (work.clamp(0.0, 0.1) - overlap.work) * 0.1;
+}
+
+fn run_frame(world: &mut World, took: f32, since: f32, may: bool) {
     let when = *world.resource::<Overlapping>();
-    let waited = world.get_resource::<HoldBack>().map_or(0.0, |h| h.waited.as_secs_f32());
+    #[cfg(not(target_arch = "wasm32"))]
+    let waited =
+        world.get_resource::<bevy::render::renderer::HoldBack>().map_or(0.0, |h| h.waited.as_secs_f32());
+    #[cfg(target_arch = "wasm32")]
+    let waited = 0.0f32;
+    let step = world.get_resource::<crate::view::StepTime>().map_or(0.0, |s| s.0);
     let mut overlap = world.resource_mut::<Overlap>();
     overlap.held_back += (waited.min(0.01) - overlap.held_back) * 0.05;
     let quick = took < if overlap.quick { SLOW } else { QUICK };
@@ -196,7 +247,9 @@ pub(crate) fn run(world: &mut World, took: f32, since: f32, may: bool) {
     if overlap.quick && since < 0.1 {
         overlap.choice.note(since, 1);
     }
+    let screen = overlap.choose_for_screen(may, step);
     overlap.on = match when {
+        Overlapping::Auto if cfg!(target_arch = "wasm32") => screen,
         Overlapping::Auto => overlap.quick && overlap.choice.on,
         Overlapping::Always => true,
         Overlapping::Never => false,
@@ -205,7 +258,7 @@ pub(crate) fn run(world: &mut World, took: f32, since: f32, may: bool) {
     world.resource_mut::<HandOverLater>().0 = unfinished;
     let possible = world.contains_resource::<Schedules>()
         && world.resource::<Schedules>().contains(Beside)
-        && world.contains_resource::<RenderAppChannels>()
+        && world.contains_resource::<Drawing>()
         && world.resource::<Overlap>().started
         && !crate::aside::crowded()
         && crate::aside::possible();
@@ -319,9 +372,27 @@ fn step_beside(world: &mut World, work: impl FnOnce(&mut World)) {
     let Some(engine) = world.remove_non_send::<EngineState>() else { return work(world) };
     let mut away = crate::aside::start(engine, dt, input);
     work(world);
+    let began = Instant::now();
     let back = away.take(None);
+    world.resource_mut::<Overlap>().waited = began.elapsed().as_secs_f32();
     if let Some((engine, took)) = back {
         world.insert_non_send(engine);
         world.resource_mut::<crate::between::Stepped>().took = Some(took);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Overlap;
+
+    #[test]
+    fn overlaps_only_where_a_frame_would_miss_the_screen() {
+        let mut overlap = Overlap { work: 0.006, ..Default::default() };
+        assert!(!overlap.choose_for_screen(true, 0.004));
+        assert!(overlap.choose_for_screen(true, 0.009));
+        overlap.on = true;
+        assert!(overlap.choose_for_screen(true, 0.005));
+        assert!(!overlap.choose_for_screen(true, 0.003));
+        assert!(!overlap.choose_for_screen(false, 0.009));
     }
 }

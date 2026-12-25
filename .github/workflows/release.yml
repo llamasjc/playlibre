@@ -743,8 +743,8 @@ jobs:
 
   web-half:
     # Play in browser on the website: the engine built for WebAssembly, once
-    # for WebGL 2 and once for WebGPU.
-    name: Build (browser player, ${{ matrix.part }})
+    # for WebGL 2 and once for WebGPU, each with and without threads.
+    name: Build (browser player, ${{ matrix.part }}, ${{ matrix.kind }})
     needs: check
     if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-22.04
@@ -752,11 +752,12 @@ jobs:
       fail-fast: false
       matrix:
         part: [webgl, webgpu]
+        kind: [plain, threads]
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/rust
         with:
-          cache: dist-web-${{ matrix.part }}
+          cache: dist-web-${{ matrix.part }}${{ matrix.kind == 'threads' && '-threads' || '' }}
           targets: wasm32-unknown-unknown
       - uses: actions/cache@v4
         with:
@@ -767,10 +768,11 @@ jobs:
       - name: Build
         env:
           WEB_PLAYER_PART: ${{ matrix.part }}
+          WEB_PLAYER_KIND: ${{ matrix.kind }}
         run: bash packaging/web/build-player.sh web-player
       - uses: actions/upload-artifact@v4
         with:
-          name: web-half-${{ matrix.part }}
+          name: web-half-${{ matrix.part }}-${{ matrix.kind }}
           path: web-player
           if-no-files-found: error
           compression-level: 0
@@ -790,7 +792,7 @@ jobs:
           merge-multiple: true
       - name: Check the files
         run: |
-          for file in playlibre_web{,_webgpu}{.js,_bg.wasm} NotoSansSC-Regular.otf emoji.bin; do
+          for file in playlibre_web{,_webgpu}{,_threads}{.js,_bg.wasm} NotoSansSC-Regular.otf emoji.bin; do
             for end in "" .gz .zst; do
               [[ -s "web-player/$file$end" ]] || { echo "::error::Missing $file$end"; exit 1; }
             done

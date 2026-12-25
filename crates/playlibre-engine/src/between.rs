@@ -280,7 +280,7 @@ pub(crate) struct BetweenTime(pub Option<f32>);
 
 pub(crate) fn build(app: &mut App) {
     let windows = app.world_mut().query_filtered();
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     crate::overlap::build(app);
     app.init_resource::<Motion>()
         .init_resource::<BetweenTime>()
@@ -478,11 +478,12 @@ fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
         }
         pace.stepped_to = now;
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     world.run_schedule(bevy::app::Main);
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     {
-        let may = world.get_non_send::<EngineState>().is_some_and(|e| e.is_playing()) && visible(world, pace);
+        let may = world.get_non_send::<EngineState>().is_some_and(|e| e.is_playing())
+            && if cfg!(target_arch = "wasm32") { shown() } else { visible(world, pace) };
         crate::overlap::run(world, pace.period, since, may);
     }
     let took = world.resource::<StepTime>().0;
@@ -526,6 +527,13 @@ fn window_size(world: &World, windows: &mut Windows) -> Option<UVec2> {
 /// Whether frames may be drawn between game frames now.
 fn allowed(world: &World, pace: &mut Pace) -> bool {
     BETWEEN && world.get_non_send::<EngineState>().is_some_and(|e| e.is_playing()) && visible(world, pace)
+}
+
+fn shown() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    !crate::view::LOADING_SCREEN.load(Relaxed)
+        && !crate::view::MENU_SCREEN.load(Relaxed)
+        && !crate::view::view_hidden()
 }
 
 fn visible(world: &World, pace: &mut Pace) -> bool {

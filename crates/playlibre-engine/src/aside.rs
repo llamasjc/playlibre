@@ -11,6 +11,7 @@ use std::sync::mpsc::{Receiver, RecvError, RecvTimeoutError, Sender, TryRecvErro
 use web_time::{Duration, Instant};
 
 use bevy::platform::cell::SyncCell;
+use playlibre_script::threads;
 
 use crate::CharacterInput;
 use crate::character::Newest;
@@ -75,16 +76,12 @@ fn thread() -> Option<&'static Sender<Job>> {
     THREAD
         .get_or_init(|| {
             let (tx, rx) = channel::<Job>();
-            std::thread::Builder::new()
-                .name("game step".into())
-                .stack_size(STACK)
-                .spawn(move || {
-                    while let Ok(job) = receive(&rx) {
-                        run(job);
-                    }
-                })
-                .ok()
-                .map(|_| tx)
+            let work = move || {
+                while let Ok(job) = receive(&rx) {
+                    run(job);
+                }
+            };
+            threads::spawn("game step", Some(STACK), Box::new(work)).then_some(tx)
         })
         .as_ref()
 }
@@ -108,7 +105,7 @@ pub(crate) struct Away {
 
 fn cores() -> usize {
     static CORES: OnceLock<usize> = OnceLock::new();
-    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    *CORES.get_or_init(threads::cores)
 }
 
 /// Whether this is a computer with a core to spare for another busy thread.
@@ -122,9 +119,7 @@ pub(crate) fn crowded() -> bool {
 }
 
 pub(crate) fn possible() -> bool {
-    !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
-        && cores() >= 2
-        && thread().is_some()
+    !cfg!(any(target_os = "android", target_os = "ios")) && cores() >= 2 && thread().is_some()
 }
 
 pub(crate) fn start(mut engine: EngineState, dt: f32, input: CharacterInput) -> Away {
@@ -155,6 +150,7 @@ impl Away {
     pub fn take(&mut self, wait: Option<Duration>) -> Option<(EngineState, f32)> {
         let done = self.done.get().as_ref()?;
         let done = match wait {
+            None if cfg!(target_arch = "wasm32") => threads::wait(|| done.try_recv().ok()),
             None => receive(done).expect("the game step thread"),
             Some(wait) => match done.recv_timeout(wait) {
                 Ok(done) => done,
@@ -171,7 +167,11 @@ impl Away {
 impl Drop for Away {
     fn drop(&mut self) {
         if let Some(done) = self.done.get().take() {
-            let _ = done.recv();
+            if cfg!(target_arch = "wasm32") {
+                threads::wait(|| done.try_recv().ok());
+            } else {
+                let _ = done.recv();
+            }
         }
     }
 }

@@ -36,7 +36,7 @@ use playlibre_instance::{
     CFrame, ClassKind, InstanceId, InstanceTree, Kept, ModelStreamingMode, NamedValues, Property,
     PropertyValue, Rotation, StreamOutBehavior, Vec3, place,
 };
-use playlibre_script::{NetMessage, NetRole, SharedTree, map_instances};
+use playlibre_script::{NetMessage, NetRole, SharedTree, map_instances, threads};
 
 use crate::character::{Character, CharacterInput};
 use crate::chunks::{Chunks, Role};
@@ -404,8 +404,6 @@ fn safety_code(handshake_hash: &[u8]) -> String {
 /// Messages longer than this are read on the [`Parser`]'s thread: reading
 /// them was most of a joining computer's frame.
 const PARSE_OFF_THREAD: usize = 16 * 1024;
-/// Whether there are other threads to read them on: a web page has one.
-const PARSE_THREAD: bool = !cfg!(target_arch = "wasm32");
 /// How many messages may wait there at once (the rest wait their turn).
 const PARSE_AHEAD: usize = 8;
 
@@ -456,20 +454,23 @@ impl Parser {
     fn start(limit: usize, typed: bool) -> Self {
         let (jobs, inbox) = channel::<Job>();
         let (outbox, done) = channel();
-        std::thread::spawn(move || {
+        let read = move || {
             // Kept until the connection goes, as the machine code it made is.
             let mut compiling = None;
             for job in inbox {
                 let Job::Parse(line) = job else { continue };
                 let message = parse_line(&line, limit, typed);
-                if let Some(Unpacked::Rep(ops, _)) = &message {
+                if !cfg!(target_arch = "wasm32")
+                    && let Some(Unpacked::Rep(ops, _)) = &message
+                {
                     compile_ahead(ops, &mut compiling);
                 }
                 if outbox.send(message).is_err() {
                     break;
                 }
             }
-        });
+        };
+        threads::spawn("messages", None, Box::new(read));
         Self { jobs, done, pending: 0 }
     }
 }
@@ -908,7 +909,7 @@ impl Conn {
             }
             // Long lines, and every line while some wait there (so they
             // stay in order), go to the parser's thread.
-            if PARSE_THREAD
+            if threads::cores() > 1
                 && (line.len() > PARSE_OFF_THREAD || self.parser.as_ref().is_some_and(|p| p.pending > 0))
             {
                 let typed = self.typed;

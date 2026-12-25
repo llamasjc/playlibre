@@ -3,6 +3,8 @@ pub(crate) use web_time::Instant;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) use page::Instant;
+#[cfg(target_arch = "wasm32")]
+pub use page::page_time;
 
 #[cfg(target_arch = "wasm32")]
 mod page {
@@ -16,12 +18,41 @@ mod page {
         fn now_ms() -> f64;
     }
 
+    #[cfg(target_feature = "atomics")]
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = performance, js_name = timeOrigin, thread_local_v2)]
+        static ORIGIN: f64;
+    }
+
+    // Each thread's clock starts when it does. This is when that was, by the
+    // main thread's.
+    #[cfg(target_feature = "atomics")]
+    thread_local! {
+        static BEGAN: f64 = {
+            static MAIN: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+            let own = ORIGIN.with(|o| *o);
+            own - *MAIN.get_or_init(|| own)
+        };
+    }
+
+    /// Milliseconds since the page opened.
+    #[cfg(target_feature = "atomics")]
+    pub fn page_time() -> f64 {
+        now_ms() + BEGAN.with(|b| *b)
+    }
+
+    #[cfg(not(target_feature = "atomics"))]
+    pub fn page_time() -> f64 {
+        now_ms()
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub(crate) struct Instant(f64);
 
     impl Instant {
         pub(crate) fn now() -> Self {
-            Self(now_ms())
+            Self(page_time())
         }
 
         pub(crate) fn duration_since(&self, earlier: Self) -> Duration {

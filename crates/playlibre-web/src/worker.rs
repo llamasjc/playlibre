@@ -12,13 +12,13 @@ use wasm_bindgen::prelude::*;
 type Done = Rc<RefCell<[VecDeque<Vec<u8>>; 1]>>;
 
 #[derive(Default)]
-struct Slot {
+pub struct Slot {
     out: RefCell<Option<Option<Vec<u8>>>>,
     waker: RefCell<Option<Waker>>,
 }
 
 impl Slot {
-    fn fill(&self, out: Option<Vec<u8>>) {
+    pub fn fill(&self, out: Option<Vec<u8>>) {
         *self.out.borrow_mut() = Some(out);
         if let Some(waker) = self.waker.borrow_mut().take() {
             waker.wake();
@@ -26,7 +26,7 @@ impl Slot {
     }
 }
 
-struct Wait(Rc<Slot>);
+pub struct Wait(pub Rc<Slot>);
 
 impl Future for Wait {
     type Output = Option<Vec<u8>>;

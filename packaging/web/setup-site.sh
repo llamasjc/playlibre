@@ -161,6 +161,13 @@ $DOMAIN {
         Strict-Transport-Security "max-age=31536000"
         Permissions-Policy "camera=(), microphone=(), geolocation=()"
     }
+    # Lets the browser player share memory between threads.
+    @play path /play/* /player/*
+    header @play {
+        Cross-Origin-Opener-Policy same-origin
+        Cross-Origin-Embedder-Policy require-corp
+        Cross-Origin-Resource-Policy same-origin
+    }
     # Pages always ask for the newest files, so an update shows at once.
     @versioned {
         path /player/* /play/play.js /play/play.css /style.css /crash.js /vendor/crypto.js

@@ -121,7 +121,7 @@ jobs:
     # and joins a real game in Chrome and draws it. It used to be built only
     # for a release, so it broke without anyone noticing.
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/rust
@@ -136,7 +136,9 @@ jobs:
           path: ~/.cache/playlibre-web-tools
           key: web-tools-${{ hashFiles('packaging/web/build-player.sh') }}
       - name: Build
-        run: WEB_PLAYER_QUICK=1 packaging/web/build-player.sh target/web-player
+        run: |
+          WEB_PLAYER_QUICK=1 WEB_PLAYER_KIND=plain packaging/web/build-player.sh target/web-player
+          WEB_PLAYER_QUICK=1 WEB_PLAYER_KIND=threads WEB_PLAYER_PART=webgl packaging/web/build-player.sh target/web-player
       - name: Build a game server to join
         run: cargo build --locked --profile ci -p playlibre --no-default-features --bin playlibre
       - uses: ./.github/actions/trim-cache
@@ -144,6 +146,8 @@ jobs:
         run: node packaging/ci/browser-smoke.mjs target/ci/playlibre target/web-player --picture browser.png
       - name: Play with good graphics
         run: node packaging/ci/browser-smoke.mjs target/ci/playlibre target/web-player --graphics 8 --picture browser-good.png
+      - name: Play with threads
+        run: node packaging/ci/browser-smoke.mjs target/ci/playlibre target/web-player --threads --picture browser-threads.png
       - name: Play as a phone
         run: node packaging/ci/browser-smoke.mjs target/ci/playlibre target/web-player --touch --picture browser-phone.png
       - name: Play with WebGPU

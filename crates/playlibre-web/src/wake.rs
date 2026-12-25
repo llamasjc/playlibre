@@ -9,7 +9,7 @@ use bevy::render::{Render, RenderApp, RenderSystems};
 use bevy::time::TimeReceiver;
 use bevy::window::RequestRedraw;
 use bevy::winit::{EventLoopProxyWrapper, UpdateMode, WinitSettings, WinitUserEvent};
-use bevy_egui::{EguiContext, EguiPreUpdateSet};
+use bevy_egui::{EguiContext, EguiPostUpdateSet, EguiPreUpdateSet};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
@@ -125,6 +125,7 @@ pub struct PacePlugin;
 impl Plugin for PacePlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(PreUpdate, no_wake_ups.after(EguiPreUpdateSet::InitContexts))
+            .add_systems(PostUpdate, send.before(EguiPostUpdateSet::EndPass))
             .add_systems(Last, no_extra_frames);
     }
 
@@ -144,6 +145,11 @@ fn no_wake_ups(mut contexts: Query<&mut EguiContext, Added<EguiContext>>) {
     for mut context in &mut contexts {
         context.get_mut().set_request_repaint_callback(|_| {});
     }
+}
+
+/// What the step wrote goes out before the frame is drawn.
+fn send() {
+    crate::socket::pump();
 }
 
 fn no_extra_frames(mut asked: ResMut<Messages<RequestRedraw>>) {
@@ -171,24 +177,49 @@ fn card<T>(with: impl FnOnce(&mut Card) -> T) -> T {
     out
 }
 
+fn pump() {
+    crate::assets::pump();
+    crate::socket::pump();
+    #[cfg(target_feature = "atomics")]
+    crate::threads::pump();
+}
+
 fn step() {
+    pump();
     STEP.with(|s| {
         if let Some(step) = s.borrow().as_ref() {
             step();
         }
     });
+    pump();
+}
+
+/// The least time between two pictures of the screen, or as long as the card
+/// takes for one: more of them can't be seen.
+#[cfg(target_feature = "atomics")]
+fn note_screen(at: f64) {
+    thread_local! {
+        static SEEN: Cell<(f64, f64)> = const { Cell::new((0.0, 1000.0 / 60.0)) };
+    }
+    let (last, least) = SEEN.get();
+    let since = at - last;
+    let least = if since > 2.5 { (least * 1.000_1).min(since) } else { least };
+    SEEN.set((at, least));
+    playlibre_engine::overlap::set_screen(least.max(CARD.get().draw) / 1000.0);
 }
 
 fn frames() {
-    let next: Rc<RefCell<Option<Closure<dyn FnMut()>>>> = Rc::new(RefCell::new(None));
+    let next: Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>> = Rc::new(RefCell::new(None));
     let again = next.clone();
     let start = Closure::<dyn FnMut()>::new(|| {
         if WAITING.replace(false) {
             frame(now());
         }
     });
-    *next.borrow_mut() = Some(Closure::new(move || {
+    *next.borrow_mut() = Some(Closure::new(move |_at: f64| {
         request(&again);
+        #[cfg(target_feature = "atomics")]
+        note_screen(_at);
         ask();
         let now = now();
         let since = now - STEPPED.get();
@@ -241,7 +272,7 @@ fn keep_asking() {
     }
 }
 
-fn request(frame: &Rc<RefCell<Option<Closure<dyn FnMut()>>>>) {
+fn request(frame: &Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>>) {
     if let (Some(window), Some(frame)) = (web_sys::window(), frame.borrow().as_ref()) {
         let _ = window.request_animation_frame(frame.as_ref().unchecked_ref());
     }

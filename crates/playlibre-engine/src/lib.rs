@@ -66,7 +66,7 @@ pub mod npc;
 pub mod occlusion;
 #[cfg(feature = "view")]
 pub mod offload;
-#[cfg(all(feature = "view", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "view", any(not(target_arch = "wasm32"), target_feature = "atomics")))]
 pub mod overlap;
 mod own;
 #[cfg(feature = "view")]

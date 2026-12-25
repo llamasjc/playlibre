@@ -2,6 +2,7 @@
 //! kept in memory for this visit.
 
 use std::cell::{Cell, RefCell};
+use std::sync::{Mutex, PoisonError};
 
 use sha2::{Digest, Sha256};
 use wasm_bindgen::JsCast;
@@ -61,8 +62,38 @@ pub fn start(hub: &str) {
     playlibre_engine::pictures::set_library(look_up);
 }
 
-/// Asks the Hub which of its files a creators' library number is.
 fn look_up(number: String) {
+    ask(Ask::Library(number));
+}
+
+fn fetch(hash: String) {
+    ask(Ask::Asset(hash));
+}
+
+enum Ask {
+    Library(String),
+    Asset(String),
+}
+
+static ASKED: Mutex<Vec<Ask>> = Mutex::new(Vec::new());
+
+/// Only the page's main thread can fetch: [`pump`] does it there.
+fn ask(ask: Ask) {
+    ASKED.lock().unwrap_or_else(PoisonError::into_inner).push(ask);
+}
+
+pub fn pump() {
+    let asked = std::mem::take(&mut *ASKED.lock().unwrap_or_else(PoisonError::into_inner));
+    for ask in asked {
+        match ask {
+            Ask::Library(number) => look_up_now(number),
+            Ask::Asset(hash) => fetch_now(hash),
+        }
+    }
+}
+
+/// Asks the Hub which of its files a creators' library number is.
+fn look_up_now(number: String) {
     let url = HUB.with_borrow(|hub| format!("{hub}/library/{number}"));
     wasm_bindgen_futures::spawn_local(async move {
         let Some(window) = web_sys::window() else { return };
@@ -91,7 +122,7 @@ fn look_up(number: String) {
     });
 }
 
-fn fetch(hash: String) {
+fn fetch_now(hash: String) {
     let url = HUB.with_borrow(|hub| format!("{hub}/assets/{hash}"));
     FETCHING.set(FETCHING.get() + 1);
     wasm_bindgen_futures::spawn_local(async move {

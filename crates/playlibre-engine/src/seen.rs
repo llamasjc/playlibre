@@ -25,7 +25,7 @@ use bevy::camera::visibility::{
 };
 use bevy::ecs::change_detection::Tick;
 use bevy::ecs::schedule::ScheduleCleanupPolicy::RemoveSystemsOnly;
-use bevy::ecs::schedule::{MultiThreadedExecutor, ScheduleLabel};
+use bevy::ecs::schedule::{MultiThreadedExecutor, ScheduleLabel, SingleThreadedExecutor};
 use bevy::ecs::system::SystemChangeTick;
 use bevy::light::{
     Cascades, NotShadowCaster, SimulationLightSystems, check_dir_light_mesh_visibility,
@@ -495,11 +495,14 @@ pub struct Beside;
 
 /// Adds [`Beside`]. False on devices without a processor core to spare.
 pub fn add_beside(app: &mut App) -> bool {
-    if !crate::aside::spare_core() {
+    let mut beside = Schedule::new(Beside);
+    if crate::aside::spare_core() {
+        beside.set_executor(MultiThreadedExecutor::new());
+    } else if cfg!(target_arch = "wasm32") && crate::aside::possible() {
+        beside.set_executor(SingleThreadedExecutor::new());
+    } else {
         return false;
     }
-    let mut beside = Schedule::new(Beside);
-    beside.set_executor(MultiThreadedExecutor::new());
     app.add_schedule(beside);
     true
 }

@@ -8,7 +8,10 @@
 # bigger and slower: enough to see whether it builds and plays (CI does).
 #
 # WEB_PLAYER_PART=webgl or =webgpu builds one of the two players only (webgl
-# comes with the fonts), so a release can build them on two computers.
+# comes with the fonts), so a release can build them on two computers. Each
+# comes in two kinds: one that uses other processor cores too (..._threads),
+# for browsers that share memory between them, and one for the rest.
+# WEB_PLAYER_KIND=plain or =threads builds one of those only.
 #
 # It needs Rust (the toolchain in rust-toolchain or 1.97+), git and curl, on
 # Linux x86_64. Luau, the scripting language, is C++, and a browser has no C
@@ -39,14 +42,18 @@ fi
 sysroot="$sdk/share/wasi-sysroot"
 libs="$sysroot/lib/wasm32-wasip1"
 
+threads_libs="$sysroot/lib/wasm32-wasip1-threads"
+
 # C++ exceptions for WebAssembly: the WASI SDK's libc++abi is built without
 # them, but Luau's parser reports mistakes in scripts by throwing.
-eh="$tools/eh-$LLVM_TAG"
 cxxabi_sources=(cxa_aux_runtime cxa_default_handlers cxa_demangle cxa_exception_storage cxa_guard cxa_handlers
     cxa_vector cxa_virtual stdlib_exception stdlib_stdexcept stdlib_typeinfo stdlib_new_delete
     abort_message fallback_malloc private_typeinfo cxa_exception cxa_personality)
-if [ ! -f "$eh/libcxxabi_eh.a" ]; then
-    echo "== Building C++ exception support ($LLVM_TAG)"
+exceptions() {
+    local eh="$1" libs="$2" target="$3"
+    shift 3
+    [ ! -f "$eh/libcxxabi_eh.a" ] || return 0
+    echo "== Building C++ exception support ($LLVM_TAG, $target)"
     src="$tools/llvm-$LLVM_TAG"
     # Fetch LLVM again unless every source this needs is there: a half-saved
     # or half-downloaded copy has the folders without the files.
@@ -61,19 +68,21 @@ if [ ! -f "$eh/libcxxabi_eh.a" ]; then
         git -C "$src" sparse-checkout set libcxxabi libunwind libcxx/include libcxx/src
     fi
     rm -rf "$eh" && mkdir -p "$eh/obj"
-    flags=(--target=wasm32-wasip1 "--sysroot=$sysroot" -O2 -DNDEBUG -fwasm-exceptions -mllvm -wasm-enable-sjlj
-        -D_LIBCPP_BUILDING_LIBRARY -D_LIBCXXABI_BUILDING_LIBRARY -DLIBCXXABI_NON_DEMANGLING_TERMINATE
-        -D_LIBCXXABI_HAS_NO_THREADS -D_LIBCPP_HAS_NO_THREADS
+    flags=("--target=$target" "--sysroot=$sysroot" -O2 -DNDEBUG -fwasm-exceptions -mllvm -wasm-enable-sjlj
+        -D_LIBCPP_BUILDING_LIBRARY -D_LIBCXXABI_BUILDING_LIBRARY -DLIBCXXABI_NON_DEMANGLING_TERMINATE "$@"
         -I "$src/libcxxabi/include" -I "$src/libcxx/src" -I "$src/libcxx/src/include" -I "$src/libunwind/include")
     for f in "${cxxabi_sources[@]}"; do
         "$sdk/bin/clang++" "${flags[@]}" -std=c++23 -c "$src/libcxxabi/src/$f.cpp" -o "$eh/obj/$f.o"
     done
-    "$sdk/bin/clang" "${flags[@]}" -std=c11 -D_LIBUNWIND_HIDE_SYMBOLS -D_LIBUNWIND_HAS_NO_THREADS \
+    "$sdk/bin/clang" "${flags[@]}" -std=c11 -D_LIBUNWIND_HIDE_SYMBOLS \
         -c "$src/libunwind/src/Unwind-wasm.c" -o "$eh/obj/Unwind-wasm.o"
-    "$sdk/bin/llvm-ar" rcs "$eh/libcxxabi_eh.a" "$eh"/obj/*.o
     # Luau's build asks for libstdc++; the WASI SDK's is called libc++.
     ln -sf "$libs/libc++.a" "$eh/libstdc++.a"
-fi
+    "$sdk/bin/llvm-ar" rcs "$eh/libcxxabi_eh.a" "$eh"/obj/*.o
+}
+eh="$tools/eh-$LLVM_TAG"
+threads_eh="$tools/eh-threads-$LLVM_TAG"
+exceptions "$eh" "$libs" wasm32-wasip1 -D_LIBCXXABI_HAS_NO_THREADS -D_LIBCPP_HAS_NO_THREADS -D_LIBUNWIND_HAS_NO_THREADS
 
 binaryen="$tools/binaryen-version_$BINARYEN_VERSION"
 if [ ! -x "$binaryen/bin/wasm-opt" ]; then
@@ -102,15 +111,30 @@ export CC_wasm32_unknown_unknown="$sdk/bin/clang"
 export CXX_wasm32_unknown_unknown="$sdk/bin/clang++"
 export AR_wasm32_unknown_unknown="$sdk/bin/llvm-ar"
 # Luau runs its errors on longjmp, made of WebAssembly exceptions, like its parser's.
-export LUAU_CXXFLAGS="--target=wasm32-wasip1 --sysroot=$sysroot -fwasm-exceptions -DLUA_USE_LONGJMP=1 -mllvm -wasm-enable-sjlj -D_WASI_EMULATED_PROCESS_CLOCKS -msimd128"
-export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg getrandom_backend=\"wasm_js\" -C target-feature=+simd128 -L $eh -L $libs -l static=cxxabi_eh -l static=c -l static=setjmp -l static=wasi-emulated-process-clocks"
+luau_flags="--sysroot=$sysroot -fwasm-exceptions -DLUA_USE_LONGJMP=1 -mllvm -wasm-enable-sjlj -D_WASI_EMULATED_PROCESS_CLOCKS -msimd128"
+rust_flags="--cfg getrandom_backend=\"wasm_js\" -l static=cxxabi_eh -l static=c -l static=setjmp -l static=wasi-emulated-process-clocks"
+
+# Rust's own library has to be built for threads as well, with a wait that
+# doesn't sleep on the page's main thread, where browsers don't allow it.
+# That is a change to one version of Rust, so it is always built with that.
+THREADS_RUST=1.97.1
+threads_std() {
+    local -x RUSTUP_TOOLCHAIN="$THREADS_RUST"
+    std="$tools/std-$THREADS_RUST/library"
+    rustup toolchain install "$THREADS_RUST" --profile minimal --no-self-update -c rust-src -t wasm32-unknown-unknown >/dev/null
+    cmp -s "$root/packaging/web/std-wait.patch" "$std/patched" && return 0
+    rm -rf "$(dirname "$std")" && mkdir -p "$(dirname "$std")"
+    cp -r "$(rustc --print sysroot)/lib/rustlib/src/rust/library" "$std"
+    patch -s -p1 -d "$std" < "$root/packaging/web/std-wait.patch"
+    cp "$root/packaging/web/std-wait.patch" "$std/patched"
+}
 cd "$root"
 quick="${WEB_PLAYER_QUICK:-}"
 if [ -n "$quick" ]; then
     export CARGO_PROFILE_WEB_LTO=false CARGO_PROFILE_WEB_CODEGEN_UNITS=16
 fi
 features=(--enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext
-    --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-exception-handling)
+    --enable-mutable-globals --enable-reference-types --enable-multivalue --enable-exception-handling --enable-threads)
 compress() {
     local pids=() pid
     for f in "$@"; do
@@ -129,10 +153,23 @@ finish() {
 }
 finishing=()
 build() {
-    local name="$1"
-    shift
-    cargo build --locked --profile web -p playlibre-web --target wasm32-unknown-unknown "$@"
-    local built="${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/web/playlibre_web"
+    local kind="$1" name="$2" target="${CARGO_TARGET_DIR:-target}"
+    shift 2
+    if [ "$kind" = threads ]; then
+        target="$target/web-threads"
+        name="${name}_threads"
+        exceptions "$threads_eh" "$threads_libs" wasm32-wasip1-threads -pthread
+        threads_std
+        RUSTUP_TOOLCHAIN="$THREADS_RUST" RUSTC_BOOTSTRAP=1 __CARGO_TESTS_ONLY_SRC_ROOT="$std" \
+            LUAU_CXXFLAGS="--target=wasm32-wasip1-threads -pthread $luau_flags" \
+            CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="$rust_flags -C target-feature=+simd128,+atomics,+bulk-memory -L $threads_eh -L $threads_libs -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=4294967296 -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base" \
+            cargo build -Z build-std=std,panic_abort --target-dir "$target" --locked --profile web -p playlibre-web --target wasm32-unknown-unknown "$@"
+    else
+        LUAU_CXXFLAGS="--target=wasm32-wasip1 $luau_flags" \
+            CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="$rust_flags -C target-feature=+simd128 -L $eh -L $libs" \
+            cargo build --locked --profile web -p playlibre-web --target wasm32-unknown-unknown "$@"
+    fi
+    local built="$target/wasm32-unknown-unknown/web/playlibre_web"
     "$binaryen/bin/wasm-opt" "${features[@]}" --translate-to-exnref "$built.wasm" -o "$built.exnref.wasm"
     wasm-bindgen --target web --no-typescript --out-dir "$out" --out-name "$name" "$built.exnref.wasm"
     local wasm="$out/${name}_bg.wasm"
@@ -144,14 +181,15 @@ build() {
     finishing+=($!)
 }
 part="${WEB_PLAYER_PART:-all}"
+kinds="${WEB_PLAYER_KIND:-plain threads}"
 if [ "$part" != webgpu ]; then
-    build playlibre_web
+    for kind in $kinds; do build "$kind" playlibre_web; done
     fonts=("$out/NotoSansSC-Regular.otf" "$out/emoji.bin")
     cp "$root/crates/playlibre/assets/fonts/NotoSansSC-Regular.otf" "$root/crates/playlibre/assets/emoji/emoji.bin" "$out/"
     if [ -z "$quick" ]; then compress "${fonts[@]}"; fi
 fi
 if [ "$part" != webgl ]; then
-    build playlibre_web_webgpu --no-default-features --features webgpu
+    for kind in $kinds; do build "$kind" playlibre_web_webgpu --no-default-features --features webgpu; done
 fi
 for pid in "${finishing[@]}"; do wait "$pid"; done
 echo "== Done: $(du -sh "$out" | cut -f1) in $out"

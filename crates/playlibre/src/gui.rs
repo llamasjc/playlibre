@@ -1520,10 +1520,16 @@ thread_local! {
 
 /// Has the thread the game steps on measure text as this one does.
 pub(crate) fn share_text_context() -> Box<dyn FnOnce() + Send> {
-    let (context, fonts, faces) =
-        (TEXT_CONTEXT.with_borrow(Clone::clone), FONTS.get(), crate::rich_text::faces());
+    let context = TEXT_CONTEXT.with_borrow(|context| {
+        context.as_ref().map(|context| {
+            let mut shared = bevy_egui::EguiContext::default();
+            *shared.get_mut() = context.clone();
+            shared
+        })
+    });
+    let (fonts, faces) = (FONTS.get(), crate::rich_text::faces());
     Box::new(move || {
-        TEXT_CONTEXT.set(context);
+        TEXT_CONTEXT.set(context.map(|mut context| context.get_mut().clone()));
         FONTS.set(fonts);
         crate::rich_text::set_faces(faces);
     })

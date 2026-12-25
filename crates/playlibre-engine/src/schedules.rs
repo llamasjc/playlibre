@@ -297,7 +297,7 @@ fn fits(path: &str, pattern: &str) -> bool {
 fn choose_main(path: &'static str) -> Wanted {
     let has = |patterns: &[&str]| patterns.iter().any(|pattern| fits(path, pattern));
     let find = |list: &[(&str, When)]| list.iter().find(|(part, _)| fits(path, part)).map(|(_, when)| *when);
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
     if crate::overlap::waits(path) {
         return Wanted::While(crate::overlap::finished);
     }
@@ -427,7 +427,7 @@ fn lamps_cast_shadows(world: &World) -> bool {
 fn on_one_thread(app: &mut SubApp, label: impl ScheduleLabel) {
     app.edit_schedule(label, |schedule: &mut Schedule| {
         let executor = SingleThreadedExecutor::choosing(choose_main);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
         let executor = executor.holding(crate::overlap::holds);
         schedule.set_executor(executor);
     });

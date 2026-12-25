@@ -20,11 +20,7 @@ extern "C" fn __imported_wasi_snapshot_preview1_clock_time_get(
     _precision: u64,
     out: *mut u64,
 ) -> u16 {
-    let nanos = if id == 0 {
-        js_sys::Date::now() * 1e6
-    } else {
-        web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now()) * 1e6
-    };
+    let nanos = if id == 0 { js_sys::Date::now() * 1e6 } else { playlibre_script::page_time() * 1e6 };
     // SAFETY: the C library passes a pointer to a u64 of its own.
     unsafe { out.write_unaligned(nanos as u64) };
     SUCCESS
@@ -110,14 +106,37 @@ extern "C" fn __imported_wasi_snapshot_preview1_fd_seek(
     INVAL
 }
 
+#[cfg(target_feature = "atomics")]
+#[unsafe(no_mangle)]
+extern "C" fn __imported_wasi_snapshot_preview1_sched_yield() -> u16 {
+    0
+}
+
 unsafe extern "C" {
     fn __wasm_call_ctors();
+    #[cfg(target_feature = "atomics")]
+    fn playlibre_never_sleep();
+    #[cfg(target_feature = "atomics")]
+    fn __wasilibc_enable_futex_busywait_on_current_thread();
+}
+
+/// A page's main thread isn't allowed to sleep: it goes round in circles
+/// instead where another thread holds a lock.
+#[cfg(target_feature = "atomics")]
+fn stay_awake() {
+    // SAFETY: both only set a flag of this thread's.
+    unsafe {
+        playlibre_never_sleep();
+        __wasilibc_enable_futex_busywait_on_current_thread();
+    }
 }
 
 /// Runs the C++ parts' static constructors (Luau fills tables in them).
 /// Once only: running Luau's twice hangs.
 pub fn setup() {
     static DONE: std::sync::Once = std::sync::Once::new();
+    #[cfg(target_feature = "atomics")]
+    stay_awake();
     // SAFETY: the linker makes this function, and `DONE` runs it once.
     DONE.call_once(|| unsafe { __wasm_call_ctors() });
 }

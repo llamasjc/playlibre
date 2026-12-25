@@ -72,7 +72,11 @@ install anything. It opens `/play/?game=<game id>` (`web/play/`), which asks
 the Hub for a server with `POST /play` as the app does, then loads the
 player from `/player/`: the app's own engine (`crates/playlibre-web`) built
 for WebAssembly. Browsers with WebGPU get the WebGPU build
-(`playlibre_web_webgpu`); the rest get the WebGL 2 one (`playlibre_web`). It works in recent desktop
+(`playlibre_web_webgpu`); the rest get the WebGL 2 one (`playlibre_web`). On computers with 4 or more
+processor cores each comes as `..._threads`, which steps the game on another
+core. That needs the `Cross-Origin-Opener-Policy` and
+`Cross-Origin-Embedder-Policy` headers on `/play/` and `/player/`, which
+`setup-site.sh` sends. It works in recent desktop
 Chrome, Edge, Firefox and Safari.
 
 A browser has no UDP, so it can't use join codes. Instead it opens a

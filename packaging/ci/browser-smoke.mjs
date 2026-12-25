@@ -6,6 +6,7 @@
 //   --seconds <n>       how long to play after joining    (default: 20)
 //   --picture <f.png>   where to keep the last picture
 //   --webgpu            the WebGPU player instead of the WebGL 2 one (no picture)
+//   --threads           the player that uses other processor cores
 //   --touch             as a phone: a touch screen, held upright
 //   --graphics <1-10>   the graphics level                (default: automatic)
 //
@@ -29,7 +30,7 @@ const plain = [];
 const flags = {};
 for (let args = process.argv.slice(2); args.length; ) {
   const arg = args.shift();
-  if (arg === '--webgpu' || arg === '--touch') flags[arg.slice(2)] = true;
+  if (arg === '--webgpu' || arg === '--threads' || arg === '--touch') flags[arg.slice(2)] = true;
   else if (arg.startsWith('--')) flags[arg.slice(2)] = args.shift();
   else plain.push(arg);
 }
@@ -40,7 +41,7 @@ if (!app || !player) {
 }
 const game = flags.game || 'Tag';
 const seconds = Number(flags.seconds || 20);
-const module = flags.webgpu ? 'playlibre_web_webgpu' : 'playlibre_web';
+const module = (flags.webgpu ? 'playlibre_web_webgpu' : 'playlibre_web') + (flags.threads ? '_threads' : '');
 
 const home = mkdtempSync(join(tmpdir(), 'browser-smoke-'));
 const children = [];
@@ -104,13 +105,15 @@ if (level) localStorage.setItem('playlibre.graphics', level);
 const url = '/player/${module}.js';
 const web = await import(url);
 const wasm = await WebAssembly.compileStreaming(fetch('/player/${module}_bg.wasm'));
-await web.default({ module_or_path: wasm });
+const { memory } = await web.default({ module_or_path: wasm });
 window.playlibreWorkers = [];
-for (let i = 0; i < Math.max(1, Math.min(8, (navigator.hardwareConcurrency || 2) - 1)); i++) {
-  const worker = new Worker('/play/worker.js', { type: 'module' });
-  worker.postMessage({ url, wasm });
+const workers = Math.max(1, Math.min(8, (navigator.hardwareConcurrency || 2) - 1));
+for (let i = 0; i < workers; i++) {
+  const worker = new Worker('/play/${flags.threads ? 'thread' : 'worker'}.js', { type: 'module' });
+  worker.postMessage({ url, wasm, memory: ${flags.threads ? 'memory' : 'undefined'} });
   window.playlibreWorkers.push(worker);
 }
+while (${!!flags.threads} && web.threads_ready() < workers) await new Promise((r) => setTimeout(r, 10));
 try { web.play(location.origin, 'Browser', ${JSON.stringify(game)}, 'standard', ''); } catch (e) {
   if (!String(e).includes('control flow')) throw e;
 }
@@ -120,6 +123,8 @@ console.log('smoke: joining');
 const types = { '.js': 'text/javascript', '.wasm': 'application/wasm' };
 const site = createServer((request, response) => {
   const path = new URL(request.url, 'http://x').pathname;
+  response.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  response.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
   if (path === '/') return response.writeHead(200, { 'content-type': 'text/html' }).end(page);
   const file = path.startsWith('/player/') ? join(player, path.slice(8)) : join(root, 'web', path);
   if (path.includes('..') || !existsSync(file) || !statSync(file).isFile()) return response.writeHead(404).end();

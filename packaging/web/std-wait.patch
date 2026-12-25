@@ -1,0 +1,55 @@
+--- a/std/src/sys/pal/wasm/atomics/futex.rs
++++ b/std/src/sys/pal/wasm/atomics/futex.rs
+@@ -16,12 +16,40 @@
+ /// Must be the underlying type of SmallFutex
+ pub type SmallPrimitive = u32;
+ 
++#[thread_local]
++static NEVER_SLEEP: core::cell::Cell<bool> = core::cell::Cell::new(false);
++
++#[unsafe(no_mangle)]
++extern "C" fn playlibre_never_sleep() {
++    NEVER_SLEEP.set(true);
++}
++
++pub(crate) fn never_sleeps() -> bool {
++    NEVER_SLEEP.get()
++}
++
+ /// Wait for a futex_wake operation to wake us.
+ ///
+ /// Returns directly if the futex doesn't hold the expected value.
+ ///
+ /// Returns false on timeout, and true in all other cases.
+ pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>) -> bool {
++    if never_sleeps() {
++        let mut left = timeout.map(|t| t.as_micros());
++        while futex.load(crate::sync::atomic::Ordering::Relaxed) == expected {
++            if let Some(left) = &mut left {
++                if *left == 0 {
++                    return false;
++                }
++                *left -= 1;
++                for _ in 0..100 {
++                    crate::hint::spin_loop();
++                }
++            }
++            crate::hint::spin_loop();
++        }
++        return true;
++    }
+     let timeout = timeout.and_then(|t| t.as_nanos().try_into().ok()).unwrap_or(-1);
+     unsafe {
+         wasm::memory_atomic_wait32(
+--- a/std/src/sys/thread/wasm.rs
++++ b/std/src/sys/thread/wasm.rs
+@@ -2,6 +2,9 @@
+ use crate::time::Duration;
+ 
+ pub fn sleep(dur: Duration) {
++    if crate::sys::pal::futex::never_sleeps() {
++        return;
++    }
+     #[cfg(target_arch = "wasm32")]
+     use core::arch::wasm32 as wasm;
+     #[cfg(target_arch = "wasm64")]

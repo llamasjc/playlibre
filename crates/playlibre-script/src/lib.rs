@@ -26,6 +26,8 @@ mod bus;
 mod calls;
 mod cframe_fast;
 mod clock;
+#[cfg(target_arch = "wasm32")]
+pub use clock::page_time;
 mod compat;
 pub mod cores;
 mod debugger;
@@ -57,6 +59,7 @@ mod sound;
 mod starts;
 mod styles;
 mod terrain;
+pub mod threads;
 mod types;
 mod values_fast;
 mod vector;

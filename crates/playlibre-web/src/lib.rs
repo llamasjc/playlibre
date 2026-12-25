@@ -21,6 +21,8 @@ mod i18n;
 mod play;
 mod report;
 mod socket;
+#[cfg(target_feature = "atomics")]
+mod threads;
 mod wake;
 mod warm;
 mod wasi;
@@ -68,10 +70,14 @@ use bevy::render::error_handler::{RenderError, RenderErrorHandler, RenderErrorPo
 use bevy::render::render_resource::BlendState;
 use bevy::render::renderer::RenderAdapterInfo;
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
-use playlibre_engine::view::{EnginePlugin, EngineState, GraphicsQuality, RenderPlugin, slow_card};
+use playlibre_engine::view::{EnginePlugin, EngineState, GraphicsQuality, RenderPlugin, Upkeep, slow_card};
 use playlibre_instance::InstanceTree;
 use wasm_bindgen::prelude::*;
 
+#[cfg(target_feature = "atomics")]
+mod alloc;
+
+#[cfg(not(target_feature = "atomics"))]
 #[global_allocator]
 static ALLOC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
 
@@ -96,10 +102,22 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
     std::panic::set_hook(Box::new(|info| {
         let text = info.to_string();
         web_sys::console::error_1(&text.as_str().into());
+        #[cfg(target_feature = "atomics")]
+        let text = {
+            if web_sys::window().is_none() {
+                return threads::thread_stopped(text);
+            }
+            threads::stopped().unwrap_or(text)
+        };
         report_crash(&text);
         report::crashed(&text);
     }));
     wasi::setup();
+    #[cfg(target_feature = "atomics")]
+    if threads::setup() {
+        playlibre_engine::aside::set_setup(gui::share_text_context);
+    }
+    #[cfg(not(target_feature = "atomics"))]
     worker::setup();
     let mut app = App::new();
     assets::start(&hub);
@@ -131,6 +149,8 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
             .disable::<bevy::audio::AudioPlugin>()
             .disable::<PanicHandlerPlugin>(),
     );
+    #[cfg(target_feature = "atomics")]
+    app.add_plugins(bevy::render::drawn_here::DrawHerePlugin);
     app.insert_resource(RenderErrorHandler(render_failed));
     wake::setup(&mut app);
     kept_gui::add(&mut app);
@@ -156,7 +176,15 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
             bevy_egui::EguiPostUpdateSet::PostProcessOutput.before(bevy::asset::AssetEventSystems),
         )
         .add_systems(Update, game_menu::apply_access)
-        .add_systems(Last, forward_log);
+        .add_systems(Upkeep, forward_log);
+    #[cfg(target_feature = "atomics")]
+    if playlibre_engine::seen::add_beside(&mut app) {
+        app.configure_sets(
+            PostUpdate,
+            bevy_egui::EguiPostUpdateSet::EndPass
+                .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+        );
+    }
     ui_screen::build(&mut app);
     app.run();
     Ok(())

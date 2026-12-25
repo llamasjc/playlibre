@@ -4,64 +4,113 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use web_sys::{BinaryType, CloseEvent, MessageEvent, WebSocket};
 
-const MOST_BUFFERED: u32 = 16 * 1024;
+const MOST_BUFFERED: usize = 16 * 1024;
 
 #[derive(Default)]
 struct State {
     open: bool,
     closed: bool,
+    /// The session let go of it.
+    dropped: bool,
     /// Bytes that have come in and not been read yet.
     incoming: VecDeque<u8>,
-    /// Bytes written before the socket opened.
+    /// Bytes written and not given to the browser yet.
     waiting: Vec<u8>,
+    /// How many the browser hadn't sent yet when it was last asked.
+    buffered: usize,
     ever_open: bool,
     reason: String,
 }
 
+type Shared = Arc<Mutex<State>>;
+
+fn lock(state: &Shared) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The browser's side of a [`Socket`], which only the page's main thread may touch.
+struct Line {
+    socket: WebSocket,
+    state: Shared,
+    // Kept alive for as long as the socket is.
+    _handlers: [Closure<dyn FnMut(JsValue)>; 3],
+}
+
+thread_local! {
+    static LINES: RefCell<Vec<Line>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Line {
+    /// Sends what was written. False once it is no longer needed.
+    fn pump(&self) -> bool {
+        let mut state = lock(&self.state);
+        if state.open && !state.closed && !state.waiting.is_empty() {
+            let waiting = std::mem::take(&mut state.waiting);
+            // A copy: a socket takes no bytes from memory that threads share.
+            let bytes = js_sys::Uint8Array::from(waiting.as_slice());
+            if self.socket.send_with_array_buffer_view(&bytes).is_err() {
+                state.closed = true;
+            }
+        }
+        state.buffered = self.socket.buffered_amount() as usize;
+        !state.dropped
+    }
+}
+
+impl Drop for Line {
+    fn drop(&mut self) {
+        self.socket.set_onopen(None);
+        self.socket.set_onmessage(None);
+        self.socket.set_onclose(None);
+        let _ = self.socket.close();
+    }
+}
+
+/// Sends what was written since the last time.
+pub fn pump() {
+    LINES.with_borrow_mut(|lines| lines.retain(Line::pump));
+}
+
 /// What became of a [`Socket`], once the session owns it.
 #[derive(Clone)]
-pub struct Watch(Rc<RefCell<State>>);
+pub struct Watch(Shared);
 
 impl Watch {
     /// Why it closed, if it said, and whether it ever opened.
     pub fn why(&self) -> (bool, String) {
-        let state = self.0.borrow();
+        let state = lock(&self.0);
         (state.ever_open, state.reason.clone())
     }
 }
 
 /// A WebSocket as a byte stream that never blocks, for
 /// `PlaySession::join_over`: reads give what has arrived so far or
-/// `WouldBlock`, and writes go out unless the browser holds more than
-/// [`MOST_BUFFERED`] not yet sent.
+/// `WouldBlock`, and writes go out with the next [`pump`] unless more than
+/// [`MOST_BUFFERED`] are not yet sent.
 pub struct Socket {
-    socket: WebSocket,
-    state: Rc<RefCell<State>>,
-    // Kept alive for as long as the socket is.
-    _handlers: [Closure<dyn FnMut(JsValue)>; 3],
+    state: Shared,
 }
 
 impl Socket {
     pub fn connect(url: &str) -> Result<Self, String> {
         let socket = WebSocket::new(url).map_err(|e| format!("could not connect: {e:?}"))?;
         socket.set_binary_type(BinaryType::Arraybuffer);
-        let state = Rc::new(RefCell::new(State::default()));
+        let state = Shared::default();
         let on_open = {
-            let (state, socket) = (state.clone(), socket.clone());
+            let state = state.clone();
             Closure::<dyn FnMut(JsValue)>::new(move |_| {
-                let mut state = state.borrow_mut();
-                state.open = true;
-                state.ever_open = true;
-                let waiting = std::mem::take(&mut state.waiting);
-                if !waiting.is_empty() && socket.send_with_u8_array(&waiting).is_err() {
-                    state.closed = true;
+                {
+                    let mut state = lock(&state);
+                    state.open = true;
+                    state.ever_open = true;
                 }
+                pump();
             })
         };
         let on_message = {
@@ -70,7 +119,7 @@ impl Socket {
                 let Ok(event) = event.dyn_into::<MessageEvent>() else { return };
                 if let Ok(buffer) = event.data().dyn_into::<js_sys::ArrayBuffer>() {
                     let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-                    state.borrow_mut().incoming.extend(bytes);
+                    lock(&state).incoming.extend(bytes);
                     crate::wake::nudge();
                 }
             })
@@ -78,7 +127,7 @@ impl Socket {
         let on_close = {
             let state = state.clone();
             Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
-                let mut state = state.borrow_mut();
+                let mut state = lock(&state);
                 state.closed = true;
                 if let Ok(event) = event.dyn_into::<CloseEvent>() {
                     state.reason = event.reason();
@@ -89,7 +138,9 @@ impl Socket {
         socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
         socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
         // An error is always followed by a close.
-        Ok(Self { socket, state, _handlers: [on_open, on_message, on_close] })
+        let line = Line { socket, state: state.clone(), _handlers: [on_open, on_message, on_close] };
+        LINES.with_borrow_mut(|lines| lines.push(line));
+        Ok(Self { state })
     }
 
     pub fn watch(&self) -> Watch {
@@ -99,7 +150,7 @@ impl Socket {
 
 impl Read for Socket {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let mut state = self.state.borrow_mut();
+        let mut state = lock(&self.state);
         if state.incoming.is_empty() {
             return if state.closed { Ok(0) } else { Err(ErrorKind::WouldBlock.into()) };
         }
@@ -113,18 +164,14 @@ impl Read for Socket {
 
 impl Write for Socket {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut state = self.state.borrow_mut();
+        let mut state = lock(&self.state);
         if state.closed {
             return Err(ErrorKind::BrokenPipe.into());
         }
-        if !state.open {
-            state.waiting.extend_from_slice(buf);
-            return Ok(buf.len());
-        }
-        if self.socket.buffered_amount() > MOST_BUFFERED {
+        if state.open && state.buffered + state.waiting.len() > MOST_BUFFERED {
             return Err(ErrorKind::WouldBlock.into());
         }
-        self.socket.send_with_u8_array(buf).map_err(|_| std::io::Error::from(ErrorKind::BrokenPipe))?;
+        state.waiting.extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -135,9 +182,6 @@ impl Write for Socket {
 
 impl Drop for Socket {
     fn drop(&mut self) {
-        self.socket.set_onopen(None);
-        self.socket.set_onmessage(None);
-        self.socket.set_onclose(None);
-        let _ = self.socket.close();
+        lock(&self.state).dropped = true;
     }
 }
