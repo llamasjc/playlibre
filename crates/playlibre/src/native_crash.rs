@@ -67,6 +67,113 @@ mod unix {
         }
     }
 
+    unsafe fn write_hex(fd: c_int, mut n: usize) {
+        let mut buf = [0u8; 18];
+        let mut i = buf.len();
+        loop {
+            i -= 1;
+            buf[i] = b"0123456789abcdef"[n & 15];
+            n >>= 4;
+            if n == 0 {
+                break;
+            }
+        }
+        i -= 2;
+        buf[i] = b'0';
+        buf[i + 1] = b'x';
+        unsafe { write_all(fd, &buf[i..]) };
+    }
+
+    unsafe fn write_place(fd: c_int, pc: usize) {
+        let mut found: libc::Dl_info = unsafe { std::mem::zeroed() };
+        if unsafe { libc::dladdr(pc as *const c_void, &mut found) } == 0 || found.dli_fname.is_null() {
+            unsafe { write_hex(fd, pc) };
+            return;
+        }
+        let path = unsafe { std::ffi::CStr::from_ptr(found.dli_fname) }.to_bytes();
+        let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+        unsafe {
+            write_all(fd, name);
+            write_all(fd, b"+");
+            write_hex(fd, pc.wrapping_sub(found.dli_fbase as usize));
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn stack() -> Option<(usize, usize)> {
+        None
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn stack() -> Option<(usize, usize)> {
+        unsafe {
+            let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+            if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) != 0 {
+                return None;
+            }
+            let (mut low, mut size) = (std::ptr::null_mut(), 0);
+            let got = libc::pthread_attr_getstack(&attr, &mut low, &mut size);
+            libc::pthread_attr_destroy(&mut attr);
+            (got == 0).then_some((low as usize, low as usize + size))
+        }
+    }
+
+    fn overflowed(at: usize) -> bool {
+        stack().is_some_and(|(low, _)| at < low + 64 * 1024 && at + 64 * 1024 > low)
+    }
+
+    const FRAMES: usize = 32;
+
+    #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
+    unsafe fn registers(context: *mut c_void) -> Option<(usize, usize, usize)> {
+        let context = unsafe { (context as *const libc::ucontext_t).as_ref() }?;
+        let m = &context.uc_mcontext;
+        Some((m.pc as usize, m.regs[30] as usize, m.regs[29] as usize))
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    unsafe fn registers(context: *mut c_void) -> Option<(usize, usize, usize)> {
+        let context = unsafe { (context as *const libc::ucontext_t).as_ref() }?;
+        let g = &context.uc_mcontext.gregs;
+        Some((g[libc::REG_RIP as usize] as usize, 0, g[libc::REG_RBP as usize] as usize))
+    }
+
+    #[cfg(not(any(
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")),
+        all(target_arch = "x86_64", target_os = "linux")
+    )))]
+    unsafe fn registers(_: *mut c_void) -> Option<(usize, usize, usize)> {
+        None
+    }
+
+    unsafe fn frames(context: *mut c_void) -> [usize; FRAMES] {
+        let mut out = [0; FRAMES];
+        let Some((pc, lr, mut fp)) = (unsafe { registers(context) }) else { return out };
+        let (low, high) = stack().unwrap_or((0, 0));
+        out[0] = pc;
+        let mut n = 1;
+        if lr != 0 {
+            out[1] = lr;
+            n = 2;
+        }
+        while n < FRAMES && fp >= low && fp + 16 <= high && fp % 8 == 0 {
+            let next = unsafe { *(fp as *const usize) };
+            let ret = unsafe { *((fp + 8) as *const usize) };
+            if ret == 0 {
+                break;
+            }
+            if out[n - 1] != ret {
+                out[n] = ret;
+                n += 1;
+            }
+            if next <= fp {
+                break;
+            }
+            fp = next;
+        }
+        out
+    }
+
     #[cfg(any(target_os = "linux", target_os = "android"))]
     unsafe fn thread_name(buf: &mut [u8; 17]) -> &[u8] {
         if unsafe { libc::prctl(libc::PR_GET_NAME, buf.as_mut_ptr()) } != 0 {
@@ -85,7 +192,7 @@ mod unix {
         &buf[..end]
     }
 
-    extern "C" fn on_signal(signal: c_int, info: *mut siginfo_t, _: *mut c_void) {
+    extern "C" fn on_signal(signal: c_int, info: *mut siginfo_t, context: *mut c_void) {
         unsafe {
             if let Some(path) = PATH.get() {
                 let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o644);
@@ -100,6 +207,20 @@ mod unix {
                         write_all(fd, thread);
                     }
                     write_all(fd, b"\n");
+                    if !info.is_null() && signal != libc::SIGABRT {
+                        let at = (*info).si_addr() as usize;
+                        write_all(fd, b"\naddress ");
+                        write_hex(fd, at);
+                        if overflowed(at) {
+                            write_all(fd, b" (stack overflow)");
+                        }
+                        write_all(fd, b"\n");
+                    }
+                    for (i, pc) in frames(context).iter().enumerate().take_while(|(_, pc)| **pc != 0) {
+                        write_all(fd, &[b'#', b'0' + (i / 10) as u8, b'0' + (i % 10) as u8, b' ']);
+                        write_place(fd, *pc);
+                        write_all(fd, b"\n");
+                    }
                     libc::close(fd);
                 }
             }
