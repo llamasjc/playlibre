@@ -115,7 +115,6 @@ pub(crate) struct Overlap {
     look: Option<(Look, CameraRig)>,
     /// The time of its picture, which the clouds and such are drawn by.
     time: Time,
-    clock: Clock,
 }
 
 impl Default for Overlap {
@@ -133,22 +132,8 @@ impl Default for Overlap {
             window: None,
             look: None,
             time: Time::default(),
-            clock: Clock::default(),
         }
     }
-}
-
-/// What the frames' time goes by. The renderer sends one for each picture,
-/// some frames late, which only works out while there is one picture handed
-/// over in every frame.
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum Clock {
-    #[default]
-    Renderer,
-    /// The time each frame starts.
-    Own,
-    /// Going back to the renderer's.
-    Back,
 }
 
 /// Runs in the middle of a frame, right after the last one's picture was
@@ -194,33 +179,15 @@ pub(crate) fn build(app: &mut App) {
         .init_schedule(Turned);
 }
 
-/// Runs `work`, the start of a frame, with the time taken as said by
-/// [`Clock`].
-fn on_the_clock(world: &mut World, on: bool, work: impl FnOnce(&mut World)) {
-    let was = world.resource::<Overlap>().clock;
+fn on_the_clock(world: &mut World, work: impl FnOnce(&mut World)) {
     let set = !matches!(world.get_resource(), None | Some(TimeUpdateStrategy::Automatic));
-    if set || was == Clock::Renderer && !on {
+    if set {
         return work(world);
     }
     let Some(sent) = world.remove_resource::<TimeReceiver>() else { return work(world) };
-    let now = Instant::now();
-    let (clock, time) = if on {
-        while sent.0.try_recv().is_ok() {}
-        (Clock::Own, now)
-    } else {
-        let last = world.resource::<Time<Real>>().last_update().unwrap_or(now);
-        // The first one is left for the next frame.
-        let time = if was == Clock::Own { None } else { sent.0.try_recv().ok() };
-        // It is behind by some frames, so time goes slower until it is past.
-        let slow = last + now.saturating_duration_since(last) / 4;
-        match time {
-            Some(time) if time >= slow => (Clock::Renderer, time),
-            _ => (Clock::Back, slow),
-        }
-    };
-    world.resource_mut::<Overlap>().clock = clock;
+    while sent.0.try_recv().is_ok() {}
     let before = world.remove_resource::<TimeUpdateStrategy>().unwrap_or_default();
-    world.insert_resource(TimeUpdateStrategy::ManualInstant(time));
+    world.insert_resource(TimeUpdateStrategy::ManualInstant(Instant::now()));
     work(world);
     world.insert_resource(before);
     world.insert_resource(sent);
@@ -314,7 +281,7 @@ fn run_frame(world: &mut World, lately: Lately) {
         if unfinished {
             world.resource_scope(|world, order: Mut<MainScheduleOrder>| finish(world, &order.labels));
         }
-        on_the_clock(world, false, |world| world.run_schedule(bevy::app::Main));
+        on_the_clock(world, |world| world.run_schedule(bevy::app::Main));
         world.resource_mut::<Overlap>().started = true;
         return;
     }
@@ -322,7 +289,7 @@ fn run_frame(world: &mut World, lately: Lately) {
         let labels = &order.labels;
         let place = |label: InternedScheduleLabel| labels.iter().position(|l| *l == label);
         let (Some(update), Some(post)) = (place(Update.intern()), place(PostUpdate.intern())) else { return };
-        on_the_clock(world, true, |world| run_all(world, &labels[..update]));
+        on_the_clock(world, |world| run_all(world, &labels[..update]));
         if unfinished {
             if run_and_hold(world, Update) {
                 step_beside(world, |world| finish(world, labels));
