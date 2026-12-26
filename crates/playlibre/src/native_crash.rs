@@ -126,9 +126,12 @@ mod unix {
 
     #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
     unsafe fn registers(context: *mut c_void) -> Option<(usize, usize, usize)> {
-        let context = unsafe { (context as *const libc::ucontext_t).as_ref() }?;
-        let m = &context.uc_mcontext;
-        Some((m.pc as usize, m.regs[30] as usize, m.regs[29] as usize))
+        const REGS: usize = 176 + 8;
+        if context.is_null() {
+            return None;
+        }
+        let at = |offset: usize| unsafe { *(context.cast::<u8>().add(offset) as *const usize) };
+        Some((at(REGS + 32 * 8), at(REGS + 30 * 8), at(REGS + 29 * 8)))
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
