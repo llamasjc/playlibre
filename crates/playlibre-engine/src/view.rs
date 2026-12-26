@@ -5308,6 +5308,8 @@ const WEBGL: bool = bevy::pbr::MAX_CASCADES_PER_LIGHT == 1;
 /// The most lights drawn with WebGL 2 (see [`GraphicsQuality::lights`]).
 const WEB_LIGHTS: usize = 128;
 
+const WEB_CLUSTERS: u32 = 512;
+
 /// In first person the mouse pointer is hidden and held in the middle of
 /// the window, so moving the mouse only looks round. Turning the camera
 /// with the right button held keeps it where it was.
@@ -5537,11 +5539,24 @@ fn sync_lights(
     }
     let few = wanted.is_empty() && points.is_empty() && spots.is_empty();
     for (camera, grid) in &grids {
-        if few != matches!(grid, Some(bevy::light::cluster::ClusterConfig::Single)) {
+        use bevy::light::cluster::ClusterConfig;
+        let fits = match grid {
+            Some(ClusterConfig::Single) => few,
+            Some(ClusterConfig::FixedZ { total, .. }) => !few && (!WEBGL || *total == WEB_CLUSTERS),
+            _ => !few && !WEBGL,
+        };
+        if !fits {
             let grid = if few {
-                bevy::light::cluster::ClusterConfig::Single
+                ClusterConfig::Single
+            } else if WEBGL {
+                ClusterConfig::FixedZ {
+                    total: WEB_CLUSTERS,
+                    z_slices: 8,
+                    z_config: default(),
+                    dynamic_resizing: false,
+                }
             } else {
-                bevy::light::cluster::ClusterConfig::default()
+                ClusterConfig::default()
             };
             commands.entity(camera).insert(grid);
         }
