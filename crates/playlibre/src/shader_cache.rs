@@ -58,13 +58,19 @@ struct DiskCache {
     since: Option<Instant>,
 }
 
-fn follow_look(mut pipelines: ResMut<PipelineCache>, mut seen: Local<u32>, mut sync: Local<u32>) {
+fn follow_look(
+    mut pipelines: ResMut<PipelineCache>,
+    adapter: Option<Res<RenderAdapterInfo>>,
+    mut seen: Local<u32>,
+    mut sync: Local<u32>,
+) {
     let changes = playlibre_engine::view::LOOK_CHANGES.load(Ordering::Relaxed);
     if changes != *seen {
         *seen = changes;
         *sync = SYNC_FRAMES;
     }
-    pipelines.bypass_change_detection().set_synchronous(*sync > 0);
+    let gl = adapter.is_some_and(|info| info.backend == wgpu::Backend::Gl);
+    pipelines.bypass_change_detection().set_synchronous(gl || *sync > 0);
     *sync = sync.saturating_sub(1);
 }
 
