@@ -208,7 +208,7 @@ impl RenderResources {
         render_world.insert_resource(instance);
         render_world.insert_resource(PipelineCache::new(
             device.clone(),
-            synchronous_pipeline_compilation,
+            synchronous_pipeline_compilation || adapter_info.backend == wgpu::Backend::Gl,
         ));
         render_world.insert_resource(DeviceErrorHandler::new(&device));
         render_world.insert_resource(device);
