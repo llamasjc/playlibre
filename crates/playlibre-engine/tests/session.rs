@@ -2012,3 +2012,41 @@ fn move_lasts_a_frame_with_the_controls_on_and_until_told_otherwise_with_them_of
     wait(&mut session, 30);
     assert!((x() - start).abs() < 0.05);
 }
+
+#[test]
+fn what_the_server_keeps_in_its_camera_is_its_own() {
+    let mut tree = world();
+    script(
+        &mut tree,
+        "Npcs",
+        r#"
+        local f = Instance.new("Folder")
+        f.Name = "Hidden"
+        Instance.new("Part", f)
+        f.Parent = workspace.CurrentCamera
+        "#,
+    );
+    let starter = tree.starter_scripts(ClassKind::StarterPlayerScripts).unwrap();
+    let id = tree.create(ClassKind::LocalScript, "Mine").unwrap();
+    tree.set_parent(id, Some(starter)).unwrap();
+    let source = r#"
+        local f = Instance.new("Folder")
+        f.Name = "Shown"
+        Instance.new("Part", f)
+        f.Parent = workspace.CurrentCamera
+    "#;
+    tree.set(id, Property::Source, PropertyValue::String(source.into())).unwrap();
+    let mut session = start_on(tree, true).unwrap();
+    for _ in 0..10 {
+        session.step(DT, CharacterInput::default());
+    }
+    let tree = session.runtime().tree().clone();
+    let tree = tree.borrow();
+    let cam = tree.find_first_child_of_class(tree.workspace(), ClassKind::Camera).unwrap().unwrap();
+    let marked = |name| {
+        let f = tree.find_first_child(cam, name).unwrap().unwrap();
+        tree.extra_bool(f, playlibre_instance::SERVER_CAMERA) == Some(true)
+    };
+    assert!(marked("Hidden"));
+    assert!(!marked("Shown"));
+}

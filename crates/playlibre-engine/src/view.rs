@@ -1055,6 +1055,7 @@ fn sync_parts(
         }
         once.clear();
         let mut fresh: Vec<InstanceId> = Vec::new();
+        let off = playlibre_instance::server_camera(&tree);
         for id in came_or_went {
             if !once.insert(*id) {
                 continue;
@@ -1064,7 +1065,8 @@ fn sync_parts(
             for id in ids {
                 let live = tree.class(id).is_ok_and(|c| c.is_a(ClassKind::Part))
                     && !tree.is_destroyed(id).unwrap_or(true)
-                    && tree.is_descendant_of(id, tree.workspace()).unwrap_or(false);
+                    && tree.is_descendant_of(id, tree.workspace()).unwrap_or(false)
+                    && !playlibre_instance::kept_off(&tree, &off, id);
                 if live {
                     let spot = sync.spots.put(&tree, id);
                     if !spawned.contains_key(&id) && spot.is_some_and(|s| range.reach(&s) <= 1.0) {
@@ -1110,8 +1112,11 @@ fn sync_parts(
     let PartEntities(spawned, seen) = &mut *entities;
     if anew {
         sync.spots.clear();
+        let off = playlibre_instance::server_camera(&tree);
         for id in tree.descendants_of_class(tree.workspace(), ClassKind::Part) {
-            sync.spots.put(&tree, id);
+            if !playlibre_instance::kept_off(&tree, &off, id) {
+                sync.spots.put(&tree, id);
+            }
         }
         spawned.retain(|id, entity| {
             let keep = sync.spots.at.contains_key(id);
@@ -1189,7 +1194,11 @@ fn sync_parts(
     if !whole && beat.due() {
         if sync.check_at >= count {
             sync.check_at = 0;
-            sync.miscounted = tree.descendants_of_class(tree.workspace(), ClassKind::Part).len() != count;
+            let off = playlibre_instance::server_camera(&tree);
+            let hidden: usize =
+                off.iter().map(|r| tree.descendants_of_class(*r, ClassKind::Part).len()).sum();
+            sync.miscounted =
+                tree.descendants_of_class(tree.workspace(), ClassKind::Part).len() != count + hidden;
         }
         let end = (sync.check_at + count / CHECK_BEATS + 1).min(count);
         for id in &sync.spots.ids[sync.check_at..end] {
@@ -5433,9 +5442,13 @@ struct Lamps {
 
 impl Lamps {
     fn refresh(&mut self, tree: &InstanceTree) -> bool {
+        let off = playlibre_instance::server_camera(tree);
         let lights = || {
             LAMP_CLASSES.iter().flat_map(|&class| {
-                tree.descendants_of_class(tree.workspace(), class).into_iter().map(move |id| (id, class))
+                tree.descendants_of_class(tree.workspace(), class)
+                    .into_iter()
+                    .filter(|id| !playlibre_instance::kept_off(tree, &off, *id))
+                    .map(move |id| (id, class))
             })
         };
         let at = std::ptr::from_ref(tree) as usize;
@@ -5945,6 +5958,7 @@ struct DecalSync {
 
 impl DecalSync {
     fn decals(tree: &InstanceTree) -> impl Iterator<Item = InstanceId> {
+        let off = playlibre_instance::server_camera(tree);
         [ClassKind::Decal, ClassKind::Texture, ClassKind::Shirt, ClassKind::Pants]
             .into_iter()
             .flat_map(|class| tree.descendants_of_class(tree.workspace(), class))
@@ -5953,6 +5967,7 @@ impl DecalSync {
                     .into_iter()
                     .filter(|id| crate::clothes::Layer::of(tree, *id).is_some()),
             )
+            .filter(move |id| !playlibre_instance::kept_off(tree, &off, *id))
     }
 
     /// Finds every decal, and what it is on.

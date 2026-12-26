@@ -1791,6 +1791,7 @@ pub(crate) fn model_pivot(lua: &Lua, model: InstanceId) -> mlua::Result<Option<C
 
 fn set_parent(lua: &Lua, id: InstanceId, parent: Option<InstanceId>) -> mlua::Result<()> {
     let mut tree = host(lua).tree.borrow_mut();
+    note_server_camera(host(lua), &mut tree, id, parent);
     tree.set_parent(id, parent).map_err(|err| {
         let name = |i: Option<InstanceId>| i.and_then(|i| tree.name(i).ok()).unwrap_or("NULL");
         match err {
@@ -1811,6 +1812,28 @@ fn set_parent(lua: &Lua, id: InstanceId, parent: Option<InstanceId>) -> mlua::Re
             err => tree_err(err),
         }
     })
+}
+
+pub(crate) fn note_server_camera(
+    host: &Host,
+    tree: &mut playlibre_instance::InstanceTree,
+    id: InstanceId,
+    parent: Option<InstanceId>,
+) {
+    let in_camera = parent.is_some_and(|p| {
+        tree.class(p) == Ok(ClassKind::Camera) && tree.parent(p).ok().flatten() == Some(tree.workspace())
+    });
+    let server = in_camera
+        && host.net.borrow().role != crate::net::NetRole::Client
+        && side_of(host, tree) == Some(Side::Server);
+    let marked = tree.extra_bool(id, playlibre_instance::SERVER_CAMERA) == Some(true);
+    if server != marked {
+        let _ = tree.set_extra(
+            id,
+            playlibre_instance::SERVER_CAMERA,
+            server.then_some(PropertyValue::Bool(true)),
+        );
+    }
 }
 
 /// A model's pivot starts where the first part put in it is.
@@ -3638,6 +3661,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
                     };
                 }
                 if parent.is_some() {
+                    note_server_camera(host, &mut tree, id, parent);
                     tree.set_parent(id, parent).map_err(tree_err)?;
                 }
                 id

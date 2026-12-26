@@ -127,6 +127,28 @@ pub const ANIMATION_FILES: &str = "\u{1}AnimationFiles";
 
 pub const REPLICATED_FIRST: &str = "\u{1}ReplicatedFirst";
 
+pub const SERVER_CAMERA: &str = "\u{1}ServerCamera";
+
+pub fn server_camera(tree: &InstanceTree) -> Vec<InstanceId> {
+    let ws = tree.workspace();
+    let mut out = Vec::new();
+    for cam in tree.children(ws).unwrap_or_default() {
+        if tree.class(*cam) != Ok(ClassKind::Camera) {
+            continue;
+        }
+        for kid in tree.children(*cam).unwrap_or_default() {
+            if tree.extra_bool(*kid, SERVER_CAMERA) == Some(true) {
+                out.push(*kid);
+            }
+        }
+    }
+    out
+}
+
+pub fn kept_off(tree: &InstanceTree, off: &[InstanceId], id: InstanceId) -> bool {
+    off.iter().any(|r| *r == id || tree.is_descendant_of(id, *r).unwrap_or(false))
+}
+
 /// The collision group parts are in unless put in another.
 pub const DEFAULT_COLLISION_GROUP: &str = "Default";
 

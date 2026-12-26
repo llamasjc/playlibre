@@ -126,7 +126,9 @@ pub fn labels_with(
     own: Option<InstanceId>,
     mut sight: Option<(&mut Sight, f64)>,
 ) -> Vec<Label> {
-    let humanoids = tree.descendants_of_class(tree.workspace(), ClassKind::Humanoid);
+    let off = playlibre_instance::server_camera(tree);
+    let mut humanoids = tree.descendants_of_class(tree.workspace(), ClassKind::Humanoid);
+    humanoids.retain(|h| !playlibre_instance::kept_off(tree, &off, *h));
     if humanoids.is_empty() {
         return Vec::new();
     }
