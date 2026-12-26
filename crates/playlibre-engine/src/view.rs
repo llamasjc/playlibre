@@ -1423,6 +1423,7 @@ impl Plugin for RenderPlugin {
             .init_resource::<crate::devices::ScreenTouches>()
             .init_resource::<crate::devices::PadsInMenu>()
             .init_resource::<Walking>()
+            .init_resource::<Turning>()
             .add_systems(Update, (camera_controls, play_input, forward_keys).chain().in_set(EngineSet::Input))
             .init_resource::<crate::mesh_files::MeshFiles>()
             .init_resource::<MeshTextures>()
@@ -4243,6 +4244,15 @@ fn use_mesh_textures(
     }
 }
 
+/// Whether the right mouse button turns the camera now: from a press on
+/// the view until it is let go, or the window loses focus.
+#[derive(Resource, Default)]
+pub struct Turning(pub bool);
+
+/// A mouse move this far in one frame in a browser is the jump some take
+/// when the pointer locks or unlocks, not the player's hand.
+const MOST_WEB_MOVE: f32 = 600.0;
+
 #[allow(clippy::too_many_arguments)]
 fn camera_controls(
     mut engine: NonSendMut<EngineState>,
@@ -4256,14 +4266,19 @@ fn camera_controls(
     in_menu: Res<crate::devices::PadsInMenu>,
     mut touch: ResMut<crate::devices::VirtualInput>,
     mut rigs: Query<(&mut CameraRig, &mut Transform)>,
-    mut turning: Local<bool>,
+    mut turning: ResMut<Turning>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     mut motion_between: ResMut<crate::between::Motion>,
 ) {
     let scripted = engine.is_playing()
         && !capture.keyboard
         && engine.session.as_ref().is_some_and(|s| s.mouse_behavior().lock != MouseLock::Free);
-    *turning = mouse.pressed(MouseButton::Right) && (*turning || !capture.pointer);
-    let held = scripted || *turning;
+    let pressed = mouse.pressed(MouseButton::Right) && windows.iter().any(|w| w.focused);
+    let started = !turning.0 && pressed && mouse.just_pressed(MouseButton::Right) && !capture.pointer;
+    turning.0 = pressed && (turning.0 || started);
+    let held = scripted || turning.0;
+    let delta =
+        if started || (WEB && motion.delta.length() > MOST_WEB_MOVE) { Vec2::ZERO } else { motion.delta };
     let pad = crate::devices::read_pads(gamepads.iter().filter(|_| !in_menu.0));
     // Fingers dragging and the right stick look round too.
     let turn = pad.look * crate::devices::LOOK_SPEED * time.delta_secs() + touch.look * 0.006;
@@ -4284,8 +4299,8 @@ fn camera_controls(
         let looking = held || (first_person(&rig) && !capture.keyboard);
         motion_between.turning |= looking;
         if looking {
-            rig.yaw -= motion.delta.x * crate::camera::MOUSE_TURN.0;
-            rig.pitch -= motion.delta.y * crate::camera::MOUSE_TURN.1;
+            rig.yaw -= delta.x * crate::camera::MOUSE_TURN.0;
+            rig.pitch -= delta.y * crate::camera::MOUSE_TURN.1;
         }
         rig.yaw -= turn.x;
         rig.pitch = (rig.pitch + turn.y).clamp(-crate::camera::MOST_PITCH, crate::camera::MOST_PITCH);
@@ -5291,7 +5306,7 @@ const WEB_LIGHTS: usize = 128;
 fn lock_cursor(
     engine: NonSend<EngineState>,
     capture: Res<InputCapture>,
-    mouse: Res<ButtonInput<MouseButton>>,
+    turned: Res<Turning>,
     rigs: Query<&CameraRig>,
     mut windows: Query<(&mut Window, &mut bevy::window::CursorOptions), With<bevy::window::PrimaryWindow>>,
     mut held_at: Local<Option<Vec2>>,
@@ -5304,8 +5319,7 @@ fn lock_cursor(
     let turning = playing
         && !first
         && scripted == MouseLock::Free
-        && mouse.pressed(MouseButton::Right)
-        && (held_at.is_some() || !capture.pointer)
+        && turned.0
         && rigs.iter().any(|r| r.mode == CameraMode::Follow);
     for (mut window, mut cursor) in &mut windows {
         if turning && held_at.is_none() {
