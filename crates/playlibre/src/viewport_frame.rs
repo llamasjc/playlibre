@@ -15,8 +15,8 @@ use bevy_egui::egui;
 use playlibre_engine::mesh_files::{self, Model};
 use playlibre_engine::pictures;
 use playlibre_instance::{
-    CFrame, ClassKind, Color3, EnumValue, InstanceId, InstanceTree, PartShape, Property, PropertyValue,
-    Rotation, Vec3,
+    CFrame, ClassKind, Color3, EnumValue, InstanceId, InstanceTree, NormalId, PartShape, Property,
+    PropertyValue, Rotation, Vec3,
 };
 
 /// The most pixels a side of the picture has (bigger frames are scaled up).
@@ -126,15 +126,55 @@ struct Unread {
     solid: Solid,
     mesh: String,
     texture: String,
+    decal: bool,
 }
 
 impl Unread {
-    fn read(self) -> Solid {
-        let Self { mut solid, mesh, texture } = self;
+    fn read(self) -> Option<Solid> {
+        let Self { mut solid, mesh, texture, decal } = self;
+        if decal {
+            solid.model = Some(quad());
+            solid.picture = Some(picture(&texture)?);
+            return Some(solid);
+        }
         solid.model = (!mesh.is_empty()).then(|| model(&mesh)).flatten();
         solid.picture = (solid.model.is_some() && !texture.is_empty()).then(|| picture(&texture)).flatten();
-        solid
+        Some(solid)
     }
+}
+
+/// A square one stud across facing +Z, its picture the right way up.
+fn quad() -> Arc<Model> {
+    static QUAD: std::sync::OnceLock<Arc<Model>> = std::sync::OnceLock::new();
+    QUAD.get_or_init(|| {
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        Arc::new(Model {
+            positions: corners.iter().map(|&(u, v)| [u - 0.5, 0.5 - v, 0.0]).collect(),
+            normals: vec![[0.0, 0.0, 1.0]; 6],
+            uvs: corners.iter().map(|&(u, v)| [u, v]).collect(),
+            size: bevy::math::Vec3::ONE,
+        })
+    })
+    .clone()
+}
+
+/// Where a decal on `face` of a part at `cf` the size of `size` goes: the
+/// square of [`quad`] turned and stretched over that side, just off it.
+fn decal_place(cf: CFrame, size: Vec3, face: NormalId) -> (CFrame, Vec3) {
+    let (normal, up) = match face {
+        NormalId::Right => (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+        NormalId::Left => (Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+        NormalId::Back => (Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 1.0, 0.0)),
+        NormalId::Front => (Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.0, 1.0, 0.0)),
+        NormalId::Top => (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, -1.0)),
+        NormalId::Bottom => (Vec3::new(0.0, -1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+    };
+    let right = up.cross(normal);
+    let extent = |a: Vec3| (a.x * size.x).abs() + (a.y * size.y).abs() + (a.z * size.z).abs();
+    let lift = extent(normal) / 2.0 + 0.002 * size.x.max(size.y).max(size.z);
+    let pos = cf.point_to_world(normal * lift);
+    let rot = cf.rot * Rotation { x: right, y: up, z: normal };
+    (CFrame::new(pos, rot), Vec3::new(extent(right), extent(up), 1.0))
 }
 
 fn extra_color(tree: &InstanceTree, id: InstanceId, key: &str, fallback: Color3) -> Color3 {
@@ -252,7 +292,6 @@ pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: 
         }
         return;
     }
-    let mut solids = Vec::new();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (w, h, pictures::generation(), pictures::arrivals()).hash(&mut hasher);
     for v in [cam_cf.pos, tree.get_vec3(camera, Property::Orientation).unwrap_or_default(), light_dir] {
@@ -262,40 +301,7 @@ pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: 
         [c.r, c.g, c.b].map(f32::to_bits).hash(&mut hasher);
     }
     fov.to_bits().hash(&mut hasher);
-    for part in tree.descendants(id).unwrap_or_default() {
-        if !tree.class(part).is_ok_and(|c| c.is_physical()) {
-            continue;
-        }
-        let alpha = 1.0 - tree.get_number(part, Property::Transparency).unwrap_or(0.0) as f32;
-        if alpha <= 0.01 {
-            continue;
-        }
-        let pos = tree.get_vec3(part, Property::Position).unwrap_or_default();
-        let orientation = tree.get_vec3(part, Property::Orientation).unwrap_or_default();
-        let size = tree.get_vec3(part, Property::Size).unwrap_or(Vec3::new(1.0, 1.0, 1.0));
-        let colour = tree.get_color(part, Property::Color).unwrap_or(Color3::from_rgb8(160, 160, 160));
-        let shape = match tree.get_enum(part, Property::Shape) {
-            Some(EnumValue::Shape(s)) => s,
-            _ => PartShape::Block,
-        };
-        let mesh = tree.get_string(part, Property::MeshId).unwrap_or_default().trim().to_owned();
-        let texture = tree.get_string(part, Property::MeshTexture).unwrap_or_default().trim().to_owned();
-        for v in [pos, orientation, size] {
-            [v.x, v.y, v.z].map(f32::to_bits).hash(&mut hasher);
-        }
-        [colour.r, colour.g, colour.b, alpha].map(f32::to_bits).hash(&mut hasher);
-        (shape as u8, &mesh, &texture).hash(&mut hasher);
-        let solid = Solid {
-            cf: CFrame::new(pos, Rotation::from_orientation(orientation)),
-            size,
-            shape,
-            colour,
-            alpha,
-            model: None,
-            picture: None,
-        };
-        solids.push(Unread { solid, mesh, texture });
-    }
+    let solids = solids_of(tree, id, &mut hasher);
     let signature = hasher.finish();
 
     MADE.with_borrow_mut(|(clock, made)| {
@@ -314,7 +320,7 @@ pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: 
         } else if m.making.is_none() && busy < AT_ONCE {
             let pool = AsyncComputeTaskPool::get_or_init(TaskPool::default);
             let task = pool.spawn(async move {
-                let solids: Vec<Solid> = solids.into_iter().map(Unread::read).collect();
+                let solids: Vec<Solid> = solids.into_iter().filter_map(Unread::read).collect();
                 render(&solids, cam_cf, fov, w, h, ambient, light, light_dir)
             });
             m.making = Some(Making { signature, quick, task });
@@ -323,6 +329,59 @@ pub fn draw(painter: &egui::Painter, tree: &InstanceTree, id: InstanceId, rect: 
     if let Some(texture) = shown {
         paint(texture);
     }
+}
+
+/// The parts inside the frame `id` and the decals on them, noted in `hasher`.
+fn solids_of(tree: &InstanceTree, id: InstanceId, hasher: &mut impl Hasher) -> Vec<Unread> {
+    let mut solids = Vec::new();
+    for part in tree.descendants(id).unwrap_or_default() {
+        if !tree.class(part).is_ok_and(|c| c.is_physical()) {
+            continue;
+        }
+        let alpha = 1.0 - tree.get_number(part, Property::Transparency).unwrap_or(0.0) as f32;
+        if alpha <= 0.01 {
+            continue;
+        }
+        let pos = tree.get_vec3(part, Property::Position).unwrap_or_default();
+        let orientation = tree.get_vec3(part, Property::Orientation).unwrap_or_default();
+        let size = tree.get_vec3(part, Property::Size).unwrap_or(Vec3::new(1.0, 1.0, 1.0));
+        let size = playlibre_engine::view::drawn_size(tree, part, size);
+        let colour = tree.get_color(part, Property::Color).unwrap_or(Color3::from_rgb8(160, 160, 160));
+        let shape = match tree.get_enum(part, Property::Shape) {
+            Some(EnumValue::Shape(s)) => s,
+            _ => PartShape::Block,
+        };
+        let mesh = tree.get_string(part, Property::MeshId).unwrap_or_default().trim().to_owned();
+        let texture = tree.get_string(part, Property::MeshTexture).unwrap_or_default().trim().to_owned();
+        for v in [pos, orientation, size] {
+            [v.x, v.y, v.z].map(f32::to_bits).hash(hasher);
+        }
+        [colour.r, colour.g, colour.b, alpha].map(f32::to_bits).hash(hasher);
+        (shape as u8, &mesh, &texture).hash(hasher);
+        let cf = CFrame::new(pos, Rotation::from_orientation(orientation));
+        let solid = Solid { cf, size, shape, colour, alpha, model: None, picture: None };
+        solids.push(Unread { solid, mesh, texture, decal: false });
+        for &decal in tree.children(part).unwrap_or_default() {
+            if tree.class(decal) != Ok(ClassKind::Decal) {
+                continue;
+            }
+            let picture = tree.get_string(decal, Property::Texture).unwrap_or_default().trim().to_owned();
+            let alpha = 1.0 - tree.get_number(decal, Property::Transparency).unwrap_or(0.0) as f32;
+            if picture.is_empty() || alpha <= 0.01 {
+                continue;
+            }
+            let face = match tree.get_enum(decal, Property::Face) {
+                Some(EnumValue::NormalId(face)) => face,
+                _ => NormalId::Front,
+            };
+            (&picture, face as u8, alpha.to_bits()).hash(hasher);
+            let (cf, size) = decal_place(cf, size, face);
+            let solid =
+                Solid { cf, size, shape: PartShape::Block, colour, alpha, model: None, picture: None };
+            solids.push(Unread { solid, mesh: String::new(), texture: picture, decal: true });
+        }
+    }
+    solids
 }
 
 /// Triangles in a part's own space: corners, their normals and texture spots.
@@ -700,5 +759,66 @@ mod tests {
         assert_eq!(made(&frames[..1]), 0, "an almost see-through frame makes no picture");
         assert_eq!(at_once, AT_ONCE, "only some of the pictures are made at once");
         assert_eq!(made(&frames[1..]), 5, "the rest follow on later frames");
+    }
+    /// A noob photo, as the factory game takes one: a game-built head (a 2
+    /// by 1 by 1 part with a head mesh and a face) over a torso. The head
+    /// is drawn at a head's size with its face on, not as a block as wide
+    /// as the torso.
+    #[test]
+    fn a_head_mesh_is_drawn_as_a_head_with_its_face() {
+        let rt = playlibre_script::ScriptRuntime::new_with_tree(InstanceTree::new()).unwrap();
+        rt.run(
+            "photo",
+            r#"
+            local vp = Instance.new("ViewportFrame")
+            vp.Parent = workspace
+            local torso = Instance.new("Part")
+            torso.Size = Vector3.new(2, 2, 1)
+            torso.Color = Color3.new(0, 0, 1)
+            torso.Parent = vp
+            local head = Instance.new("Part")
+            head.Size = Vector3.new(2, 1, 1)
+            head.Position = Vector3.new(0, 1.5, 0)
+            head.Color = Color3.new(1, 1, 0)
+            local m = Instance.new("SpecialMesh")
+            m.MeshType = Enum.MeshType.Head
+            m.Scale = Vector3.new(1.25, 1.25, 1.25)
+            m.Parent = head
+            local face = Instance.new("Decal")
+            face.Texture = "rbxasset://textures/face.png"
+            face.Face = Enum.NormalId.Front
+            face.Parent = head
+            head.Parent = vp
+            local cam = Instance.new("Camera")
+            cam.FieldOfView = 30
+            cam.CFrame = CFrame.lookAt(Vector3.new(0, 1.5, -12), Vector3.new(0, 1.5, 0))
+            cam.Parent = vp
+            "#,
+        )
+        .unwrap();
+        let tree = rt.tree().borrow();
+        let vp = tree.find_first_child_of_class(tree.workspace(), ClassKind::Frame).unwrap().unwrap();
+        let camera = tree.find_first_child_of_class(vp, ClassKind::Camera).unwrap().unwrap();
+        let cam_cf = CFrame::new(
+            tree.get_vec3(camera, Property::Position).unwrap(),
+            Rotation::from_orientation(tree.get_vec3(camera, Property::Orientation).unwrap()),
+        );
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let solids: Vec<Solid> =
+            solids_of(&tree, vp, &mut hasher).into_iter().filter_map(Unread::read).collect();
+        assert_eq!(solids.len(), 3, "torso, head and face");
+        let n = 128;
+        let white = Color3::WHITE;
+        let image =
+            render(&solids, cam_cf, 30.0, n, n, white, Color3::new(0.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.0));
+        let at = |x: usize, y: usize| image.pixels[y * n + x];
+        let row = n / 2;
+        let yellow = (0..n).filter(|&x| at(x, row).r() > 200 && at(x, row).b() < 80).count();
+        let dark =
+            (0..n).flat_map(|x| (0..n / 2).map(move |y| (x, y))).filter(|&(x, y)| at(x, y).r() < 60).count();
+        let away = 12.0 - playlibre_avatar::HEAD_SIZE.z / 2.0;
+        let wide = n as f32 * playlibre_avatar::HEAD_SIZE.x / (2.0 * away * 15f32.to_radians().tan());
+        assert!((yellow as f32 - wide).abs() < 3.0, "head {yellow} px across, not {wide}");
+        assert!(dark > 20, "the face shows ({dark} dark pixels)");
     }
 }

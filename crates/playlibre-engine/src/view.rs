@@ -166,7 +166,7 @@ const HEAD_MESH_SCALE: f32 = 1.25;
 /// whose MeshType is Head: the head of a character a game builds itself,
 /// whose part is 2 by 1 by 1) is drawn as big as a player character's head,
 /// times the mesh's Scale over the standard one, whatever the part's size.
-pub(crate) fn drawn_size(
+pub fn drawn_size(
     tree: &InstanceTree,
     part: InstanceId,
     size: playlibre_instance::Vec3,

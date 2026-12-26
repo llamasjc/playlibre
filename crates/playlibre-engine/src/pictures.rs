@@ -461,7 +461,10 @@ pub fn bytes_for(name: &str) -> Option<Vec<u8>> {
         return find_asset(&id, &["png", "jpg", "jpeg"]);
     }
     if let Some(rest) = name.strip_prefix("rbxasset://") {
-        return find_file(rest);
+        return find_file(rest).or_else(|| {
+            rest.eq_ignore_ascii_case("textures/face.png")
+                .then(|| include_bytes!("../assets/face.png").to_vec())
+        });
     }
     if remote_or_device(name) {
         return None;
