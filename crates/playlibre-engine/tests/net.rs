@@ -490,6 +490,36 @@ fn a_removed_player_with_a_proved_id_cant_come_back_under_another_name() {
 }
 
 #[test]
+fn an_account_already_playing_joins_again_as_a_guest() {
+    let tree = Rc::new(RefCell::new(game()));
+    let mut host = PlaySession::host(tree, 0, None, true).unwrap();
+    host.set_guest_lookup(Box::new(|_| Some("same-key".to_owned())));
+    let port = host.host_address().unwrap().port();
+    let join = |name: &str| {
+        PlaySession::join(Rc::new(RefCell::new(InstanceTree::new())), &format!("127.0.0.1:{port}"), name)
+            .unwrap()
+    };
+    let mut first = join("Bea");
+    until(&mut host, &mut first, CharacterInput::default(), |h, _| h.joined_players().len() == 1);
+    let mut second = join("Bea");
+    for _ in 0..600 {
+        host.step(DT, CharacterInput::default());
+        first.step(DT, CharacterInput::default());
+        second.step(DT, CharacterInput::default());
+        if host.joined_players().len() == 2 && second.local_player().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let players = host.joined_players();
+    assert_eq!(players.len(), 2);
+    let accounts: Vec<_> = players.iter().map(|(p, _)| host.account_of(*p)).collect();
+    assert_eq!(accounts.iter().filter(|a| a.as_deref() == Some("same-key")).count(), 1, "{accounts:?}");
+    assert!(accounts.contains(&None));
+    assert!(!first.disconnected() && !second.disconnected());
+}
+
+#[test]
 fn players_wait_for_the_user_id_their_account_keeps() {
     use playlibre_engine::net::KnownUserId;
     let joined_as = |answer: KnownUserId| {

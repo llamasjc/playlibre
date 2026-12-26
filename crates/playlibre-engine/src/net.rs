@@ -171,6 +171,8 @@ const CLOCK_ASKS: u32 = 10;
 /// How long the other side may say nothing before the connection counts
 /// as lost (Wi-Fi that dropped, a computer that went to sleep). Only for a
 /// side that sends keep-alives: older copies don't.
+const ALREADY_IN: Duration = Duration::from_secs(3);
+
 pub const SILENCE_LIMIT: Duration = Duration::from_secs(10);
 pub(crate) const LOG_BACKLOG: usize = 5_000;
 const LOG_RECENT: usize = 500;
@@ -5262,6 +5264,12 @@ impl PlaySession {
             })
         };
         let mut playing = host.peers.iter().filter(|p| p.player.is_some() && !p.conn.closed).count();
+        let mut in_game: HashSet<String> = host
+            .peers
+            .iter()
+            .filter(|p| p.player.is_some() && !p.conn.closed && !p.conn.gone_quiet(ALREADY_IN, now))
+            .filter_map(|p| p.account.clone())
+            .collect();
         for peer in &mut host.peers {
             let mut arrived = std::mem::take(&mut peer.waiting);
             arrived.extend(peer.conn.receive().into_iter().map(|m| (m, false)));
@@ -5275,6 +5283,7 @@ impl PlaySession {
                     && kind == "hello"
                     && let Some(user_ids) = &host.user_ids
                     && let Some(account) = peer.from.and_then(|from| host.who.as_ref()?(from))
+                    && !in_game.contains(&account)
                 {
                     known = Some(user_ids(&account));
                     if known == Some(KnownUserId::Asking) {
@@ -5323,6 +5332,7 @@ impl PlaySession {
                         if message.get("version").and_then(Json::as_u64) != Some(PROTOCOL) {
                             peer.conn
                                 .send(&json!({ "t": "refused", "why": "a different version of PlayLibre" }));
+                            peer.conn.flush();
                             peer.conn.closed = true;
                             break;
                         }
@@ -5340,7 +5350,10 @@ impl PlaySession {
                         } else {
                             name
                         };
-                        peer.account = peer.from.and_then(|from| host.who.as_ref().and_then(|who| who(from)));
+                        peer.account = peer
+                            .from
+                            .and_then(|from| host.who.as_ref().and_then(|who| who(from)))
+                            .filter(|account| !in_game.contains(account));
                         let ip = peer.from.map(|f| f.ip()).filter(|ip| !ip.is_loopback());
                         let banned = host.banned.iter().any(|ban| match (ban, &peer.account) {
                             (Ban::Account(id), Some(account)) => id == account,
@@ -5376,6 +5389,7 @@ impl PlaySession {
                         }
                         let player = self.add_player_as(&name, true, user_id);
                         peer.player = Some(player);
+                        in_game.extend(peer.account.clone());
                         playing += 1;
                         let shown = tree.borrow().name(player).unwrap_or("A player").to_owned();
                         match peer.conn.safety_code() {

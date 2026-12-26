@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use data_encoding::BASE32_NOPAD;
-use iroh::endpoint::{Connection, SendDatagramError, presets};
+use iroh::endpoint::{ConnectOptions, Connection, RecvStream, SendDatagramError, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::oneshot;
@@ -37,6 +37,10 @@ use tokio::sync::oneshot;
 /// The protocol name both sides agree on. Bump the number when the game's
 /// wire protocol changes in a way old versions cannot read.
 pub const ALPN: &[u8] = b"playlibre/game/1";
+
+pub const JOIN_ALPN: &[u8] = b"playlibre/game/2";
+
+const PROOF_LINE: usize = 256;
 
 /// Every join code starts with this, so the Join box can tell a code from an
 /// address.
@@ -460,10 +464,15 @@ async fn pipe(
     connection: Connection,
     opened: bool,
     udp: Option<(Arc<UdpSocket>, Option<SocketAddr>)>,
+    streams: Option<(SendStream, RecvStream)>,
 ) {
     let datagrams = udp.map(|(udp, game)| tokio::spawn(carry_datagrams(udp, connection.clone(), game)));
     use tokio::io::AsyncWriteExt;
-    let streams = if opened { connection.open_bi().await } else { connection.accept_bi().await };
+    let streams = match streams {
+        Some(streams) => Ok(streams),
+        None if opened => connection.open_bi().await,
+        None => connection.accept_bi().await,
+    };
     let Ok((mut send, mut recv)) = streams else { return };
     let _ = tcp.set_nodelay(true);
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
@@ -518,12 +527,19 @@ impl HostTunnel {
         let identity = identity.clone();
         let shared = status.clone();
         let stop = spawn("playlibre-host-net", status.clone(), async move {
-            let endpoint =
-                match bind_on(&identity, network, vec![ALPN.to_vec(), PING_ALPN.to_vec()], udp_port).await {
-                    Ok(endpoint) => endpoint,
-                    Err(e) => return shared.fail(e),
-                };
+            let endpoint = match bind_on(
+                &identity,
+                network,
+                vec![JOIN_ALPN.to_vec(), ALPN.to_vec(), PING_ALPN.to_vec()],
+                udp_port,
+            )
+            .await
+            {
+                Ok(endpoint) => endpoint,
+                Err(e) => return shared.fail(e),
+            };
             *shared.endpoint.lock().unwrap() = Some(endpoint.clone());
+            let me = endpoint.id();
             if network == Network::Internet {
                 // Wait for a relay so the code works from anywhere; a code
                 // with only direct addresses still works nearby.
@@ -541,6 +557,20 @@ impl HostTunnel {
                     if connection.alpn() == PING_ALPN {
                         return answer_pings(connection).await;
                     }
+                    let (player, streams) = if connection.alpn() == JOIN_ALPN {
+                        let Ok(Ok((send, mut recv))) =
+                            tokio::time::timeout(REACH_WAIT, connection.accept_bi()).await
+                        else {
+                            return;
+                        };
+                        let Some(player) = read_proof(&mut recv, me, connection.remote_id()).await else {
+                            connection.close(3u32.into(), b"bad proof");
+                            return;
+                        };
+                        (player, Some((send, recv)))
+                    } else {
+                        (Some(connection.remote_id().to_string()), None)
+                    };
                     let Ok(tcp) = TcpStream::connect((Ipv4Addr::LOCALHOST, game_port)).await else {
                         connection.close(1u32.into(), b"game not running");
                         return;
@@ -548,8 +578,8 @@ impl HostTunnel {
                     // Noted before any of the player's bytes reach the game,
                     // so the game always finds them.
                     let from = tcp.local_addr().ok();
-                    if let Some(from) = from {
-                        shared.guests.lock().unwrap().insert(from, connection.remote_id().to_string());
+                    if let (Some(from), Some(player)) = (from, player) {
+                        shared.guests.lock().unwrap().insert(from, player);
                     }
                     // The player's datagrams reach the game from a socket of
                     // their own, so the game tells players apart by it.
@@ -558,7 +588,7 @@ impl HostTunnel {
                         .ok()
                         .map(|udp| (Arc::new(udp), Some(SocketAddr::from((Ipv4Addr::LOCALHOST, game_port)))));
                     shared.connections.fetch_add(1, Ordering::Relaxed);
-                    pipe(tcp, connection, false, udp).await;
+                    pipe(tcp, connection, false, udp, streams).await;
                     shared.connections.fetch_sub(1, Ordering::Relaxed);
                     if let Some(from) = from {
                         shared.guests.lock().unwrap().remove(&from);
@@ -607,6 +637,47 @@ async fn answer_pings(connection: Connection) {
             }
         });
     }
+}
+
+fn proof_message(host: iroh::EndpointId, device: iroh::EndpointId) -> Vec<u8> {
+    format!("playlibre join {host} {device}").into_bytes()
+}
+
+fn proof_line(account: &Identity, host: iroh::EndpointId, device: iroh::EndpointId) -> Vec<u8> {
+    let mut line =
+        format!("{} {}", account.player_id(), account.sign(&proof_message(host, device))).into_bytes();
+    line.push(b'\n');
+    line
+}
+
+async fn read_proof(
+    recv: &mut RecvStream,
+    host: iroh::EndpointId,
+    device: iroh::EndpointId,
+) -> Option<Option<String>> {
+    let mut line = Vec::new();
+    let read = async {
+        let mut byte = [0u8; 1];
+        while line.len() < PROOF_LINE {
+            recv.read_exact(&mut byte).await.ok()?;
+            if byte[0] == b'\n' {
+                return Some(());
+            }
+            line.push(byte[0]);
+        }
+        None
+    };
+    tokio::time::timeout(Duration::from_secs(10), read).await.ok()??;
+    let line = String::from_utf8(line).ok()?;
+    if line == "-" {
+        return Some(None);
+    }
+    let (player, signature) = line.split_once(' ')?;
+    let key = player.parse::<iroh::PublicKey>().ok()?;
+    let bytes = data_encoding::HEXLOWER.decode(signature.as_bytes()).ok()?;
+    let bytes = <[u8; 64]>::try_from(bytes.as_slice()).ok()?;
+    key.verify(&proof_message(host, device), &iroh::Signature::from_bytes(&bytes)).ok()?;
+    Some(Some(player.to_owned()))
 }
 
 // ---------------------------------------------------------------------------
@@ -941,6 +1012,45 @@ pub struct JoinTunnel {
     _stop: oneshot::Sender<()>,
 }
 
+async fn bound(
+    slot: &mut Option<Endpoint>,
+    key: &Identity,
+    network: Network,
+    shared: &Status,
+) -> Option<Endpoint> {
+    if let Some(endpoint) = slot {
+        return Some(endpoint.clone());
+    }
+    match bind(key, network, Vec::new()).await {
+        Ok(endpoint) => {
+            *shared.endpoint.lock().unwrap() = Some(endpoint.clone());
+            *slot = Some(endpoint.clone());
+            Some(endpoint)
+        }
+        Err(e) => {
+            shared.fail(e);
+            None
+        }
+    }
+}
+
+async fn reach(endpoint: &Endpoint, host: &EndpointAddr, old_host: bool) -> Result<Connection, String> {
+    let connect = async {
+        if old_host {
+            return endpoint.connect(host.clone(), ALPN).await.map_err(|e| e.to_string());
+        }
+        let options = ConnectOptions::new().with_additional_alpns(vec![ALPN.to_vec()]);
+        let connecting =
+            endpoint.connect_with_opts(host.clone(), JOIN_ALPN, options).await.map_err(|e| e.to_string())?;
+        connecting.await.map_err(|e| e.to_string())
+    };
+    match tokio::time::timeout(REACH_WAIT, connect).await {
+        Ok(Ok(connection)) => Ok(connection),
+        Ok(Err(e)) => Err(format!("could not reach the host: {e}")),
+        Err(_) => Err("could not reach the host: no answer".to_owned()),
+    }
+}
+
 impl JoinTunnel {
     /// Starts connecting to the host behind `code`. Connect to
     /// [`local_addr`](Self::local_addr) straight away: what is sent waits
@@ -976,50 +1086,59 @@ impl JoinTunnel {
                 return shared.fail("could not start networking");
             };
             let udp = Arc::new(udp);
-            let mut endpoint: Option<Endpoint> = None;
+            let mut device: Option<Endpoint> = None;
+            let mut account: Option<Endpoint> = None;
+            let mut old_host = false;
             let mut last: Option<Connection> = None;
-            // The game connects again when its connection drops (weak
-            // Wi-Fi, a phone between towers), so each time it does the host
-            // is reached afresh, until the tunnel is dropped.
             while let Ok((tcp, _)) = listener.accept().await {
                 if let Some(old) = last.take() {
-                    // The game gave up on it: let it go now rather than
-                    // when the network notices.
                     old.close(0u32.into(), b"again");
                 }
-                let ready = match &endpoint {
-                    Some(endpoint) => endpoint.clone(),
-                    None => match bind(&identity, network, Vec::new()).await {
-                        Ok(bound) => {
-                            *shared.endpoint.lock().unwrap() = Some(bound.clone());
-                            endpoint = Some(bound.clone());
-                            bound
+                let mut connection = None;
+                for _ in 0..2 {
+                    let (slot, key) = if old_host {
+                        (&mut account, identity.clone())
+                    } else {
+                        (&mut device, Identity::generate())
+                    };
+                    let Some(ready) = bound(slot, &key, network, &shared).await else { break };
+                    match reach(&ready, &host, old_host).await {
+                        Ok(reached) if !old_host && reached.alpn() == ALPN => {
+                            reached.close(0u32.into(), b"again");
+                            old_host = true;
+                        }
+                        Ok(reached) => {
+                            connection = Some((reached, ready.id()));
+                            break;
                         }
                         Err(e) => {
                             shared.fail(e);
-                            continue;
+                            break;
                         }
-                    },
-                };
-                let connection =
-                    match tokio::time::timeout(REACH_WAIT, ready.connect(host.clone(), ALPN)).await {
-                        Ok(Ok(connection)) => connection,
-                        Ok(Err(e)) => {
-                            // Dropping `tcp` tells the game; it tries again.
-                            shared.fail(format!("could not reach the host: {e}"));
-                            continue;
-                        }
-                        Err(_) => {
-                            shared.fail("could not reach the host: no answer");
-                            continue;
-                        }
+                    }
+                }
+                let Some((connection, me)) = connection else { continue };
+                let streams = if connection.alpn() == JOIN_ALPN {
+                    let line = proof_line(&identity, host.id, me);
+                    let opened = async {
+                        let (mut send, recv) = connection.open_bi().await.ok()?;
+                        send.write_all(&line).await.ok()?;
+                        Some((send, recv))
                     };
+                    let Some(streams) = opened.await else {
+                        shared.fail("could not reach the host: it hung up");
+                        continue;
+                    };
+                    Some(streams)
+                } else {
+                    None
+                };
                 *shared.error.lock().unwrap() = None;
                 last = Some(connection.clone());
                 let (shared, udp) = (shared.clone(), udp.clone());
                 tokio::spawn(async move {
                     shared.connections.fetch_add(1, Ordering::Relaxed);
-                    pipe(tcp, connection, true, Some((udp, None))).await;
+                    pipe(tcp, connection, true, Some((udp, None)), streams).await;
                     shared.connections.fetch_sub(1, Ordering::Relaxed);
                 });
             }
@@ -1143,6 +1262,49 @@ mod tests {
         let mut rest = Vec::new();
         at_game.read_to_end(&mut rest).expect("the game heard the hang-up");
         assert_eq!(rest, b"bye");
+    }
+
+    #[test]
+    fn one_account_joins_from_two_computers_at_once() {
+        use std::io::{Read, Write};
+        let game = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = game.local_addr().unwrap().port();
+        let host = HostTunnel::start(&Identity::generate(), Network::LocalOnly, port).unwrap();
+        let started = std::time::Instant::now();
+        let code = loop {
+            if let Some(code) = host.code() {
+                break code;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "no code");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let me = Identity::generate();
+        let who = host.guest_lookup();
+        let joins: Vec<_> =
+            (0..2).map(|_| JoinTunnel::start(&me, Network::LocalOnly, &code).unwrap()).collect();
+        let mut players: Vec<_> =
+            joins.iter().map(|j| std::net::TcpStream::connect(j.local_addr()).unwrap()).collect();
+        for (i, player) in players.iter_mut().enumerate() {
+            player.write_all(&[b'a' + i as u8]).unwrap();
+        }
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let (mut at_game, from) = game.accept().unwrap();
+            at_game.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut got = [0u8; 1];
+            at_game.read_exact(&mut got).unwrap();
+            assert_eq!(who(from), Some(me.player_id()));
+            at_game.write_all(&got).unwrap();
+            seen.push(got[0]);
+        }
+        seen.sort();
+        assert_eq!(seen, b"ab");
+        for (i, player) in players.iter_mut().enumerate() {
+            player.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut back = [0u8; 1];
+            player.read_exact(&mut back).unwrap();
+            assert_eq!(back[0], b'a' + i as u8);
+        }
     }
 
     #[test]
