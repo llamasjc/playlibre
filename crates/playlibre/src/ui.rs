@@ -2250,12 +2250,13 @@ fn game_menu(
                     + 60.0
                     + stacked
                     + if touch { 0.0 } else { 16.0 };
-                let room = (view.height() - chrome).clamp(60.0, 340.0);
+                let tall = if phone { view.height() * 0.8 } else { view.height() };
+                let room = (tall - chrome).clamp(60.0, 340.0);
                 egui::ScrollArea::vertical()
                     .id_salt("game-menu-page")
                     .max_height(room)
                     .min_scrolled_height(room)
-                    .auto_shrink([false, true])
+                    .auto_shrink([false, !phone])
                     .show(ui, |ui| match editor.menu_tab {
                         MenuTab::Players => menu_players(ui, editor, session),
                         MenuTab::Settings => pause_settings(ui, editor, session, actions, quality),
