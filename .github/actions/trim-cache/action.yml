@@ -6,7 +6,8 @@ runs:
     - shell: bash
       run: |
         sccache --show-stats
-        sccache --stop-server > /dev/null
         # sccache marks a file each time it uses it.
-        find .sccache -type f ! -newer "$RUNNER_TEMP/sccache-start" -delete
+        if sccache --stop-server > /dev/null; then
+          find .sccache -type f ! -newer "$RUNNER_TEMP/sccache-start" -delete
+        fi
         du -sh .sccache
