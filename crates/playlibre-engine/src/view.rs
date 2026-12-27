@@ -5319,7 +5319,10 @@ fn lock_cursor(
     capture: Res<InputCapture>,
     turned: Res<Turning>,
     rigs: Query<&CameraRig>,
-    mut windows: Query<(&mut Window, &mut bevy::window::CursorOptions), With<bevy::window::PrimaryWindow>>,
+    mut windows: Query<
+        (Entity, &mut Window, &mut bevy::window::CursorOptions),
+        With<bevy::window::PrimaryWindow>,
+    >,
     mut held_at: Local<Option<Vec2>>,
     mut locked_at: Local<Option<Vec2>>,
 ) {
@@ -5332,7 +5335,7 @@ fn lock_cursor(
         && scripted == MouseLock::Free
         && turned.0
         && rigs.iter().any(|r| r.mode == CameraMode::Follow);
-    for (mut window, mut cursor) in &mut windows {
+    for (entity, mut window, mut cursor) in &mut windows {
         if turning && held_at.is_none() {
             *held_at = window.cursor_position();
         }
@@ -5340,7 +5343,7 @@ fn lock_cursor(
             && let Some(at) = held_at.take()
             && !WEB
         {
-            window.set_cursor_position(Some(at));
+            put_cursor(entity, &mut window, at);
         }
         if scripted != MouseLock::Here {
             *locked_at = None;
@@ -5362,10 +5365,20 @@ fn lock_cursor(
             let middle = Vec2::new(window.width(), window.height()) / 2.0;
             let keep = held_at.or(*locked_at).unwrap_or(middle);
             if window.cursor_position().is_some_and(|at| at.distance(keep) > 1.0) {
-                window.set_cursor_position(Some(keep));
+                put_cursor(entity, &mut window, keep);
             }
         }
     }
+}
+
+fn put_cursor(entity: Entity, window: &mut Mut<Window>, at: Vec2) {
+    let physical = at.as_dvec2() * window.scale_factor() as f64;
+    bevy::winit::WINIT_WINDOWS.with_borrow(|all| {
+        if let Some(real) = all.get_window(entity) {
+            let _ = real.set_cursor_position(winit::dpi::PhysicalPosition::new(physical.x, physical.y));
+        }
+    });
+    window.bypass_change_detection().set_physical_cursor_position(Some(physical));
 }
 
 /// Links a light entity to the light instance it shows, and how far it
