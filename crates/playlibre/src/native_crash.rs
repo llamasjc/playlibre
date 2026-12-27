@@ -122,6 +122,32 @@ mod unix {
         stack().is_some_and(|(low, _)| at < low + 64 * 1024 && at + 64 * 1024 > low)
     }
 
+    const UNWOUND: usize = 64;
+
+    struct Unwound {
+        pcs: [usize; UNWOUND],
+        len: usize,
+    }
+
+    unsafe extern "C" {
+        fn _Unwind_Backtrace(
+            trace: extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+            arg: *mut c_void,
+        ) -> c_int;
+        fn _Unwind_GetIP(context: *mut c_void) -> usize;
+    }
+
+    extern "C" fn each_frame(context: *mut c_void, arg: *mut c_void) -> c_int {
+        let unwound = unsafe { &mut *arg.cast::<Unwound>() };
+        let pc = unsafe { _Unwind_GetIP(context) };
+        if pc == 0 || unwound.len == UNWOUND {
+            return 5;
+        }
+        unwound.pcs[unwound.len] = pc;
+        unwound.len += 1;
+        0
+    }
+
     const FRAMES: usize = 32;
 
     #[cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "android")))]
@@ -223,6 +249,14 @@ mod unix {
                     }
                     for (i, pc) in frames(context).iter().enumerate().take_while(|(_, pc)| **pc != 0) {
                         write_all(fd, &[b'#', b'0' + (i / 10) as u8, b'0' + (i % 10) as u8, b' ']);
+                        write_place(fd, *pc);
+                        write_all(fd, b"\n");
+                    }
+                    let mut unwound = Unwound { pcs: [0; UNWOUND], len: 0 };
+                    _Unwind_Backtrace(each_frame, (&raw mut unwound).cast());
+                    write_all(fd, b"\n");
+                    for (i, pc) in unwound.pcs[..unwound.len].iter().enumerate() {
+                        write_all(fd, &[b'u', b'0' + (i / 10) as u8, b'0' + (i % 10) as u8, b' ']);
                         write_place(fd, *pc);
                         write_all(fd, b"\n");
                     }
