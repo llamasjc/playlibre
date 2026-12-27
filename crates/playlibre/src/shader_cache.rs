@@ -69,8 +69,8 @@ fn follow_look(
         *seen = changes;
         *sync = SYNC_FRAMES;
     }
-    let gl = adapter.is_some_and(|info| info.backend == wgpu::Backend::Gl);
-    pipelines.bypass_change_detection().set_synchronous(gl || *sync > 0);
+    let one_thread = adapter.is_some_and(|info| info.backend == wgpu::Backend::Gl || info.vendor == 0x5143);
+    pipelines.bypass_change_detection().set_synchronous(one_thread || *sync > 0);
     *sync = sync.saturating_sub(1);
 }
 
