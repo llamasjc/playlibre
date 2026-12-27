@@ -88,11 +88,16 @@ fn save(pipelines: Res<PipelineCache>, mut disk: ResMut<DiskCache>) {
     // The driver packs up every shader it has for this, which can take longer
     // than a frame.
     let (cache, file) = (disk.cache.clone(), disk.file.clone());
-    let _ = std::thread::Builder::new().name("shader cache".into()).spawn(move || {
+    let pack = move || {
         if let Some(data) = cache.get_data() {
             write(&file, &data);
         }
-    });
+    };
+    if cfg!(target_os = "android") {
+        pack();
+    } else {
+        let _ = std::thread::Builder::new().name("shader cache".into()).spawn(pack);
+    }
 }
 
 fn write(file: &Path, data: &[u8]) {
