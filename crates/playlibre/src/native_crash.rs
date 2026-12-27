@@ -209,10 +209,12 @@ mod unix {
                         write_all(fd, b" in thread ");
                         write_all(fd, thread);
                     }
+                    write_all(fd, b"\n\nversion ");
+                    write_all(fd, crate::update::VERSION.as_bytes());
                     write_all(fd, b"\n");
                     if !info.is_null() && signal != libc::SIGABRT {
                         let at = (*info).si_addr() as usize;
-                        write_all(fd, b"\naddress ");
+                        write_all(fd, b"address ");
                         write_hex(fd, at);
                         if overflowed(at) {
                             write_all(fd, b" (stack overflow)");
