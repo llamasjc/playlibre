@@ -8,6 +8,7 @@ import android.os.Process;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.view.DisplayCutout;
+import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 
@@ -36,6 +37,13 @@ public class MainActivity extends GameActivity {
             getWindow().setAttributes(attributes);
         }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        View decor = getWindow().getDecorView();
+        View view = findViewById(android.R.id.content);
+        while (view != null && view != decor) {
+            view.setFitsSystemWindows(false);
+            view.setPadding(0, 0, 0, 0);
+            view = view.getParent() instanceof View ? (View) view.getParent() : null;
+        }
         hideSystemBars();
     }
 
