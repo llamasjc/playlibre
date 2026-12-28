@@ -5864,18 +5864,20 @@ pub(crate) type DecalMaterial = bevy::pbr::ExtendedMaterial<StandardMaterial, De
 #[bind_group_data(DecalDepthKey)]
 #[bindless]
 pub(crate) struct DecalDepth {
-    bias: i32,
+    pub(crate) bias: i32,
+    pub(crate) over: bool,
 }
 
 #[repr(C)]
 #[derive(Eq, PartialEq, Hash, Copy, Clone)]
 pub(crate) struct DecalDepthKey {
     bias: i32,
+    over: u32,
 }
 
 impl From<&DecalDepth> for DecalDepthKey {
     fn from(depth: &DecalDepth) -> Self {
-        Self { bias: depth.bias }
+        Self { bias: depth.bias, over: u32::from(depth.over) }
     }
 }
 
@@ -5888,6 +5890,9 @@ impl bevy::pbr::MaterialExtension for DecalDepth {
     ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
         if let Some(depth) = descriptor.depth_stencil.as_mut() {
             depth.bias.constant = key.bind_group_data.bias;
+            if key.bind_group_data.over != 0 {
+                depth.depth_compare = Some(bevy::render::render_resource::CompareFunction::Always);
+            }
         }
         Ok(())
     }
@@ -6255,7 +6260,8 @@ fn sync_decals(
                 ..default()
             };
             // Drawn over the part's own side rather than fighting it.
-            materials.add(DecalMaterial { base, extension: DecalDepth { bias: look.bias as i32 } })
+            materials
+                .add(DecalMaterial { base, extension: DecalDepth { bias: look.bias as i32, over: false } })
         });
         Got::Ready(handle.clone())
     };

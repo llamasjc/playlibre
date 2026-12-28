@@ -20,6 +20,7 @@ use bevy::render::camera::ExtractedCamera;
 use bevy::render::mesh::allocator::MeshAllocator;
 use bevy::render::mesh::{RenderMesh, RenderMeshBufferInfo};
 use bevy::render::render_asset::RenderAssets;
+use bevy::render::render_resource::Face;
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, uniform_buffer};
 use bevy::render::render_resource::{
     BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BlendComponent,
@@ -41,7 +42,7 @@ use bevy::shader::Shader;
 use playlibre_instance::{ClassKind, InstanceId, Property};
 
 use crate::part_changes::{FILE, MESH, PLACE, PartChanges, SHAPE, SURFACE};
-use crate::view::{EngineState, PartEntities, PartLink, PartMeshes};
+use crate::view::{DecalDepth, DecalMaterial, EngineState, PartEntities, PartLink, PartMeshes};
 
 pub(crate) const SLOTS: usize = 32;
 
@@ -49,6 +50,7 @@ const MASK_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 const TILES_FORMAT: TextureFormat = TextureFormat::R8Unorm;
 /// Pixels across each tile, as in highlight.wesl and highlight_tiles.wesl.
 const TILE: u32 = 32;
+const MASKED: bool = !cfg!(target_os = "android");
 
 #[derive(Component, Clone, Copy)]
 pub(crate) struct HighlightPiece {
@@ -116,6 +118,13 @@ pub(crate) fn build(app: &mut App) {
                 .after(crate::clusters::cluster_parts)
                 .before(bevy::transform::TransformSystems::Propagate),
         );
+    if !MASKED {
+        app.init_resource::<Dresses>().add_systems(
+            PostUpdate,
+            dress.after(sync_highlights).before(bevy::transform::TransformSystems::Propagate),
+        );
+        return;
+    }
     if app.get_sub_app(RenderApp).is_none() {
         return;
     }
@@ -345,17 +354,18 @@ fn sync_highlights(
                 }
                 continue;
             }
-            let entity = commands
-                .spawn((
-                    Mesh3d(mesh),
-                    transform,
-                    tag,
-                    piece,
-                    bevy::light::NotShadowCaster,
-                    Visibility::Visible,
-                ))
-                .insert(class.clone())
-                .id();
+            let mut spawned = commands.spawn((
+                Mesh3d(mesh),
+                transform,
+                tag,
+                piece,
+                bevy::light::NotShadowCaster,
+                if MASKED { Visibility::Visible } else { Visibility::Hidden },
+            ));
+            if MASKED {
+                spawned.insert(class.clone());
+            }
+            let entity = spawned.id();
             pieces.0.insert(key, entity);
             remade = true;
         }
@@ -380,6 +390,124 @@ fn sync_highlights(
         valid: true,
         ..std::mem::take(&mut *kept)
     };
+}
+
+#[derive(Component)]
+struct Shell;
+
+#[derive(Resource, Default)]
+struct Dresses {
+    fill: Vec<[Handle<DecalMaterial>; 2]>,
+    line: Vec<Handle<DecalMaterial>>,
+    worn: Option<([Vec4; SLOTS], [Vec4; SLOTS])>,
+}
+
+fn dress_material(colour: Vec4, line: bool, over: bool) -> DecalMaterial {
+    DecalMaterial {
+        base: StandardMaterial {
+            base_color: Color::LinearRgba(LinearRgba::new(colour.x, colour.y, colour.z, colour.w)),
+            alpha_mode: AlphaMode::Blend,
+            unlit: true,
+            fog_enabled: false,
+            cull_mode: Some(if line { Face::Front } else { Face::Back }),
+            ..default()
+        },
+        extension: DecalDepth { bias: if line { 0 } else { 16 }, over },
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn dress(
+    looks: Res<HighlightLooks>,
+    mut dresses: ResMut<Dresses>,
+    mut materials: ResMut<Assets<DecalMaterial>>,
+    cameras: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
+    mut pieces: Query<(
+        Entity,
+        &HighlightPiece,
+        &Mesh3d,
+        &Transform,
+        Option<&Aabb>,
+        Option<&MeshMaterial3d<DecalMaterial>>,
+        Option<&Children>,
+        &mut Visibility,
+    )>,
+    mut shells: Query<(&mut Mesh3d, &mut Transform), (With<Shell>, Without<HighlightPiece>)>,
+    mut commands: Commands,
+) {
+    if !looks.shown {
+        return;
+    }
+    if dresses.fill.is_empty() {
+        for slot in 0..SLOTS {
+            let fill = [true, false]
+                .map(|occluded| materials.add(dress_material(looks.fill[slot], false, !occluded)));
+            let line = materials.add(dress_material(looks.line[slot], true, false));
+            dresses.fill.push(fill);
+            dresses.line.push(line);
+        }
+        dresses.worn = Some((looks.fill, looks.line));
+    }
+    if dresses.worn != Some((looks.fill, looks.line)) {
+        let (fill, line) = dresses.worn.unwrap_or_default();
+        for slot in 0..SLOTS {
+            if fill[slot] != looks.fill[slot] {
+                for handle in &dresses.fill[slot] {
+                    if let Some(mut m) = materials.get_mut(handle) {
+                        m.base.base_color = dress_material(looks.fill[slot], false, false).base.base_color;
+                    }
+                }
+            }
+            if line[slot] != looks.line[slot]
+                && let Some(mut m) = materials.get_mut(&dresses.line[slot])
+            {
+                m.base.base_color = dress_material(looks.line[slot], true, false).base.base_color;
+            }
+        }
+        dresses.worn = Some((looks.fill, looks.line));
+    }
+    let eye = cameras.iter().filter(|(c, ..)| c.is_active).max_by_key(|(c, ..)| c.order).map(|(c, at, p)| {
+        let height = c.physical_target_size().map_or(400, |s| s.y.max(1));
+        let across = match p {
+            Projection::Perspective(p) => 2.0 * (p.fov * 0.5).tan(),
+            _ => 0.0,
+        };
+        (at.translation(), across * reach(height) as f32 / height as f32)
+    });
+    let Some((eye, per_distance)) = eye else { return };
+    for (entity, piece, mesh, transform, aabb, worn, children, mut visibility) in &mut pieces {
+        let slot = piece.slot as usize % SLOTS;
+        let fill = &dresses.fill[slot][usize::from(!piece.occluded)];
+        if worn.is_none_or(|w| w.0 != *fill) {
+            commands.entity(entity).insert(MeshMaterial3d(fill.clone()));
+        }
+        visibility.set_if_neq(Visibility::Visible);
+        let Some(aabb) = aabb else { continue };
+        let width = transform.translation.distance(eye) * per_distance;
+        let size = Vec3::from(aabb.half_extents) * 2.0 * transform.scale.abs();
+        let grow = Vec3::ONE + 2.0 * width / size.max(Vec3::splat(1e-4));
+        let centre = Vec3::from(aabb.center);
+        let place = Transform::from_translation(centre * (Vec3::ONE - grow)).with_scale(grow);
+        let line = &dresses.line[slot];
+        let shell = children.into_iter().flatten().copied().find(|c| shells.contains(*c));
+        match shell.and_then(|c| shells.get_mut(c).ok()) {
+            Some((mut m, mut t)) => {
+                if m.0 != mesh.0 {
+                    m.0 = mesh.0.clone();
+                }
+                t.set_if_neq(place);
+            }
+            None => {
+                commands.entity(entity).with_child((
+                    Mesh3d(mesh.0.clone()),
+                    place,
+                    MeshMaterial3d(line.clone()),
+                    Shell,
+                    bevy::light::NotShadowCaster,
+                ));
+            }
+        }
+    }
 }
 
 /// The world box round every piece, kept until one of them changes.
