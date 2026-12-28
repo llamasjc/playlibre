@@ -76,6 +76,11 @@ use playlibre_engine::view::{EnginePlugin, EngineState, GraphicsQuality, RenderP
 use playlibre_instance::InstanceTree;
 use wasm_bindgen::prelude::*;
 
+pub(crate) const VERSION: &str = match option_env!("PLAYLIBRE_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 static OUT_OF_MEMORY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn out_of_memory(size: usize) {
@@ -95,7 +100,7 @@ fn report_crash(text: &str) {
     let Some(window) = web_sys::window() else { return };
     let Ok(send) = js_sys::Reflect::get(&window, &"playlibreCrash".into()) else { return };
     if let Some(send) = send.dyn_ref::<js_sys::Function>() {
-        let _ = send.call2(&JsValue::NULL, &text.into(), &env!("CARGO_PKG_VERSION").into());
+        let _ = send.call2(&JsValue::NULL, &text.into(), &VERSION.into());
     }
 }
 

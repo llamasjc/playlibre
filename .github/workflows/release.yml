@@ -771,6 +771,7 @@ jobs:
           key: web-tools-${{ hashFiles('packaging/web/build-player.sh') }}
       - name: Build
         env:
+          PLAYLIBRE_VERSION: ${{ needs.check.outputs.version }}
           WEB_PLAYER_PART: ${{ matrix.part }}
           WEB_PLAYER_KIND: ${{ matrix.kind }}
         run: bash packaging/web/build-player.sh web-player

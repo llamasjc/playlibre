@@ -67,7 +67,7 @@ fn call(name: &str, body: String) -> Option<js_sys::Promise> {
 
 fn body(game: String, crash: String, quality: Option<&GraphicsQuality>) -> String {
     json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::VERSION,
         "game": game,
         "crash": crash,
         "speed": speed(quality),
@@ -95,8 +95,7 @@ pub fn crashed(text: &str) {
 }
 
 pub fn out_of_memory(text: &str) {
-    let _ =
-        call("playlibreCrashed", json!({ "version": env!("CARGO_PKG_VERSION"), "crash": text }).to_string());
+    let _ = call("playlibreCrashed", json!({ "version": crate::VERSION, "crash": text }).to_string());
 }
 
 pub fn graphics_lost(text: &str) {
