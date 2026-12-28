@@ -247,6 +247,16 @@ mod unix {
                         }
                         write_all(fd, b"\n");
                     }
+                    #[cfg(feature = "app")]
+                    {
+                        let mut buf = [0u8; 1024];
+                        let pipeline = bevy::render::render_resource::compiling(&mut buf);
+                        if !pipeline.is_empty() {
+                            write_all(fd, b"pipeline ");
+                            write_all(fd, pipeline);
+                            write_all(fd, b"\n");
+                        }
+                    }
                     for (i, pc) in frames(context).iter().enumerate().take_while(|(_, pc)| **pc != 0) {
                         write_all(fd, &[b'#', b'0' + (i / 10) as u8, b'0' + (i % 10) as u8, b' ']);
                         write_place(fd, *pc);

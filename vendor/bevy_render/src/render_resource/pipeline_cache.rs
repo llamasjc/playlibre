@@ -630,6 +630,14 @@ impl PipelineCache {
                     .map(|(k, v)| (k.as_ref(), *v))
                     .collect();
 
+                set_compiling(
+                    descriptor.label.as_deref(),
+                    descriptor
+                        .fragment
+                        .as_ref()
+                        .map_or(&descriptor.vertex.shader_defs, |f| &f.shader_defs),
+                );
+
                 let descriptor = RawRenderPipelineDescriptor {
                     multiview_mask: None,
                     depth_stencil: descriptor.depth_stencil.clone(),
@@ -712,6 +720,7 @@ impl PipelineCache {
                     .iter()
                     .map(|(k, v)| (k.as_ref(), *v))
                     .collect();
+                set_compiling(descriptor.label.as_deref(), &descriptor.shader_defs);
                 let descriptor = RawComputePipelineDescriptor {
                     label: descriptor.label.as_deref(),
                     layout: layout.as_ref().map(|layout| -> &PipelineLayout { layout }),
@@ -1104,4 +1113,36 @@ fn create_pipeline_task(
         Ok(pipeline) => CachedPipelineState::Ok(pipeline),
         Err(err) => CachedPipelineState::Err(err),
     }
+}
+
+static COMPILING_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static COMPILING: [core::sync::atomic::AtomicU8; 1024] =
+    [const { core::sync::atomic::AtomicU8::new(0) }; 1024];
+
+fn set_compiling(label: Option<&str>, defs: &[ShaderDefVal]) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut text = String::from(label.unwrap_or("?"));
+    for def in defs {
+        match def {
+            ShaderDefVal::Bool(name, true) => text += &format!(" {name}"),
+            ShaderDefVal::Bool(_, false) => {}
+            ShaderDefVal::Int(name, v) => text += &format!(" {name}={v}"),
+            ShaderDefVal::UInt(name, v) => text += &format!(" {name}={v}"),
+        }
+    }
+    let bytes = &text.as_bytes()[..text.len().min(COMPILING.len())];
+    COMPILING_LEN.store(0, Relaxed);
+    for (slot, byte) in COMPILING.iter().zip(bytes) {
+        slot.store(*byte, Relaxed);
+    }
+    COMPILING_LEN.store(bytes.len(), Relaxed);
+}
+
+pub fn compiling(out: &mut [u8]) -> &[u8] {
+    use core::sync::atomic::Ordering::Relaxed;
+    let len = COMPILING_LEN.load(Relaxed).min(out.len());
+    for (byte, slot) in out.iter_mut().zip(&COMPILING[..len]) {
+        *byte = slot.load(Relaxed);
+    }
+    &out[..len]
 }
