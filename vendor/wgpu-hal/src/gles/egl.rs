@@ -610,20 +610,22 @@ impl Inner {
 
         // Testing if context can be binded without surface
         // and creating dummy pbuffer surface if not.
-        let pbuffer = if version >= (1, 5)
+        let attributes = [
+            khronos_egl::WIDTH,
+            1,
+            khronos_egl::HEIGHT,
+            1,
+            khronos_egl::NONE,
+        ];
+        let pbuffer = if cfg!(target_os = "android") {
+            egl.create_pbuffer_surface(display, config, &attributes).ok()
+        } else if version >= (1, 5)
             || display_extensions.contains("EGL_KHR_surfaceless_context")
             || cfg!(Emscripten)
         {
             log::debug!("\tEGL context: +surfaceless");
             None
         } else {
-            let attributes = [
-                khronos_egl::WIDTH,
-                1,
-                khronos_egl::HEIGHT,
-                1,
-                khronos_egl::NONE,
-            ];
             egl.create_pbuffer_surface(display, config, &attributes)
                 .map(Some)
                 .map_err(|e| {
