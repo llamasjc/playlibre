@@ -95,8 +95,7 @@ push the tag again.
 - Code signing for Windows and notarization for macOS (both need paid
   certificates; add them as repository secrets when there are some).
 - The ARM builds for Linux and Windows haven't been tried on ARM hardware
-  yet. They're optional: a release still comes out without them if they
-  fail to build, and ARM copies update only to ARM builds
+  yet. ARM copies update only to ARM builds
   (`windows-aarch64`, `appimage-aarch64` and `deb-aarch64` in
   `latest.json`).
 
@@ -105,14 +104,12 @@ push the tag again.
 The release is made as a draft, every file is put on it, and only then is it
 published, in one step. Until then the website's Download page, the app's
 download links and Hub servers keep using the release before it, so a
-half-finished release is never what anyone gets. If the Windows, Linux, Hub
-or browser build fails, nothing is published at all. The Mac, iPhone, Android
-and ARM builds and the servers for communities may be missing: people on those
-keep the version they have, and the website offers the newest one there is.
+half-finished release is never what anyone gets. If any build fails or a
+file is missing, nothing is published at all.
 
 GitHub sometimes has no Mac free and cancels those builds before they begin.
 The **Retry release** workflow then starts them again, up to four times, as
-long as no newer Release run exists, and adds their files to the release.
+long as no newer Release run exists.
 
 ## The `playlibre` command
 

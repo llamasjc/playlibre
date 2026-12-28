@@ -94,18 +94,14 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             arch: x64compatible
-          # ARM builds are new: one that fails doesn't hold the release back.
           - name: linux-aarch64
             os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             arch: aarch64
-            optional: true
           - name: windows-aarch64
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
             arch: arm64
-            optional: true
-    continue-on-error: ${{ matrix.optional == true }}
     env:
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
       SIGN: ${{ needs.check.outputs.release == 'true' && secrets.SIGNPATH_API_TOKEN != '' }}
@@ -436,7 +432,6 @@ jobs:
     needs: check
     if: needs.check.outputs.skip != 'true'
     runs-on: ${{ matrix.os }}
-    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
@@ -816,9 +811,7 @@ jobs:
 
   publish:
     name: Publish
-    if: >-
-      !cancelled() && needs.check.outputs.release == 'true' && needs.build.result != 'failure'
-      && needs.hub.result == 'success' && needs.web-player.result == 'success'
+    if: needs.check.outputs.release == 'true'
     needs: [check, build, mac, hub, server, android, ios, web-player]
     runs-on: ubuntu-latest
     permissions:
@@ -833,12 +826,19 @@ jobs:
           merge-multiple: true
       - name: Check files
         run: |
-          for end in -windows-x86_64-setup.exe -linux-x86_64.AppImage -linux-x86_64.deb; do
-            compgen -G "dist/playlibre-*$end" >/dev/null || { echo "::error::Missing playlibre-*$end"; exit 1; }
+          missing=0
+          for end in -windows-x86_64-setup.exe -windows-aarch64-setup.exe \
+            -linux-x86_64.AppImage -linux-x86_64.deb -linux-aarch64.AppImage -linux-aarch64.deb \
+            -macos-universal.dmg -macos-universal.app.tar.gz -android.apk -android.aab "-ios*.ipa"; do
+            compgen -G "dist/playlibre-*$end" >/dev/null || { echo "::error::Missing playlibre-*$end"; missing=1; }
           done
-          for end in -macos-universal.dmg -macos-universal.app.tar.gz -android.apk "-ios*.ipa"; do
-            compgen -G "dist/playlibre-*$end" >/dev/null || echo "::warning::Missing playlibre-*$end"
+          for name in linux-x86_64 linux-aarch64 windows-x86_64.exe windows-aarch64.exe macos-arm64 macos-x86_64; do
+            [[ -f "dist/playlibre-server-$name" ]] || { echo "::error::Missing playlibre-server-$name"; missing=1; }
           done
+          for name in playlibre-hub-linux-x86_64 setup-hub.sh update-hub.sh; do
+            [[ -f "dist/$name" ]] || { echo "::error::Missing $name"; missing=1; }
+          done
+          exit $missing
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - name: Update manifest
