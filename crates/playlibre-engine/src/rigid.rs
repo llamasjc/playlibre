@@ -224,7 +224,7 @@ fn threads_for(loose: usize) -> Option<std::sync::Arc<rapier3d::rayon::ThreadPoo
             ThreadPoolBuilder::new()
                 .num_threads(cores::fast_count())
                 .thread_name(|i| format!("physics-{i}"))
-                .start_handler(|_| cores::stay_fast())
+                .start_handler(|_| cores::busy())
                 .build()
                 .ok()
                 .map(Arc::new)

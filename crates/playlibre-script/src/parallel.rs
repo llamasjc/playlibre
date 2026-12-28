@@ -393,14 +393,6 @@ type Workers = std::sync::Mutex<Vec<std::sync::mpsc::Sender<Task>>>;
 static WORKERS: Workers = std::sync::Mutex::new(Vec::new());
 static LOOSE_WORKERS: Workers = std::sync::Mutex::new(Vec::new());
 
-#[cfg(target_os = "android")]
-static WORKER_TIDS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
-
-#[cfg(target_os = "android")]
-pub fn worker_tids() -> Vec<i32> {
-    WORKER_TIDS.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
 fn worker(workers: &Workers, i: usize, ready: fn()) -> std::sync::mpsc::Sender<Task> {
     let mut workers = workers.lock().unwrap_or_else(|e| e.into_inner());
     while workers.len() <= i {
@@ -408,10 +400,8 @@ fn worker(workers: &Workers, i: usize, ready: fn()) -> std::sync::mpsc::Sender<T
         std::thread::Builder::new()
             .name("parallel scripts".into())
             .spawn(move || {
-                crate::cores::stay_fast();
+                crate::cores::busy();
                 ready();
-                #[cfg(target_os = "android")]
-                WORKER_TIDS.lock().unwrap_or_else(|e| e.into_inner()).push(crate::cores::tid());
                 while let Ok(task) = rx.recv() {
                     task();
                 }

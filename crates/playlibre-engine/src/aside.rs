@@ -88,6 +88,7 @@ fn thread() -> Option<&'static Sender<Job>> {
         .get_or_init(|| {
             let (tx, rx) = channel::<Job>();
             let work = move || {
+                playlibre_script::cores::busy();
                 while let Ok(job) = receive(&rx) {
                     run(job);
                 }
@@ -116,7 +117,9 @@ pub(crate) struct Away {
 
 fn cores() -> usize {
     static CORES: OnceLock<usize> = OnceLock::new();
-    *CORES.get_or_init(threads::cores)
+    *CORES.get_or_init(|| {
+        if cfg!(target_os = "android") { playlibre_script::cores::fast_count() } else { threads::cores() }
+    })
 }
 
 /// Whether this is a computer with a core to spare for another busy thread.
@@ -130,7 +133,7 @@ pub(crate) fn crowded() -> bool {
 }
 
 pub(crate) fn possible() -> bool {
-    !cfg!(any(target_os = "android", target_os = "ios")) && cores() >= 2 && thread().is_some()
+    !cfg!(target_os = "ios") && cores() >= 2 && thread().is_some()
 }
 
 pub(crate) fn start(mut engine: EngineState, dt: f32, input: CharacterInput) -> Away {
