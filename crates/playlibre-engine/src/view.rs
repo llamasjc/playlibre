@@ -2688,7 +2688,7 @@ impl GraphicsQuality {
     /// Whether edges are smoothed with MSAA, which draws each pixel four
     /// times; otherwise they are smoothed after drawing (SMAA or FXAA).
     pub fn msaa(&self) -> bool {
-        self.look() >= 8 && !self.ambient_occlusion()
+        self.look() >= 8 && !self.ambient_occlusion() && !cfg!(target_os = "android")
     }
 
     pub fn smaa(&self) -> bool {
