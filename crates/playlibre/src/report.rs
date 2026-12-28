@@ -239,6 +239,7 @@ pub fn take_crash() -> Option<String> {
     let path = crash_path();
     let text = std::fs::read_to_string(&path).ok()?;
     let _ = std::fs::remove_file(path);
+    crate::graphics::note_crash(&text);
     Some(text).filter(|t| !t.trim().is_empty())
 }
 

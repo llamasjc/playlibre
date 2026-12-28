@@ -22,7 +22,9 @@ pub fn render_plugin() -> RenderPlugin {
 }
 
 fn creation() -> RenderCreation {
-    RenderCreation::Automatic(Box::new(settings(cfg!(target_os = "android") && !has_vulkan())))
+    RenderCreation::Automatic(Box::new(settings(
+        cfg!(target_os = "android") && (!has_vulkan() || gl_file().exists()),
+    )))
 }
 
 /// What to do when the graphics card stops answering or runs out of
@@ -70,6 +72,16 @@ fn settings(gles_only: bool) -> WgpuSettings {
         });
     }
     settings
+}
+
+fn gl_file() -> std::path::PathBuf {
+    crate::server::data_dir().join("opengl")
+}
+
+pub fn note_crash(text: &str) {
+    if cfg!(target_os = "android") && text.contains("vulkan.") {
+        let _ = std::fs::write(gl_file(), "");
+    }
 }
 
 /// Whether the device has a Vulkan driver. Android keeps them as

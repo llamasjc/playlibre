@@ -189,14 +189,14 @@ impl RenderDevice {
             // No attempt is made to ensure that data is valid SPIR-V.
             _ => unsafe {
                 self.device
-                    .create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked())
+                    .create_shader_module_trusted(desc, runtime_checks())
             },
         }
         #[cfg(not(feature = "spirv_shader_passthrough"))]
         // SAFETY: the caller is responsible for upholding the safety requirements
         unsafe {
             self.device
-                .create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked())
+                .create_shader_module_trusted(desc, runtime_checks())
         }
     }
 
@@ -455,5 +455,13 @@ mod tests {
         assert_eq!(RenderDevice::align_copy_bytes_per_row(1), align);
         assert_eq!(RenderDevice::align_copy_bytes_per_row(align + 1), align * 2);
         assert_eq!(RenderDevice::align_copy_bytes_per_row(align), align);
+    }
+}
+
+fn runtime_checks() -> wgpu::ShaderRuntimeChecks {
+    if cfg!(target_os = "android") {
+        wgpu::ShaderRuntimeChecks::checked()
+    } else {
+        wgpu::ShaderRuntimeChecks::unchecked()
     }
 }
