@@ -638,6 +638,7 @@ impl SpecializedMeshPipeline for MaskPipeline {
     ) -> Result<RenderPipelineDescriptor, SpecializedMeshPipelineError> {
         let buffers = vec![layout.0.get_layout(&[Mesh::ATTRIBUTE_POSITION.at_shader_location(0)])?];
         let view_layout = self.mesh_pipeline.get_view_layout(MeshPipelineViewLayoutKey::from(key.mesh));
+        let shader_defs = self.mesh_pipeline.specialize(key.mesh, layout)?.vertex.shader_defs;
         Ok(RenderPipelineDescriptor {
             label: Some("highlight mask".into()),
             layout: vec![
@@ -645,9 +646,15 @@ impl SpecializedMeshPipeline for MaskPipeline {
                 view_layout.empty_layout,
                 self.mesh_pipeline.mesh_layouts.model_only.clone(),
             ],
-            vertex: VertexState { shader: self.shader.clone(), buffers, ..default() },
+            vertex: VertexState {
+                shader: self.shader.clone(),
+                shader_defs: shader_defs.clone(),
+                buffers,
+                ..default()
+            },
             fragment: Some(FragmentState {
                 shader: self.shader.clone(),
+                shader_defs,
                 targets: vec![Some(ColorTargetState {
                     format: MASK_FORMAT,
                     blend: None,
