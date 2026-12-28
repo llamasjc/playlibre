@@ -1,25 +1,16 @@
-import bevy_pbr::render::mesh_functions::{get_world_from_local, mesh_position_local_to_clip, get_tag};
-
-struct Vertex {
-    @builtin(instance_index) instance_index: u32,
-    @location(0) position: vec3<f32>,
+struct Piece {
+    clip_from_local: mat4x4<f32>,
+    colour: vec4<f32>,
 }
 
-struct Out {
-    @builtin(position) clip: vec4<f32>,
-    @location(0) slot: f32,
-}
+@group(0) @binding(0) var<uniform> piece: Piece;
 
 @vertex
-fn vertex(v: Vertex) -> Out {
-    var out: Out;
-    out.clip = mesh_position_local_to_clip(get_world_from_local(v.instance_index), vec4<f32>(v.position, 1.0));
-    out.clip.z *= 1.0005;
-    out.slot = f32(get_tag(v.instance_index)) / 255.0;
-    return out;
+fn vertex(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return piece.clip_from_local * vec4<f32>(position, 1.0);
 }
 
 @fragment
-fn fragment(in: Out) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.slot, 1.0, 0.0, 1.0);
+fn fragment() -> @location(0) vec4<f32> {
+    return piece.colour;
 }

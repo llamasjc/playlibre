@@ -142,13 +142,11 @@ const SAME: &[&str] = &[
     "bevy_render::mesh::",
     "bevy_render::render_asset::",
     "bevy_render::render_phase::sort_phase_system<bevy_core_pipeline::core_3d::",
-    "bevy_render::render_phase::sort_phase_system<playlibre_engine::",
     "bevy_render::render_resource::pipeline_cache::",
     "bevy_render::storage::",
     "bevy_render::uniform::",
     "bevy_render::view::visibility::",
     "playlibre_engine::colour_filter::prepare_",
-    "playlibre_engine::highlights::queue_",
     "playlibre_engine::schedules::",
     "playlibre_engine::sun_rays::prepare_",
 ];
