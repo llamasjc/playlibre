@@ -3101,7 +3101,7 @@ impl GetBatchData for MeshPipeline {
                     mesh_slabs,
                     lightmap_slab: maybe_lightmap.map(|lightmap| lightmap.slab_index.0),
                 },
-                (mesh_instance.mesh_asset_id(), material_bind_group_index.slot),
+                (mesh_instance.mesh_asset_id(), MaterialBindGroupSlot(0)),
             )),
         ))
     }
