@@ -1452,6 +1452,20 @@ pub(crate) fn print_of(id: InstanceId) -> Option<u64> {
     MEMO.with_borrow(|m| m.prints.get(&id).copied())
 }
 
+/// `id`'s print but for where it is (its own `Position`).
+pub(crate) fn look_of(tree: &InstanceTree, id: InstanceId) -> Option<u64> {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = foldhash::fast::FixedState::with_seed(0x9e38).build_hasher();
+    h.write_u64(id.to_bits());
+    h.write_u64(tree.look_revision(id).ok()?);
+    MEMO.with_borrow(|m| {
+        for c in tree.children(id).unwrap_or_default() {
+            h.write_u64(*m.prints.get(c)?);
+        }
+        Some(h.finish())
+    })
+}
+
 /// `size` at the ratio an aspect ratio constraint inside `id` asks for. It
 /// fits inside `size` itself or, with ScaleWithParentSize, inside `parent`;
 /// its DominantAxis keeps its length where the other then fits.
@@ -1941,9 +1955,18 @@ pub fn draw(
             screen_area.min.y = (area.min.y + GUI_INSET * px).min(area.max.y);
         }
         print_tree(tree, screen);
-        crate::gui_pieces::piece(&painter, screen, screen_area, k, pointer, &mut hit, boxes, |hit, boxes| {
-            draw_children(&painter, tree, screen, screen_area, k, pointer, selected, hit, boxes)
-        });
+        let look = || look_of(tree, screen);
+        crate::gui_pieces::piece(
+            &painter,
+            screen,
+            screen_area,
+            k,
+            pointer,
+            &mut hit,
+            boxes,
+            look,
+            |hit, boxes| draw_children(&painter, tree, screen, screen_area, k, pointer, selected, hit, boxes),
+        );
     }
     crate::gui_pieces::end();
     sizes_off();
@@ -2429,7 +2452,8 @@ fn draw_image(
     use crate::images::Sampled;
     let pixelated = extra_enum(tree, id, "ResampleMode") == Some(1);
     let whole = if pixelated { Sampled::Pixelated } else { Sampled::Halved(0) };
-    let Some((_, picture)) = crate::images::copy(painter.ctx(), &name, whole) else {
+    let Some(crate::images::Found { size: picture, .. }) = crate::images::copy(painter.ctx(), &name, whole)
+    else {
         crate::gui_pieces::note_look(|| crate::gui_pieces::Look::Picture(name, whole, None));
         return;
     };
@@ -2463,7 +2487,8 @@ fn draw_image(
     };
     let found = crate::images::copy(painter.ctx(), &name, copy);
     crate::gui_pieces::note_look(|| crate::gui_pieces::Look::Picture(name, copy, found));
-    let Some((texture, _)) = found else { return };
+    let Some(found) = found else { return };
+    let texture = found.texture;
     let mut tint = tree
         .get_color(id, Property::ImageColor)
         .or_else(|| extra_color(tree, id, "ImageColor3"))
@@ -2496,6 +2521,7 @@ fn draw_image(
             vec![(at, uv)]
         }
     };
+    let quads: Vec<(Rect, Rect)> = quads.into_iter().map(|(at, uv)| (at, found.uv(uv))).collect();
     if round.most() <= 0.0 {
         match quads[..] {
             [(at, uv)] => painter.image(texture, at, uv, tint),
@@ -2728,9 +2754,11 @@ fn draw_children_now(
     for (child, class, r) in arrange_scaled(tree, parent, rect, scale).iter() {
         let over = if placing { placed_over(tree, child) } else { None };
         let start = next_shape(painter).0;
-        let one = crate::gui_pieces::piece(painter, child, r, scale, pointer, hit, boxes, |hit, boxes| {
-            draw_child(painter, tree, (child, class, r), scale, pointer, selected, hit, boxes)
-        });
+        let look = || look_of(tree, child);
+        let one =
+            crate::gui_pieces::piece(painter, child, r, scale, pointer, hit, boxes, look, |hit, boxes| {
+                draw_child(painter, tree, (child, class, r), scale, pointer, selected, hit, boxes)
+            });
         if let (Some(world), Some(placed)) = (over, &mut boxes.placed) {
             placed.push((start..next_shape(painter).0, world));
         }
@@ -3315,15 +3343,16 @@ impl Shadow {
 /// pixels (at most 128). Returns whether it was drawn: a picture that
 /// can't be loaded leaves the system pointer.
 pub fn draw_cursor(ctx: &egui::Context, icon: &str, at: Pos2) -> bool {
-    let Some((_, picture)) = crate::images::texture(ctx, icon) else { return false };
+    let Some(crate::images::Found { size: picture, .. }) = crate::images::texture(ctx, icon) else {
+        return false;
+    };
     let px = gui_px(ctx);
     let longest = picture.x.max(picture.y).max(1.0);
     let size = picture * (128.0 / longest).min(1.0) * px;
     let times = crate::images::halvings(picture, size * ctx.pixels_per_point());
-    let Some((texture, _)) = crate::images::texture_smaller(ctx, icon, times) else { return false };
+    let Some(found) = crate::images::texture_smaller(ctx, icon, times) else { return false };
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("game-cursor")));
-    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-    painter.image(texture, Rect::from_center_size(at, size), uv, Color32::WHITE);
+    painter.image(found.texture, Rect::from_center_size(at, size), found.uv, Color32::WHITE);
     true
 }
 
@@ -4290,6 +4319,55 @@ mod tests {
         let fresh = run(&tree);
         let corners = |made: &[(Rect, egui::Mesh)]| made.iter().map(|m| m.1.vertices.len()).sum::<usize>();
         assert_eq!(corners(&shown), corners(&fresh));
+    }
+
+    /// A label that only moves is put back where it went, as it would be drawn there.
+    #[test]
+    fn a_moved_label_comes_out_as_a_fresh_one() {
+        let mut t = InstanceTree::new();
+        let screen = t.create(ClassKind::ScreenGui, "Screen").unwrap();
+        t.set_parent(screen, Some(t.workspace())).unwrap();
+        let label = t.create(ClassKind::TextLabel, "Label").unwrap();
+        t.set(label, Property::GuiSize, PropertyValue::UDim2(UDim2::new(0.0, 120.0, 0.0, 30.0))).unwrap();
+        t.set(label, Property::Text, PropertyValue::String("North".into())).unwrap();
+        t.set_parent(label, Some(screen)).unwrap();
+        let ctx = egui::Context::default();
+        let run = |tree: &InstanceTree| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            let mut boxes = TextBoxes::default();
+            let out = ctx.run_ui(input, |ui| {
+                draw(ui, tree, tree.workspace(), ui.max_rect(), None, &mut boxes);
+                crate::gui_pieces::check_fonts(ui.ctx());
+            });
+            let jobs = bevy_egui::output::paint_jobs(&ctx, out.shapes, out.pixels_per_point);
+            let made = jobs.iter().fold(Rect::NOTHING, |r, job| match &job.primitive {
+                bevy_egui::EguiPrimitive::Mesh(m) => r.union(m.mesh.calc_bounds().translate(m.at)),
+                _ => r,
+            });
+            let at = boxes.rects.iter().find(|(id, _)| *id == label).unwrap().1;
+            (made, at)
+        };
+        let place = |t: &mut InstanceTree, i: usize| {
+            let at = UDim2::new(0.0, 40.0 + 7.3 * i as f32, 0.0, 50.0 + 2.0 * i as f32);
+            t.set(label, Property::GuiPosition, PropertyValue::UDim2(at)).unwrap();
+        };
+        let mut shown = Vec::new();
+        for i in 0..8 {
+            place(&mut t, i);
+            shown.push(run(&t));
+        }
+        for (i, (made, rect)) in shown.into_iter().enumerate() {
+            place(&mut t, i);
+            MEMO.with_borrow_mut(|m| *m = Memo::default());
+            crate::gui_pieces::forget();
+            let (fresh, fresh_rect) = run(&t);
+            assert_eq!(rect, fresh_rect);
+            let near = |a: egui::Vec2, b: egui::Vec2| (a - b).abs().max_elem() <= 1.0;
+            assert!(near(made.min.to_vec2(), fresh.min.to_vec2()) && near(made.size(), fresh.size()));
+        }
     }
 
     #[test]
@@ -5584,6 +5662,8 @@ mod tests {
         let (mut gui_s, mut tess_s, mut step_s, mut worst) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut boards_s = 0.0f64;
         let mut eye_root = None;
+        let mut kept = bevy_egui::output::KeptShapes::default();
+        let mut draws = 0;
         for _ in 0..frames {
             let t = std::time::Instant::now();
             session.step(dt, playlibre_engine::CharacterInput::default());
@@ -5604,20 +5684,22 @@ mod tests {
             });
             boards_s += world_s;
             let t2 = std::time::Instant::now();
-            let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let jobs = kept.paint_jobs(&ctx, out.shapes, out.pixels_per_point);
             step_s += (t1 - t).as_secs_f64();
             gui_s += (t2 - t1).as_secs_f64();
             worst = worst.max((t2 - t1).as_secs_f64());
             most = most.max(shown(&boxes));
             tess_s += t2.elapsed().as_secs_f64();
+            draws += bevy_egui::render::systems::draws(&jobs, bevy::math::UVec2::new(1920, 1080), 1.0);
         }
         let per = |s: f64| s * 1000.0 / frames as f64;
         println!(
-            "place gui {:.2} ms a frame (billboards + surface GUIs {:.2}, slowest {:.1}), tessellate {:.2} ms, game step {:.2} ms; {} instances, {} rects (up to {most})",
+            "place gui {:.2} ms a frame (billboards + surface GUIs {:.2}, slowest {:.1}), tessellate {:.2} ms, {} draws, game step {:.2} ms; {} instances, {} rects (up to {most})",
             per(gui_s),
             per(boards_s),
             worst * 1000.0,
             per(tess_s),
+            draws / frames,
             per(step_s),
             shared.borrow().len(),
             boxes.rects.len()

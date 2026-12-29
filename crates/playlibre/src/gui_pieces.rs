@@ -22,7 +22,7 @@ use crate::gui::{GuiHit, TextBoxes};
 /// Something a piece shows that can change without the game's GUI changing.
 pub enum Look {
     /// A picture by name, which copy of it, and what it was found to be.
-    Picture(String, crate::images::Sampled, Option<(egui::TextureId, egui::Vec2)>),
+    Picture(String, crate::images::Sampled, Option<crate::images::Found>),
     /// The picture of a frame showing 3D models, and what it was made for.
     Models(crate::viewport_frame::For, egui::TextureId),
 }
@@ -75,6 +75,9 @@ struct Kept {
     /// Whether it covers the whole view (see `gui::cover`).
     covers: bool,
     reach: Option<Rect>,
+    /// Where it was drawn, and whether all of it was inside the clip there.
+    at: Rect,
+    whole: bool,
 }
 
 impl Kept {
@@ -93,6 +96,8 @@ impl Notes {
 
 struct Piece {
     key: Key,
+    /// Its print but for where it is.
+    look: Option<u64>,
     used: u64,
     /// Not tried again before this pass: it couldn't be kept, and trying
     /// keeps the smaller pieces in it from being kept instead.
@@ -274,12 +279,30 @@ pub fn note_scroll(id: InstanceId, shows: Rect, max: egui::Vec2) {
 enum Do {
     Draw,
     Keep,
-    Again(Rc<Kept>),
+    /// Moved by the first, its triangles by the second (whole pixels).
+    Again(Rc<Kept>, egui::Vec2, egui::Vec2),
+}
+
+impl Key {
+    /// Whether `self` is `was` moved, as far as can be told without its print.
+    fn moved(&self, was: &Key) -> bool {
+        self.at.size() == was.at.size()
+            && (self.clip, self.scale, self.opacity) == (was.clip, was.scale, was.opacity)
+    }
+}
+
+/// How far a kept piece is from where it was drawn, and that in whole pixels.
+fn moved_by(ctx: &egui::Context, kept: &Kept, at: Rect) -> (egui::Vec2, egui::Vec2) {
+    let by = at.min - kept.at.min;
+    let ppp = ctx.pixels_per_point();
+    (by, (by * ppp).round() / ppp)
 }
 
 /// Draws the GUI object `id`, which is at `at`, with `draw`, or puts back
 /// what it drew before when that would come out the same. Gives back what
 /// `draw` does: where it could have drawn, if all of it is out of sight.
+/// `look` gives its print but for where it is: one that only moved is put
+/// back where it is now.
 #[allow(clippy::too_many_arguments)]
 pub fn piece(
     painter: &egui::Painter,
@@ -289,8 +312,10 @@ pub fn piece(
     pointer: Option<Pos2>,
     hit: &mut GuiHit,
     boxes: &mut TextBoxes,
+    look: impl Fn() -> Option<u64>,
     draw: impl FnOnce(&mut GuiHit, &mut TextBoxes) -> Option<Rect>,
 ) -> Option<Rect> {
+    let ctx = painter.ctx();
     let what = PIECES.with_borrow_mut(|p| {
         if !p.on || p.paused > 0 {
             return Do::Draw;
@@ -298,29 +323,48 @@ pub fn piece(
         let Some(print) = crate::gui::print_of(id) else { return Do::Draw };
         let key = Key { print, at, clip: painter.clip_rect(), scale, opacity: painter.opacity() };
         let pass = p.pass;
+        let again = |kept: &Rc<Kept>| {
+            let (by, mesh_by) = moved_by(ctx, kept, at);
+            let fits = kept.fits(pointer.map(|p| p - by)) && (by == egui::Vec2::ZERO || !kept.covers);
+            if fits { Do::Again(kept.clone(), by, mesh_by) } else { Do::Draw }
+        };
         match p.pieces.get_mut(&id) {
             Some(piece) if piece.key == key => {
                 piece.used = pass;
                 match &piece.kept {
-                    Some(kept) if kept.fits(pointer) => Do::Again(kept.clone()),
+                    Some(kept) => again(kept),
                     None if p.notes.is_none() && piece.wait <= pass => Do::Keep,
-                    _ => Do::Draw,
+                    None => Do::Draw,
+                }
+            }
+            Some(piece) if key.moved(&piece.key) && piece.look.is_some() && piece.look == look() => {
+                piece.key = key;
+                piece.used = pass;
+                match &piece.kept {
+                    Some(kept) if kept.whole => again(kept),
+                    Some(_) => {
+                        piece.kept = None;
+                        piece.wait = pass + WAIT;
+                        Do::Draw
+                    }
+                    None if p.notes.is_none() && piece.wait <= pass => Do::Keep,
+                    None => Do::Draw,
                 }
             }
             _ => {
-                p.pieces.insert(id, Piece { key, used: pass, wait: 0, kept: None });
+                p.pieces.insert(id, Piece { key, look: look(), used: pass, wait: 0, kept: None });
                 Do::Draw
             }
         }
     });
     match what {
         Do::Draw => draw(hit, boxes),
-        Do::Keep => keep(painter, id, pointer, hit, boxes, draw),
-        Do::Again(kept) if kept.notes.looks.iter().all(|l| l.same(painter.ctx())) => {
-            again(painter, &kept, egui::Vec2::ZERO, pointer, hit, boxes);
-            kept.reach
+        Do::Keep => keep(painter, id, at, pointer, hit, boxes, draw),
+        Do::Again(kept, by, mesh_by) if kept.notes.looks.iter().all(|l| l.same(painter.ctx())) => {
+            again(painter, &kept, by, mesh_by, pointer, hit, boxes);
+            kept.reach.map(|r| r.translate(by))
         }
-        Do::Again(_) => {
+        Do::Again(..) => {
             PIECES.with_borrow_mut(|p| p.pieces.remove(&id));
             draw(hit, boxes)
         }
@@ -351,7 +395,7 @@ pub fn hanging(
                         let by = at - h.at;
                         let fits =
                             kept.fits(pointer.map(|p| p - by)) && !(kept.covers && by != egui::Vec2::ZERO);
-                        if fits { Do::Again(kept.clone()) } else { Do::Draw }
+                        if fits { Do::Again(kept.clone(), by, by) } else { Do::Draw }
                     }
                     None if h.wait <= hung => {
                         h.at = at;
@@ -367,9 +411,8 @@ pub fn hanging(
         }
     });
     match what {
-        Do::Again(kept) if kept.notes.looks.iter().all(|l| l.same(painter.ctx())) => {
-            let from = PIECES.with_borrow(|p| p.hanging.get(&id).map_or(at, |h| h.at));
-            again(painter, &kept, at - from, pointer, hit, boxes);
+        Do::Again(kept, by, _) if kept.notes.looks.iter().all(|l| l.same(painter.ctx())) => {
+            again(painter, &kept, by, by, pointer, hit, boxes);
         }
         Do::Keep => {
             // Drawn as if the screen went on, so it is whole when it moves.
@@ -378,10 +421,17 @@ pub fn hanging(
             wide.set_clip_rect(area.expand(WIDE));
             let from = boxes.inputs.len();
             let first = painter.ctx().graphics_mut(|g| g.entry(painter.layer_id()).next_idx());
-            let (_, kept) = record(&wide, pointer, hit, boxes, |hit, boxes| {
-                draw(&wide, hit, boxes);
-                None
-            });
+            let (_, kept) = record(
+                &wide,
+                Rect::from_min_size(at, egui::Vec2::ZERO),
+                pointer,
+                hit,
+                boxes,
+                |hit, boxes| {
+                    draw(&wide, hit, boxes);
+                    None
+                },
+            );
             for (_, _, shows) in &mut boxes.inputs[from..] {
                 *shows = cut(*shows, egui::Vec2::ZERO, area);
             }
@@ -402,7 +452,7 @@ pub fn hanging(
                 }
             });
         }
-        Do::Again(_) => {
+        Do::Again(..) => {
             PIECES.with_borrow_mut(|p| p.hanging.remove(&id));
             draw(painter, hit, boxes);
         }
@@ -419,17 +469,19 @@ fn cut(r: Rect, by: egui::Vec2, area: Rect) -> Rect {
     if r.is_positive() { r } else { Rect::NOTHING }
 }
 
-/// Puts a kept piece on the screen again, `by` from where it was.
+/// Puts a kept piece on the screen again, `by` from where it was (its
+/// triangles `mesh_by`).
 fn again(
     painter: &egui::Painter,
     kept: &Kept,
     by: egui::Vec2,
+    mesh_by: egui::Vec2,
     pointer: Option<Pos2>,
     hit: &mut GuiHit,
     boxes: &mut TextBoxes,
 ) {
     let area = painter.clip_rect();
-    show(painter, &kept.meshes, by);
+    show(painter, &kept.meshes, mesh_by);
     boxes.rects.extend(kept.rects.iter().map(|&(id, r)| (id, r.translate(by))));
     boxes.inputs.extend(kept.inputs.iter().map(|&(id, class, r)| (id, class, cut(r, by, area))));
     boxes.found.extend(kept.found.iter().map(|&(id, r)| (id, r.translate(by))));
@@ -484,15 +536,17 @@ fn show(painter: &egui::Painter, meshes: &[(Rect, Arc<egui::Mesh>)], by: egui::V
 }
 
 /// Draws a piece and keeps it, if it can be.
+#[allow(clippy::too_many_arguments)]
 fn keep(
     painter: &egui::Painter,
     id: InstanceId,
+    at: Rect,
     pointer: Option<Pos2>,
     hit: &mut GuiHit,
     boxes: &mut TextBoxes,
     draw: impl FnOnce(&mut GuiHit, &mut TextBoxes) -> Option<Rect>,
 ) -> Option<Rect> {
-    let (reach, kept) = record(painter, pointer, hit, boxes, draw);
+    let (reach, kept) = record(painter, at, pointer, hit, boxes, draw);
     PIECES.with_borrow_mut(|p| {
         let wait = p.pass + WAIT;
         let Some(piece) = p.pieces.get_mut(&id) else { return };
@@ -507,6 +561,7 @@ fn keep(
 /// Runs `draw`, and gives back what it drew too, if that can be kept.
 fn record(
     painter: &egui::Painter,
+    at: Rect,
     pointer: Option<Pos2>,
     hit: &mut GuiHit,
     boxes: &mut TextBoxes,
@@ -530,7 +585,11 @@ fn record(
         .map(|meshes| {
             let points = notes.points.iter().map(|o| o.shows).chain(notes.scrolls.iter().map(|s| s.1));
             let buttons = notes.points.iter().filter(|o| o.class.is_button()).map(|o| o.shows);
+            let area = painter.clip_rect();
+            let whole = meshes.iter().all(|(_, mesh)| area.contains_rect(mesh.calc_bounds()));
             Kept {
+                at,
+                whole,
                 meshes,
                 rects: boxes.rects[from.0..].to_vec(),
                 inputs: boxes.inputs[from.1..].to_vec(),

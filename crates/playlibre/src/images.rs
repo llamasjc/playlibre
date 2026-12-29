@@ -22,8 +22,116 @@ thread_local! {
 enum Smaller {
     Making(Task<Option<egui::ColorImage>>),
     /// Uploaded, and in which pass: it can be drawn from the next one.
-    Ready(egui::TextureHandle, u64),
+    Ready(Spot, u64),
     Failed,
+}
+
+/// A picture ready to draw: its texture, its whole size in pixels, and
+/// where it is in the texture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Found {
+    pub texture: egui::TextureId,
+    pub size: egui::Vec2,
+    pub uv: egui::Rect,
+}
+
+impl Found {
+    /// `uv`, a part of the picture, as a part of its texture.
+    pub fn uv(&self, uv: egui::Rect) -> egui::Rect {
+        let at = |p: egui::Pos2| self.uv.min + p.to_vec2() * self.uv.size();
+        egui::Rect::from_min_max(at(uv.min), at(uv.max))
+    }
+}
+
+const WHOLE: egui::Rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+
+/// Where an uploaded picture is: a texture of its own, or a place on a
+/// shared sheet.
+struct Spot {
+    texture: egui::TextureId,
+    uv: egui::Rect,
+    _own: Option<egui::TextureHandle>,
+}
+
+/// Small pictures share sheets, drawn in one batch.
+const SHEET: usize = 1024;
+const ON_SHEET: usize = 128;
+
+struct Sheet {
+    handle: egui::TextureHandle,
+    /// Rows of pictures: where each starts, how tall it is and how far
+    /// along it is used.
+    rows: Vec<[usize; 3]>,
+    used: usize,
+}
+
+impl Sheet {
+    fn room(&mut self, w: usize, h: usize) -> Option<[usize; 2]> {
+        if let Some(row) = self.rows.iter_mut().find(|r| r[1] >= h && r[1] <= h * 2 && r[2] + w <= SHEET) {
+            row[2] += w;
+            return Some([row[2] - w, row[0]]);
+        }
+        if self.used + h > SHEET {
+            return None;
+        }
+        self.rows.push([self.used, h, w]);
+        self.used += h;
+        Some([0, self.used - h])
+    }
+}
+
+thread_local! {
+    /// Smooth and pixelated.
+    static SHEETS: RefCell<[Option<Sheet>; 2]> = const { RefCell::new([None, None]) };
+}
+
+/// `picture` with its edge pixels repeated round it.
+fn bordered(picture: &egui::ColorImage) -> egui::ColorImage {
+    let [w, h] = picture.size;
+    let mut out = egui::ColorImage::filled([w + 2, h + 2], egui::Color32::TRANSPARENT);
+    for y in 0..h + 2 {
+        let from = y.clamp(1, h) - 1;
+        for x in 0..w + 2 {
+            out.pixels[y * (w + 2) + x] = picture.pixels[from * w + x.clamp(1, w) - 1];
+        }
+    }
+    out
+}
+
+fn upload(
+    ctx: &egui::Context,
+    label: String,
+    picture: egui::ColorImage,
+    options: egui::TextureOptions,
+) -> Spot {
+    let [w, h] = picture.size;
+    if w > 0 && h > 0 && w <= ON_SHEET && h <= ON_SHEET {
+        let which = (options.magnification == egui::TextureFilter::Nearest) as usize;
+        let placed = SHEETS.with_borrow_mut(|sheets| {
+            let sheet = sheets[which].get_or_insert_with(|| Sheet {
+                handle: ctx.load_texture(
+                    format!("pictures{which}"),
+                    egui::ColorImage::filled([SHEET, SHEET], egui::Color32::TRANSPARENT),
+                    options,
+                ),
+                rows: Vec::new(),
+                used: 0,
+            });
+            let [x, y] = sheet.room(w + 2, h + 2)?;
+            sheet.handle.set_partial([x, y], bordered(&picture), options);
+            let px = |x: usize, y: usize| egui::pos2(x as f32, y as f32) / SHEET as f32;
+            Some(Spot {
+                texture: sheet.handle.id(),
+                uv: egui::Rect::from_min_max(px(x + 1, y + 1), px(x + 1 + w, y + 1 + h)),
+                _own: None,
+            })
+        });
+        if let Some(spot) = placed {
+            return spot;
+        }
+    }
+    let handle = ctx.load_texture(label, picture, options);
+    Spot { texture: handle.id(), uv: WHOLE, _own: Some(handle) }
 }
 
 /// The smallest copy of a picture worth making, in pixels.
@@ -52,7 +160,7 @@ pub enum Sampled {
 }
 
 /// The picture called `name` as the copy asked for, and its whole size.
-pub fn copy(ctx: &egui::Context, name: &str, sampled: Sampled) -> Option<(egui::TextureId, egui::Vec2)> {
+pub fn copy(ctx: &egui::Context, name: &str, sampled: Sampled) -> Option<Found> {
     match sampled {
         Sampled::Pixelated => texture_sampled(ctx, name, true),
         Sampled::Halved(times) => texture_smaller(ctx, name, times),
@@ -61,7 +169,7 @@ pub fn copy(ctx: &egui::Context, name: &str, sampled: Sampled) -> Option<(egui::
 
 /// [`texture`], as a copy halved `times` over (see [`halvings`]). Copies are
 /// made away from the frame; until one is ready the picture itself is given.
-pub fn texture_smaller(ctx: &egui::Context, name: &str, times: u32) -> Option<(egui::TextureId, egui::Vec2)> {
+pub fn texture_smaller(ctx: &egui::Context, name: &str, times: u32) -> Option<Found> {
     let whole = texture(ctx, name)?;
     let name = name.trim();
     if times == 0 || name.starts_with(playlibre_script::drawn::PREFIX) {
@@ -86,13 +194,15 @@ pub fn texture_smaller(ctx: &egui::Context, name: &str, times: u32) -> Option<(e
             *slot = match block_on(poll_once(task)).flatten() {
                 Some(picture) => {
                     let label = format!("image:{name}/{times}");
-                    Smaller::Ready(ctx.load_texture(label, picture, egui::TextureOptions::LINEAR), pass)
+                    Smaller::Ready(upload(ctx, label, picture, egui::TextureOptions::LINEAR), pass)
                 }
                 None => Smaller::Failed,
             };
         }
         match slot {
-            Smaller::Ready(handle, made) if pass > *made => Some((handle.id(), whole.1)),
+            Smaller::Ready(spot, made) if pass > *made => {
+                Some(Found { texture: spot.texture, uv: spot.uv, ..whole })
+            }
             _ => Some(whole),
         }
     })
@@ -100,7 +210,7 @@ pub fn texture_smaller(ctx: &egui::Context, name: &str, times: u32) -> Option<(e
 
 enum Loaded {
     Decoding(Task<Option<egui::ColorImage>>),
-    Ready(egui::TextureHandle, egui::Vec2),
+    Ready(Spot, egui::Vec2),
     Missing,
 }
 
@@ -134,15 +244,11 @@ pub fn set_folders(folders: Vec<PathBuf>) {
 }
 
 /// The picture called `name`, ready to draw, and its size in pixels.
-pub fn texture(ctx: &egui::Context, name: &str) -> Option<(egui::TextureId, egui::Vec2)> {
+pub fn texture(ctx: &egui::Context, name: &str) -> Option<Found> {
     texture_sampled(ctx, name, false)
 }
 
-pub fn texture_sampled(
-    ctx: &egui::Context,
-    name: &str,
-    pixelated: bool,
-) -> Option<(egui::TextureId, egui::Vec2)> {
+pub fn texture_sampled(ctx: &egui::Context, name: &str, pixelated: bool) -> Option<Found> {
     forget_drawn();
     let name = name.trim();
     if name.is_empty() {
@@ -159,6 +265,7 @@ pub fn texture_sampled(
             pictures::Forget::All => {
                 loaded.clear();
                 SMALLER.with_borrow_mut(HashMap::clear);
+                SHEETS.set([None, None]);
             }
             // Files came from the Hub: pictures shown already stay.
             pictures::Forget::Missing => loaded.retain(|_, p| !matches!(p, Loaded::Missing)),
@@ -171,7 +278,7 @@ pub fn texture_sampled(
             let size = egui::vec2(picture.size[0] as f32, picture.size[1] as f32);
             let options =
                 if pixelated { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
-            Loaded::Ready(ctx.load_texture(format!("image:{name}"), picture, options), size)
+            Loaded::Ready(upload(ctx, format!("image:{name}"), picture, options), size)
         };
         let slot = loaded.entry(key).or_insert_with(|| match pictures::bytes_for(name) {
             Some(bytes) if small(&bytes) => ready(decode(&bytes)),
@@ -189,7 +296,7 @@ pub fn texture_sampled(
             }
         }
         match slot {
-            Loaded::Ready(handle, size) => Some((handle.id(), *size)),
+            Loaded::Ready(spot, size) => Some(Found { texture: spot.texture, size: *size, uv: spot.uv }),
             _ => None,
         }
     })
@@ -209,7 +316,7 @@ fn forget_drawn() {
 }
 
 /// A picture a script draws (an EditableImage), uploaded again when it changed.
-fn drawn_texture(ctx: &egui::Context, name: &str) -> Option<(egui::TextureId, egui::Vec2)> {
+fn drawn_texture(ctx: &egui::Context, name: &str) -> Option<Found> {
     let drawn = playlibre_script::drawn::image(name)?;
     let [w, h] = drawn.size;
     if w == 0 || h == 0 || drawn.rgba.len() < w * h * 4 {
@@ -231,14 +338,14 @@ fn drawn_texture(ctx: &egui::Context, name: &str) -> Option<(egui::TextureId, eg
                     }
                     *version = drawn.version;
                 }
-                Some((handle.id(), size))
+                Some(Found { texture: handle.id(), size, uv: WHOLE })
             }
             None => {
                 let handle =
                     ctx.load_texture(format!("drawn:{name}"), picture(), egui::TextureOptions::LINEAR);
                 let id = handle.id();
                 uploaded.insert(name.to_owned(), (drawn.version, handle));
-                Some((id, size))
+                Some(Found { texture: id, size, uv: WHOLE })
             }
         }
     })
@@ -304,12 +411,40 @@ mod tests {
     }
 
     #[test]
+    fn small_pictures_share_a_sheet() {
+        SHEETS.set([None, None]);
+        let ctx = egui::Context::default();
+        let picture = |w, h, c| egui::ColorImage::filled([w, h], c);
+        let red = upload(&ctx, "a".into(), picture(16, 8, egui::Color32::RED), egui::TextureOptions::LINEAR);
+        let blue =
+            upload(&ctx, "b".into(), picture(16, 8, egui::Color32::BLUE), egui::TextureOptions::LINEAR);
+        let big =
+            upload(&ctx, "c".into(), picture(300, 8, egui::Color32::BLUE), egui::TextureOptions::LINEAR);
+        let sharp =
+            upload(&ctx, "d".into(), picture(16, 8, egui::Color32::RED), egui::TextureOptions::NEAREST);
+        assert_eq!(red.texture, blue.texture);
+        assert!(big.texture != red.texture && sharp.texture != red.texture);
+        assert_eq!(big.uv, WHOLE);
+        assert!(!red.uv.intersects(blue.uv.expand(0.5 / SHEET as f32)));
+        assert_eq!(red.uv.size() * SHEET as f32, egui::vec2(16.0, 8.0));
+        let found = Found { texture: red.texture, size: egui::vec2(16.0, 8.0), uv: red.uv };
+        assert_eq!(found.uv(WHOLE), red.uv);
+        let edged = bordered(&egui::ColorImage::new([2, 1], vec![egui::Color32::RED, egui::Color32::BLUE]));
+        assert_eq!(edged.size, [4, 3]);
+        assert_eq!(
+            edged.pixels[..4],
+            [egui::Color32::RED, egui::Color32::RED, egui::Color32::BLUE, egui::Color32::BLUE]
+        );
+        SHEETS.set([None, None]);
+    }
+
+    #[test]
     fn big_pictures_are_decoded_away_from_the_frame() {
         let folder = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../packaging/icons"));
         assert!(small(&std::fs::read(folder.join("playlibre-48.png")).unwrap()));
         assert!(!small(&std::fs::read(folder.join("playlibre-512.png")).unwrap()));
         let ctx = egui::Context::default();
-        let shown = |name: &str| texture(&ctx, name).map(|(_, size)| size.x);
+        let shown = |name: &str| texture(&ctx, name).map(|f| f.size.x);
         set_folders(vec![folder]);
         assert_eq!(shown("playlibre-48.png"), Some(48.0));
         assert_eq!(shown("missing.png"), None);

@@ -439,6 +439,8 @@ pub(crate) struct EguiRenderTargetData {
     moved: Vec<usize>,
     vertex_changes: Changes,
     index_changes: Changes,
+    /// Whether the buffers were filled cut and merged (see `fill`).
+    merged: bool,
 }
 
 impl Default for EguiRenderTargetData {
@@ -463,6 +465,7 @@ impl Default for EguiRenderTargetData {
             moved: Vec::new(),
             vertex_changes: Changes::default(),
             index_changes: Changes::default(),
+            merged: false,
         }
     }
 }
@@ -536,6 +539,11 @@ impl Changes {
 /// A mesh in the buffers.
 struct Part {
     mesh: Arc<egui::Mesh>,
+    /// What of it is drawn: all of it, or what is inside its clip.
+    drawn: Arc<egui::Mesh>,
+    /// How it was cut (see `fill`).
+    cut: Option<Option<URect>>,
+    bounds: egui::Rect,
     at: egui::Vec2,
     vertex: usize,
     index: usize,
@@ -544,6 +552,85 @@ struct Part {
 }
 
 const CHUNK: usize = 256;
+
+/// The pixels whose middles are in `bounds` (in points), inside `full`.
+fn covers(bounds: egui::Rect, pixels_per_point: f32, full: URect) -> Option<URect> {
+    let first = |v: f32| (v * pixels_per_point - 0.5).ceil().max(0.0) as u32;
+    let past = |v: f32| ((v * pixels_per_point - 0.5).floor() + 1.0).max(0.0) as u32;
+    let r = URect {
+        min: UVec2::new(first(bounds.min.x), first(bounds.min.y)),
+        max: UVec2::new(past(bounds.max.x), past(bounds.max.y)),
+    }
+    .intersect(full);
+    (!r.is_empty()).then_some(r)
+}
+
+fn mix(a: egui::epaint::Vertex, b: egui::epaint::Vertex, t: f32) -> egui::epaint::Vertex {
+    let c = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    let [ar, ag, ab, aa] = a.color.to_array();
+    let [br, bg, bb, ba] = b.color.to_array();
+    egui::epaint::Vertex {
+        pos: a.pos + (b.pos - a.pos) * t,
+        uv: a.uv + (b.uv - a.uv) * t,
+        color: egui::Color32::from_rgba_premultiplied(c(ar, br), c(ag, bg), c(ab, bb), c(aa, ba)),
+    }
+}
+
+/// The part of `mesh`, drawn moved by `at`, inside `rect`.
+fn cut_mesh(mesh: &egui::Mesh, rect: egui::Rect, at: egui::Vec2) -> egui::Mesh {
+    let rect = rect.translate(-at);
+    let mut out = egui::Mesh {
+        indices: Vec::with_capacity(mesh.indices.len()),
+        vertices: mesh.vertices.clone(),
+        texture_id: mesh.texture_id,
+    };
+    let sides: [fn(egui::Pos2, egui::Rect) -> f32; 4] = [
+        |p, r| p.x - r.min.x,
+        |p, r| r.max.x - p.x,
+        |p, r| p.y - r.min.y,
+        |p, r| r.max.y - p.y,
+    ];
+    let mut poly = Vec::with_capacity(9);
+    let mut next = Vec::with_capacity(9);
+    for tri in mesh.indices.chunks_exact(3) {
+        let v = [tri[0], tri[1], tri[2]].map(|i| mesh.vertices[i as usize]);
+        if v.iter().all(|v| rect.contains(v.pos)) {
+            out.indices.extend_from_slice(tri);
+            continue;
+        }
+        if sides.iter().any(|side| v.iter().all(|v| side(v.pos, rect) < 0.0)) {
+            continue;
+        }
+        poly.clear();
+        poly.extend_from_slice(&v);
+        for side in sides {
+            next.clear();
+            for (i, &p) in poly.iter().enumerate() {
+                let q = poly[(i + 1) % poly.len()];
+                let (a, b) = (side(p.pos, rect), side(q.pos, rect));
+                if a >= 0.0 {
+                    next.push(p);
+                }
+                if (a >= 0.0) != (b >= 0.0) {
+                    next.push(mix(p, q, a / (a - b)));
+                }
+            }
+            std::mem::swap(&mut poly, &mut next);
+            if poly.len() < 3 {
+                break;
+            }
+        }
+        if poly.len() < 3 {
+            continue;
+        }
+        let first = out.vertices.len() as u32;
+        out.vertices.extend_from_slice(&poly);
+        for i in 1..poly.len() as u32 - 1 {
+            out.indices.extend([first, first + i, first + i + 1]);
+        }
+    }
+    out
+}
 
 /// Makes room for `len` elements at `at`.
 fn make_room<T: Copy + Default>(data: &mut Vec<T>, at: usize, len: usize, changes: &mut Changes) {
@@ -604,7 +691,14 @@ fn put_indices(data: &mut Vec<u32>, at: usize, new: &[u32], base: u32, changes: 
 
 impl EguiRenderTargetData {
     /// Goes through the jobs of a new pass.
-    fn fill(&mut self, view: &ExtractedView, paint_jobs: &[EguiPaintJob]) {
+    /// With `merge`, meshes are cut to their clips and drawn together.
+    fn fill(
+        &mut self,
+        viewport: UVec4,
+        main_entity: MainEntity,
+        paint_jobs: &[EguiPaintJob],
+        merge: bool,
+    ) {
         self.draw_commands.clear();
         self.jobs.clear();
         self.moved.clear();
@@ -626,15 +720,14 @@ impl EguiRenderTargetData {
                 },
             };
 
-            if clip_urect
-                .intersect(URect::new(
-                    view.viewport.x,
-                    view.viewport.y,
-                    view.viewport.x + view.viewport.z,
-                    view.viewport.y + view.viewport.w,
-                ))
-                .is_empty()
-            {
+            let full = URect::new(
+                viewport.x,
+                viewport.y,
+                viewport.x + viewport.z,
+                viewport.y + viewport.w,
+            );
+            let scissor = clip_urect.intersect(full);
+            if scissor.is_empty() {
                 self.jobs.push(None);
                 continue;
             }
@@ -667,21 +760,62 @@ impl EguiRenderTargetData {
 
             let egui_texture = match mesh.texture_id {
                 egui::TextureId::Managed(id) => {
-                    EguiTextureId::Managed(view.retained_view_entity.main_entity, id)
+                    EguiTextureId::Managed(main_entity, id)
                 }
                 egui::TextureId::User(id) => EguiTextureId::User(id),
+            };
+            let old = self
+                .parts
+                .get(count)
+                .filter(|p| Arc::ptr_eq(&p.mesh, mesh) && p.at == *at);
+            let bounds = old.map_or_else(|| mesh.calc_bounds(), |p| p.bounds);
+            let cut = if !merge {
+                None
+            } else if covers(bounds.translate(*at), self.pixels_per_point, full)
+                .is_none_or(|c| c.min.cmpge(scissor.min).all() && c.max.cmple(scissor.max).all())
+            {
+                Some(None)
+            } else {
+                Some(Some(scissor))
+            };
+            let drawn = match (old, cut) {
+                (Some(p), cut) if p.cut == cut => p.drawn.clone(),
+                (_, Some(Some(scissor))) => Arc::new(cut_mesh(
+                    mesh,
+                    egui::Rect::from_min_max(
+                        egui::pos2(scissor.min.x as f32, scissor.min.y as f32),
+                        egui::pos2(scissor.max.x as f32, scissor.max.y as f32),
+                    ) / self.pixels_per_point,
+                    *at,
+                )),
+                _ => mesh.clone(),
+            };
+            if drawn.indices.is_empty() {
+                self.jobs.push(None);
+                continue;
+            }
+            let there = self.parts.get(count).is_some_and(|p| {
+                Arc::ptr_eq(&p.mesh, mesh)
+                    && Arc::ptr_eq(&p.drawn, &drawn)
+                    && !p.moved
+                    && (p.at, p.vertex, p.index) == (*at, vertices, indices)
+            });
+            let clip_rect = if cut.is_some() {
+                egui::Rect::EVERYTHING
+            } else {
+                clip_rect
             };
             match self.draw_commands.last_mut() {
                 Some(DrawCommand {
                     clip_rect: last,
                     primitive: DrawPrimitive::Egui(draw),
                 }) if *last == clip_rect && draw.egui_texture == egui_texture => {
-                    draw.vertices_count += mesh.indices.len();
+                    draw.vertices_count += drawn.indices.len();
                 }
                 _ => self.draw_commands.push(DrawCommand {
                     primitive: DrawPrimitive::Egui(EguiDraw {
                         first_index: indices as u32,
-                        vertices_count: mesh.indices.len(),
+                        vertices_count: drawn.indices.len(),
                         egui_texture,
                     }),
                     clip_rect,
@@ -689,28 +823,26 @@ impl EguiRenderTargetData {
             }
             self.jobs.push(Some((self.draw_commands.len() - 1, count)));
 
-            let there = self.parts.get(count).is_some_and(|p| {
-                Arc::ptr_eq(&p.mesh, mesh)
-                    && !p.moved
-                    && (p.at, p.vertex, p.index) == (*at, vertices, indices)
-            });
             if !there {
                 put_vertices(
                     &mut self.vertex_data,
                     vertices,
-                    &mesh.vertices,
+                    &drawn.vertices,
                     *at,
                     &mut self.vertex_changes,
                 );
                 put_indices(
                     &mut self.index_data,
                     indices,
-                    &mesh.indices,
+                    &drawn.indices,
                     vertices as u32,
                     &mut self.index_changes,
                 );
                 let part = Part {
                     mesh: mesh.clone(),
+                    drawn: drawn.clone(),
+                    cut,
+                    bounds,
                     at: *at,
                     vertex: vertices,
                     index: indices,
@@ -722,8 +854,8 @@ impl EguiRenderTargetData {
                 }
             }
             count += 1;
-            vertices += mesh.vertices.len();
-            indices += mesh.indices.len();
+            vertices += drawn.vertices.len();
+            indices += drawn.indices.len();
         }
         self.parts.truncate(count);
         self.vertex_data.truncate(vertices);
@@ -765,11 +897,23 @@ impl EguiRenderTargetData {
         put_vertices(
             &mut self.vertex_data,
             part.vertex,
-            &part.mesh.vertices,
+            &part.drawn.vertices,
             part.at + by,
             &mut self.vertex_changes,
         );
     }
+}
+
+/// How many draws `paint_jobs` take on a `size` screen.
+#[doc(hidden)]
+pub fn draws(paint_jobs: &[EguiPaintJob], size: UVec2, pixels_per_point: f32) -> usize {
+    let mut data = EguiRenderTargetData {
+        pixels_per_point,
+        ..Default::default()
+    };
+    let viewport = UVec4::new(0, 0, size.x, size.y);
+    data.fill(viewport, MainEntity::from(Entity::PLACEHOLDER), paint_jobs, true);
+    data.draw_commands.len()
 }
 
 /// Fills the buffers with what changed since the last frame.
@@ -822,13 +966,21 @@ pub fn prepare_egui_render_target_data_system(
         }
 
         let paint_jobs = &render_output.paint_jobs;
+        let merge = render_output.moved.is_empty();
         let same = data.shown.as_ref().is_some_and(|(jobs, scale, viewport)| {
             Arc::ptr_eq(jobs, paint_jobs)
                 && *scale == data.pixels_per_point
                 && *viewport == view.viewport
+                && data.merged == merge
         });
         if !same {
-            data.fill(view, paint_jobs);
+            data.merged = merge;
+            data.fill(
+                view.viewport,
+                view.retained_view_entity.main_entity,
+                paint_jobs,
+                merge,
+            );
             data.shown = Some((paint_jobs.clone(), data.pixels_per_point, view.viewport));
         }
         data.place(paint_jobs, &render_output.moved);
@@ -887,23 +1039,6 @@ mod tests {
         }
     }
 
-    fn view() -> ExtractedView {
-        ExtractedView {
-            retained_view_entity: bevy_render::view::RetainedViewEntity::new(
-                Entity::PLACEHOLDER.into(),
-                None,
-                0,
-            ),
-            clip_from_view: Default::default(),
-            world_from_view: Default::default(),
-            clip_from_world: None,
-            target_format: TextureFormat::Rgba8UnormSrgb,
-            viewport: UVec4::new(0, 0, 100, 100),
-            color_grading: Default::default(),
-            invert_culling: false,
-        }
-    }
-
     /// The buffer as the graphics card has it, by only the changes.
     fn send<T: Copy + Default>(card: &mut Vec<T>, data: &[T], changes: &mut Changes) -> usize {
         card.resize(card.len().max(data.len()), T::default());
@@ -917,12 +1052,56 @@ mod tests {
     }
 
     #[test]
+    fn meshes_inside_their_clip_are_drawn_together() {
+        let clip = |x: f32| egui::Rect::from_min_size(egui::pos2(x, 0.0), egui::Vec2::splat(10.0));
+        let quad = |x: f32, clip_rect: egui::Rect| {
+            let mut mesh = egui::Mesh::default();
+            let at = egui::Rect::from_min_size(egui::pos2(x, 2.0), egui::Vec2::splat(4.0));
+            mesh.add_colored_rect(at, egui::Color32::RED);
+            EguiPaintJob {
+                clip_rect,
+                primitive: EguiPrimitive::Mesh(PlacedMesh {
+                    mesh: Arc::new(mesh),
+                    at: egui::Vec2::ZERO,
+                }),
+            }
+        };
+        let size = UVec2::new(100, 100);
+        let inside: Vec<_> = (0..5).map(|i| quad(i as f32 * 10.0 + 2.0, clip(i as f32 * 10.0))).collect();
+        assert_eq!(draws(&inside, size, 1.0), 1);
+        let cut: Vec<_> = (0..5).map(|i| quad(i as f32 * 10.0 + 8.0, clip(i as f32 * 10.0))).collect();
+        assert_eq!(draws(&cut, size, 1.0), 1);
+    }
+
+    #[test]
+    fn meshes_are_cut_to_their_clip() {
+        let mut mesh = egui::Mesh::default();
+        let r = egui::Rect::from_min_max(egui::pos2(8.0, 2.0), egui::pos2(12.0, 6.0));
+        mesh.add_rect_with_uv(r, r, egui::Color32::RED);
+        let clip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(10.0, 10.0));
+        let cut = cut_mesh(&mesh, clip, egui::vec2(1.0, 0.0));
+        let used: Vec<_> = cut.indices.iter().map(|i| cut.vertices[*i as usize]).collect();
+        assert!(used.iter().all(|v| v.pos.x <= 9.0 && v.uv == v.pos));
+        let area: f32 = cut
+            .indices
+            .chunks_exact(3)
+            .map(|t| {
+                let [a, b, c] = [t[0], t[1], t[2]].map(|i| cut.vertices[i as usize].pos);
+                ((b - a).x * (c - a).y - (b - a).y * (c - a).x).abs() / 2.0
+            })
+            .sum();
+        assert!((area - 4.0).abs() < 1e-4);
+        assert!(cut_mesh(&mesh, clip, egui::vec2(5.0, 0.0)).indices.is_empty());
+        assert_eq!(cut_mesh(&mesh, clip.expand(5.0), egui::Vec2::ZERO).indices, mesh.indices);
+    }
+
+    #[test]
     fn the_card_gets_only_what_changed() {
         let mut data = EguiRenderTargetData::default();
         let (mut vertices, mut indices) = (Vec::new(), Vec::new());
         let mut pass = |jobs: &[EguiPaintJob], moved: &[(usize, Option<_>)], new: bool| {
             if new {
-                data.fill(&view(), jobs);
+                data.fill(UVec4::new(0, 0, 100, 100), MainEntity::from(Entity::PLACEHOLDER), jobs, false);
             }
             data.place(jobs, moved);
             let sent = send(&mut vertices, &data.vertex_data, &mut data.vertex_changes)
