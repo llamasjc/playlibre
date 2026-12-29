@@ -689,8 +689,8 @@ Scripts use a familiar scene-graph style: an `Instance` tree rooted at
   up stairs and ramps, and up ledges it can jump, and `path.Status` says
   `Enum.PathStatus.Success` or `NoPath`. `path:GetWaypoints()` lists points
   with a `Position` and an `Action` (`Enum.PathWaypointAction.Walk` or
-  `Jump`); walk a character through them with `Humanoid:MoveTo`. Other
-  characters aren't avoided. AgentRadius is half the agent's width.
+  `Jump`); walk a character through them with `Humanoid:MoveTo`. Paths go round
+  other characters where there's room. AgentRadius is half the agent's width.
 - **Finding parts in a space:** `workspace:GetPartBoundsInBox(cframe, size,
   params?)`, `GetPartBoundsInRadius(position, radius, params?)` and
   `GetPartsInPart(part, params?)` list the parts there (judged by their
