@@ -368,8 +368,7 @@
 
 - The ECS sync still lists the workspace's parts each frame, though it
   only copies the ones whose revision changed.
-- Characters treat cylinders that aren't wheels as boxes, and walk on
-  smooth terrain's slopes as 4-stud steps.
+- Characters walk on smooth terrain's slopes as 4-stud steps.
 - Water doesn't flow.
 - Unless the workspace streams, the host sends everyone the whole shared
   world, every step something changes. With `StreamingEnabled`, each

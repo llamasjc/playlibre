@@ -404,6 +404,9 @@ fn penetration(mover: &Body, obstacle: &Body, margin: f32) -> Option<(GVec3, f32
         }
         return Some(best);
     }
+    if let Collider::Cylinder { rotation, half } = obstacle.collider {
+        return round_penetration(mover, obstacle.pos, rotation, half, margin);
+    }
 
     let (a, b) = (mover.hull(), obstacle.hull());
     let mut axes: SmallVec<[GVec3; 24]> = a.normals.iter().chain(&b.normals).copied().collect();
@@ -430,6 +433,36 @@ fn penetration(mover: &Body, obstacle: &Body, margin: f32) -> Option<(GVec3, f32
         }
     }
     best
+}
+
+fn round_penetration(
+    mover: &Body,
+    centre: Vec3,
+    rotation: Mat3,
+    half: GVec3,
+    margin: f32,
+) -> Option<(GVec3, f32)> {
+    use rapier3d::glamx::{Quat as RQuat, Vec3 as RVec};
+    use rapier3d::parry::{math::Pose, query, shape};
+    let r = |v: GVec3| RVec::new(v.x, v.y, v.z);
+    let h = g(mover.half).max(GVec3::splat(1e-3));
+    let a = Pose::from_parts(r(g(mover.pos)), RQuat::IDENTITY);
+    let turn = Quat::from_mat3(&rotation) * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    let b = Pose::from_parts(r(g(centre)), RQuat::from_xyzw(turn.x, turn.y, turn.z, turn.w));
+    let radius = half.y.min(half.z).max(1e-3);
+    let found = query::contact(
+        &a,
+        &shape::Cuboid::new(r(h)),
+        &b,
+        &shape::Cylinder::new(half.x.max(1e-3), radius),
+        margin,
+    )
+    .ok()??;
+    let n = GVec3::new(found.normal2.x, found.normal2.y, found.normal2.z);
+    if !n.is_finite() || n.length_squared() < 0.5 {
+        return None;
+    }
+    Some((n, -found.dist))
 }
 
 /// Up to this many movers are compared with every box instead of put in cells.
@@ -3477,6 +3510,40 @@ mod tests {
         assert!(p.x > 0.0, "slid round the curve: {p:?}");
         let d = (p.x * p.x + p.z * p.z).sqrt();
         assert!(d > 4.0, "outside the pillar: {p:?}");
+    }
+
+    #[test]
+    fn cylinders_are_exactly_round() {
+        let id = InstanceTree::new().workspace();
+        let body = |pos: Vec3, half: Vec3, collider: Collider| Body {
+            id,
+            pos,
+            half,
+            anchored: true,
+            held: false,
+            can_collide: true,
+            collider,
+            climb: STEP_HEIGHT,
+            water: None,
+            sim: false,
+            asleep: false,
+            hip: 0.0,
+            slope: GENTLE,
+            walks: false,
+        };
+        let (half, collider) =
+            collider_for(Vec3::new(10.0, 8.0, 8.0), PartShape::Cylinder, Vec3::new(0.0, 0.0, 90.0));
+        let pillar = body(Vec3::ZERO, half, collider);
+        let a = std::f32::consts::PI / 16.0;
+        for (d, inside) in [(3.95, true), (4.05, false)] {
+            let p = Vec3::new(a.cos() * d, 0.0, a.sin() * d);
+            let speck = body(p, Vec3::new(0.01, 0.01, 0.01), Collider::Aabb);
+            let found = penetration(&speck, &pillar, 0.0).is_some_and(|(_, depth)| depth > 0.0);
+            assert_eq!(found, inside, "{d}");
+        }
+        let side = body(Vec3::new(-5.0, 0.0, 0.0), Vec3::new(1.5, 1.0, 1.5), Collider::Aabb);
+        let (n, depth) = penetration(&side, &pillar, 0.0).unwrap();
+        assert!(n.x < -0.99 && (depth - 0.5).abs() < 0.01, "{n} {depth}");
     }
 
     #[test]
