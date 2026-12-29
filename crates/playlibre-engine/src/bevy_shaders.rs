@@ -7,6 +7,33 @@ const SURFACE: &str = include_str!("surface.wesl");
 const SURFACE_PATH: &str = "bevy_pbr/render/pbr.wesl";
 const SURFACE_MARK: &str = "let out = deferred_output(in, pbr_input);";
 
+const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
+const PHONE_SURFACE: [(&str, &str); 4] = [
+    (
+        "let burley = (1.0 + f90 * pow5(1.0 - NdotL)) * (1.0 + f90 * pow5(1.0 - on.NdotV));",
+        "let burley = 1.0;",
+    ),
+    (
+        "let smith = NdotL * sqrt((on.NdotV - a2 * on.NdotV) * on.NdotV + a2)\n        \
+         + on.NdotV * sqrt((NdotL - a2 * NdotL) * NdotL + a2);",
+        "let smith = max(mix(2.0 * NdotL * on.NdotV, NdotL + on.NdotV, on.roughness), 1e-4);",
+    ),
+    (
+        "return shine(L, strength, on) * colour.rgb;",
+        "return on.diffuse * (saturate(dot(on.N, L)) * strength / PI) * colour.rgb;",
+    ),
+    ("relief = select(0.0, depth * fade, lum > 1e-3);", "relief = 0.0;"),
+];
+
+fn surface(phone: bool) -> String {
+    let text = SURFACE.to_string();
+    if !phone {
+        return text;
+    }
+    PHONE_SURFACE.iter().fold(text, |text, (from, to)| text.replace(from, to))
+}
+
 /// A shader known by a piece of its text, and what is replaced in it.
 struct Patch {
     mark: &'static str,
@@ -59,7 +86,7 @@ pub(crate) fn build(app: &mut App) {
         embedded.insert_asset(
             std::path::PathBuf::new(),
             std::path::Path::new(SURFACE_PATH),
-            SURFACE.as_bytes(),
+            surface(PHONE).into_bytes(),
         );
     }
     app.add_systems(Update, swap);
@@ -71,7 +98,7 @@ fn swap(mut added: MessageReader<AssetEvent<Shader>>, mut shaders: ResMut<Assets
         let Some(shader) = shaders.get(*id) else { continue };
         let (Source::Wesl(text) | Source::Wgsl(text)) = &shader.source else { continue };
         let new = if text.contains(SURFACE_MARK) {
-            Shader::from_wesl(SURFACE, shader.path.clone())
+            Shader::from_wesl(surface(PHONE), shader.path.clone())
         } else if let Some(patch) = PATCHES.iter().find(|p| text.contains(p.mark)) {
             let changed = patched(text, patch);
             if changed == **text {
@@ -95,6 +122,14 @@ mod tests {
     use playlibre_instance::InstanceTree;
 
     use crate::view::{EnginePlugin, EngineState, RenderPlugin};
+
+    #[test]
+    fn phones_swap_every_piece_once() {
+        for (from, to) in super::PHONE_SURFACE {
+            assert_eq!(super::SURFACE.matches(from).count(), 1, "{from}");
+            assert!(super::surface(true).contains(to));
+        }
+    }
 
     /// Bevy's shaders still hold the text that is replaced.
     #[test]

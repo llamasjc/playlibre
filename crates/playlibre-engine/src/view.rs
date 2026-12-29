@@ -2842,9 +2842,9 @@ impl GraphicsQuality {
         !self.phone || self.look() >= 8
     }
 
-    /// Whether clouds are drawn.
+    /// Whether clouds are drawn: on a phone or tablet from level 5.
     pub fn clouds(&self) -> bool {
-        !self.software
+        !self.software && (!self.phone || self.look() >= 5)
     }
 
     /// How many point and spot lights are drawn (the nearest ones).
