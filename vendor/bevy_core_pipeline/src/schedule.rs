@@ -153,7 +153,8 @@ pub fn camera_driver(
 
     let mut camera_windows = EntityHashSet::default();
 
-    let diagnostics_enabled = world.contains_resource::<DiagnosticsRecorder>();
+    let diagnostics_enabled = world.contains_resource::<DiagnosticsRecorder>()
+        && bevy_render::diagnostic::TIMING.load(core::sync::atomic::Ordering::Relaxed);
     let mut reached_root_camera = false;
     if diagnostics_enabled {
         let device = world.resource::<RenderDevice>().clone();

@@ -7332,6 +7332,7 @@ pub struct Stats {
     pub shown: bool,
     frames: u32,
     seconds: f32,
+    worst: f32,
     text: String,
     report: SpeedReport,
     /// Whether the game had its 3D view off (a loading screen) last frame.
@@ -7439,6 +7440,7 @@ impl Stats {
                 let _ = crate::profiler::take_split();
                 let _ = playlibre_engine::net::take_net_bytes();
                 self.frames = 0;
+                self.worst = 0.0;
                 self.seconds = 0.0;
             } else {
                 let text = self.write_report(session, about(), true);
@@ -7449,6 +7451,7 @@ impl Stats {
         let shown = playlibre_engine::between::take_shown();
         self.frames += shown.frames;
         self.seconds += dt;
+        self.worst = self.worst.max(shown.worst);
         let r = &mut self.report;
         r.frames += shown.frames;
         r.seconds += dt;
@@ -7474,8 +7477,9 @@ impl Stats {
         let ui_ms = (r.ui_seconds - self.ui_mark) * 1000.0 / frames;
         self.ui_mark = r.ui_seconds;
         self.text = format!(
-            "{fps:.0} FPS ({:.1} ms a frame)\ngame step {step:.1} ms: scripts {:.1}, events {:.1}, physics {:.1}, other {:.1}\ndrawing and the rest {:.1} ms, of it waiting for the screen {:.1}\nprocessor busy: main thread {:.1} ms, render thread {:.1} ms",
+            "{fps:.0} FPS ({:.1} ms a frame, slowest {:.0})\ngame step {step:.1} ms: scripts {:.1}, events {:.1}, physics {:.1}, other {:.1}\ndrawing and the rest {:.1} ms, of it waiting for the screen {:.1}\nprocessor busy: main thread {:.1} ms, render thread {:.1} ms",
             1000.0 / fps.max(0.01),
+            self.worst * 1000.0,
             per(t.scripts),
             per(t.change_events),
             per(t.physics),
@@ -7550,6 +7554,7 @@ impl Stats {
         }
         self.frames = 0;
         self.seconds = 0.0;
+        self.worst = 0.0;
         if self.report.seconds >= REPORT_EVERY && !self.loading {
             self.write_report(session, about(), false);
         }

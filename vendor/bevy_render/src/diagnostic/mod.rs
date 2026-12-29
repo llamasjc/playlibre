@@ -60,6 +60,8 @@ use crate::renderer::RenderDevice;
 /// # Supported platforms
 /// Timestamp queries and pipeline statistics are currently supported only on Vulkan and DX12.
 /// On other platforms (Metal, WebGPU, WebGL2) only CPU time will be recorded.
+pub static TIMING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
 #[derive(Default)]
 pub struct RenderDiagnosticsPlugin;
 

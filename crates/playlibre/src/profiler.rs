@@ -43,7 +43,7 @@ pub struct Pass {
 struct Began(Option<Instant>);
 
 pub fn add(app: &mut App) {
-    app.add_plugins(RenderDiagnosticsPlugin).add_systems(Last, (read_passes, count_drawn));
+    app.add_plugins(RenderDiagnosticsPlugin).add_systems(Last, (timing, read_passes, count_drawn).chain());
     for mut mark in [Schedule::new(FrameStart), Schedule::new(FrameEnd)] {
         // One tiny system each: waking another thread for it would cost more.
         mark.set_executor(SingleThreadedExecutor::new());
@@ -167,7 +167,20 @@ fn recent_average(times: impl Iterator<Item = (Instant, f64)>, newest: Instant) 
     (newest.saturating_duration_since(last?) <= GONE).then(|| sum / f64::from(count))
 }
 
+fn timing(editor: Option<NonSend<crate::Editor>>) {
+    let on = !crate::MOBILE || editor.is_some_and(|e| e.stats.shown) || crate::bench::plan().is_some();
+    if bevy::render::diagnostic::TIMING.swap(on, Ordering::Relaxed) && !on {
+        if let Ok(mut p) = PASSES.lock() {
+            p.clear();
+        }
+        BUSY[2].store(0, Ordering::Relaxed);
+    }
+}
+
 fn read_passes(store: Option<Res<DiagnosticsStore>>, mut frames: Local<u32>) {
+    if !bevy::render::diagnostic::TIMING.load(Ordering::Relaxed) {
+        return;
+    }
     *frames += 1;
     if !(*frames).is_multiple_of(30) {
         return;

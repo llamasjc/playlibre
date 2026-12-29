@@ -22,6 +22,7 @@ const FORMAT: u32 = 1;
 const EVERY: f64 = 1.0 / 30.0;
 const KEY_EVERY: f64 = 10.0;
 const KEY_EVERY_BIG: f64 = 30.0;
+const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 const BIG_KEY: usize = 2 * 1024 * 1024;
 pub const KEEP: f64 = 120.0;
 const MAX_FILE: usize = 512 * 1024 * 1024;
@@ -188,7 +189,7 @@ impl Recorder {
             frames: VecDeque::new(),
             last: f64::NEG_INFINITY,
             last_key: f64::NEG_INFINITY,
-            key_every: KEY_EVERY,
+            key_every: if PHONE { KEY_EVERY_BIG } else { KEY_EVERY },
             sized: false,
             welcome: Map::new(),
             me: None,
@@ -232,7 +233,7 @@ impl Recorder {
                 .filter(|f| f.kind == WORLD)
                 .map(|f| f.line.len())
                 .sum();
-            self.key_every = if size > BIG_KEY { KEY_EVERY_BIG } else { KEY_EVERY };
+            self.key_every = if size > BIG_KEY || PHONE { KEY_EVERY_BIG } else { KEY_EVERY };
         }
         // Later keyframes are written a little at a time, over half the
         // time to the next one: a big world all at once is a long frame.

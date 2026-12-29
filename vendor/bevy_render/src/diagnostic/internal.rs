@@ -231,6 +231,7 @@ struct FrameData {
     closed_spans: Vec<SpanRecord>,
     value_buffers: Vec<(Buffer, Cow<'static, str>, bool)>,
     is_mapped: Arc<AtomicBool>,
+    on: bool,
     callback: Option<Box<dyn FnOnce(RenderDiagnostics) + Send + Sync + 'static>>,
     #[cfg(feature = "tracing-tracy")]
     tracy_gpu_context: Option<tracy_client::GpuContext>,
@@ -321,6 +322,7 @@ impl FrameData {
             closed_spans: Vec::new(),
             value_buffers: Vec::new(),
             is_mapped: Arc::new(AtomicBool::new(false)),
+            on: true,
             callback: None,
             #[cfg(feature = "tracing-tracy")]
             tracy_gpu_context,
@@ -328,6 +330,7 @@ impl FrameData {
     }
 
     fn begin(&mut self) {
+        self.on = super::TIMING.load(Ordering::Relaxed);
         self.num_timestamps = 0;
         self.num_pipeline_statistics = 0;
         self.path_components.clear();
@@ -433,6 +436,9 @@ impl FrameData {
         name: Cow<'static, str>,
         is_f32: bool,
     ) {
+        if !self.on {
+            return;
+        }
         let dest_buffer = self.device.create_buffer(&BufferDescriptor {
             label: Some(&format!("render_diagnostic_{name}")),
             size: 4,
@@ -454,6 +460,9 @@ impl FrameData {
     }
 
     fn begin_time_span(&mut self, encoder: &mut impl WriteTimestamp, name: Cow<'static, str>) {
+        if !self.on {
+            return;
+        }
         let begin_instant = Instant::now();
         let begin_timestamp_index = self.write_timestamp(encoder, false);
 
@@ -463,6 +472,9 @@ impl FrameData {
     }
 
     fn end_time_span(&mut self, encoder: &mut impl WriteTimestamp) {
+        if !self.on {
+            return;
+        }
         let end_timestamp_index = self.write_timestamp(encoder, false);
 
         let span = self.close_span();
@@ -471,6 +483,9 @@ impl FrameData {
     }
 
     fn begin_pass<P: Pass>(&mut self, pass: &mut P, name: Cow<'static, str>) {
+        if !self.on {
+            return;
+        }
         let begin_instant = Instant::now();
 
         let begin_timestamp_index = self.write_timestamp(pass, true);
@@ -483,6 +498,9 @@ impl FrameData {
     }
 
     fn end_pass(&mut self, pass: &mut impl Pass) {
+        if !self.on {
+            return;
+        }
         let end_timestamp_index = self.write_timestamp(pass, true);
 
         let span = self.close_span();
@@ -496,6 +514,9 @@ impl FrameData {
     }
 
     fn resolve(&mut self, encoder: &mut CommandEncoder) {
+        if !self.on {
+            return;
+        }
         let Some(resolve_buffer) = &self.resolve_buffer else {
             return;
         };
@@ -537,6 +558,9 @@ impl FrameData {
     }
 
     fn finish(&mut self, callback: impl FnOnce(RenderDiagnostics) + Send + Sync + 'static) {
+        if !self.on {
+            return;
+        }
         let Some(read_buffer) = &self.read_buffer else {
             // we still have cpu timings, so let's use them
 
@@ -584,6 +608,9 @@ impl FrameData {
 
     // returns true if the frame is considered finished, false otherwise
     fn run_mapped_callback(&mut self, timestamp_period_ns: f32) -> bool {
+        if !self.on {
+            return true;
+        }
         let Some(read_buffer) = &self.read_buffer else {
             return true;
         };
