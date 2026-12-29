@@ -8,6 +8,9 @@
 //! (up to [`MAX_DROP`]). Several floors work: each cell's ground is found
 //! from the height of the cell it was reached from.
 //!
+//! Other characters aren't in the navmesh, since they move: each search
+//! keeps clear of where they are now when there's a way round them.
+//!
 //! Where each step lands is kept in a navmesh of tiles, one per area, for
 //! later searches. A tile is dropped when a part or terrain in it changes,
 //! and baked again when next walked over.
@@ -46,6 +49,8 @@ const STRAIGHT: u32 = 1000;
 const DIAGONAL: u32 = 1414;
 const CLIMB: u32 = 250;
 const JUMP: u32 = 2000;
+/// The extra cost of a cell beside another character.
+const CROWD: u32 = 10_000;
 const SAMPLE: f32 = 0.5;
 
 /// What is walking: how wide and tall it is, and how high it can get up.
@@ -241,6 +246,41 @@ type Landing = Option<(Node, bool)>;
 
 type TileKey = (i32, i32, i32);
 
+/// The other characters a search keeps clear of: their boxes, widened by
+/// the agent's radius and half a cell.
+struct Crowd {
+    boxes: Vec<(Vec3, Vec3)>,
+    height: f32,
+}
+
+impl Crowd {
+    /// `characters` but the ones at the start (the agent's own) and the
+    /// goal (whoever it's walking to).
+    fn new(characters: &[(Vec3, Vec3)], start: Vec3, goal: Vec3, agent: &Agent) -> Self {
+        let r = Vec3::new(agent.radius + 0.5 * CELL, 0.0, agent.radius + 0.5 * CELL);
+        let holds = |(lo, hi): (Vec3, Vec3), p: Vec3| {
+            p.x >= lo.x
+                && p.x <= hi.x
+                && p.z >= lo.z
+                && p.z <= hi.z
+                && p.y >= lo.y - agent.height
+                && p.y <= hi.y
+        };
+        let boxes = characters
+            .iter()
+            .map(|&(lo, hi)| (lo - r, hi + r))
+            .filter(|&b| !holds(b, start) && !holds(b, goal))
+            .collect();
+        Self { boxes, height: agent.height }
+    }
+
+    fn at(&self, x: f32, y: f32, z: f32) -> bool {
+        self.boxes.iter().any(|(lo, hi)| {
+            x > lo.x && x < hi.x && z > lo.z && z < hi.z && hi.y > y && lo.y < y + self.height
+        })
+    }
+}
+
 fn tile_of(cx: i32, cz: i32, y: f32) -> TileKey {
     (cx.div_euclid(TILE), cz.div_euclid(TILE), (y / BAND).floor() as i32)
 }
@@ -416,6 +456,7 @@ impl Mesh {
         self.tiles.retain(|_, tile| !overlaps((tile.lo, tile.hi), area));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search(
         &mut self,
         tree: &InstanceTree,
@@ -424,6 +465,7 @@ impl Mesh {
         goal: Vec3,
         agent: Agent,
         keep: &dyn Fn(InstanceId) -> bool,
+        characters: &[(Vec3, Vec3)],
     ) -> Option<Vec<Waypoint>> {
         if ![start.x, start.y, start.z, goal.x, goal.y, goal.z].iter().all(|v| v.abs() < FARTHEST) {
             return None;
@@ -449,6 +491,7 @@ impl Mesh {
             return None;
         }
 
+        let crowd = Crowd::new(characters, start, goal, &agent);
         let first: Node = (sx, sz, level(start_ground));
         let goal_level = level(goal_ground);
         let guess = |n: Node| {
@@ -513,7 +556,9 @@ impl Mesh {
                 let Some((next, jump)) = found else { continue };
                 let length = if diagonal { DIAGONAL } else { leap * STRAIGHT };
                 let climb = (next.2 - node.2).max(0) as u32 * CLIMB;
-                let total = here + length + climb + if jump { JUMP } else { 0 };
+                let crowded = crowd.at(middle(next.0), next.2 as f32 / 4.0, middle(next.1));
+                let total =
+                    here + length + climb + if jump { JUMP } else { 0 } + if crowded { CROWD } else { 0 };
                 if cost.get(&next).is_none_or(|c| total < *c) {
                     cost.insert(next, total);
                     came.insert(next, (node, jump));
@@ -546,10 +591,11 @@ impl Mesh {
                 corners.push(Waypoint { position: point(node), jump });
             }
         }
-        let corners = self.straighten(tree, near, &ground, &agent, keep, &corners);
+        let corners = self.straighten(tree, near, &ground, &agent, keep, &crowd, &corners);
         Some(self.spread(tree, near, &ground, &agent, keep, &corners))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn straighten(
         &mut self,
         tree: &InstanceTree,
@@ -557,6 +603,7 @@ impl Mesh {
         ground: &Ground,
         agent: &Agent,
         keep: &dyn Fn(InstanceId) -> bool,
+        crowd: &Crowd,
         corners: &[Waypoint],
     ) -> Vec<Waypoint> {
         let mut out = vec![corners[0]];
@@ -573,6 +620,7 @@ impl Mesh {
                             ground,
                             agent,
                             keep,
+                            crowd,
                             corners[from].position,
                             corners[j].position,
                         )
@@ -597,10 +645,12 @@ impl Mesh {
         ground: &Ground,
         agent: &Agent,
         keep: &dyn Fn(InstanceId) -> bool,
+        crowd: &Crowd,
         from: Vec3,
         to: Vec3,
     ) -> bool {
         let (dx, dz) = (to.x - from.x, to.z - from.z);
+        let through = crowd.at(from.x, from.y, from.z) || crowd.at(to.x, to.y, to.z);
         let samples = ((dx * dx + dz * dz).sqrt() / SAMPLE).ceil().max(1.0) as usize;
         let mut y = from.y;
         let mut last = tile_of(cell(from.x), cell(from.z), y);
@@ -612,7 +662,7 @@ impl Mesh {
             else {
                 return false;
             };
-            if !world.room(ground, x, floor, z, agent) {
+            if !world.room(ground, x, floor, z, agent) || (!through && crowd.at(x, floor, z)) {
                 return false;
             }
             y = floor;
@@ -702,7 +752,7 @@ pub fn find_path(
     agent: Agent,
     keep: impl Fn(InstanceId) -> bool,
 ) -> Option<Vec<Waypoint>> {
-    Mesh::default().search(tree, &|lo, hi| tree.parts_near_box(lo, hi), start, goal, agent, &keep)
+    Mesh::default().search(tree, &|lo, hi| tree.parts_near_box(lo, hi), start, goal, agent, &keep, &[])
 }
 
 fn agent_key(agent: &Agent) -> [u32; 4] {
@@ -768,7 +818,8 @@ impl std::fmt::Debug for NavMeshes {
 }
 
 impl NavMeshes {
-    /// [`find_path`] among everything but characters, on the navmesh.
+    /// [`find_path`] among everything but characters, on the navmesh,
+    /// keeping clear of characters where it can.
     pub(crate) fn find_path(
         &mut self,
         tree: &InstanceTree,
@@ -781,8 +832,35 @@ impl NavMeshes {
         if !self.meshes.contains_key(&agent_key(&agent)) && self.meshes.len() >= MOST_AGENTS {
             self.meshes.clear();
         }
+        let characters = self.crowd(tree);
         let mesh = self.meshes.entry(agent_key(&agent)).or_default();
-        mesh.search(tree, near, start, goal, agent, &|part| !in_character(tree, part))
+        mesh.search(tree, near, start, goal, agent, &|part| !in_character(tree, part), &characters)
+    }
+
+    /// Each character's box.
+    fn crowd(&self, tree: &InstanceTree) -> Vec<(Vec3, Vec3)> {
+        let mut boxes = Vec::new();
+        for (&humanoid, &model) in &self.characters {
+            if tree.is_destroyed(humanoid).unwrap_or(true)
+                || tree.parent(humanoid).ok().flatten() != Some(model)
+                || !tree.is_descendant_of(model, tree.workspace()).unwrap_or(false)
+            {
+                continue;
+            }
+            let parts = tree.descendants(model).unwrap_or_default();
+            let bounds = parts
+                .into_iter()
+                .filter(|&id| tree.class(id).is_ok_and(|c| c.is_a(ClassKind::Part)))
+                .filter_map(|id| Region::of_part(tree, id).map(Region::bounds))
+                .reduce(|a, b| {
+                    (
+                        Vec3::new(a.0.x.min(b.0.x), a.0.y.min(b.0.y), a.0.z.min(b.0.z)),
+                        Vec3::new(a.1.x.max(b.1.x), a.1.y.max(b.1.y), a.1.z.max(b.1.z)),
+                    )
+                });
+            boxes.extend(bounds);
+        }
+        boxes
     }
 
     /// How many tiles are baked, over every agent shape.
@@ -848,6 +926,20 @@ impl NavMeshes {
                 }
             }
             let moved_count = ids.len();
+            for &id in &ids {
+                if tree.class(id).is_ok_and(|c| c == ClassKind::Humanoid) {
+                    match tree.parent(id) {
+                        Ok(Some(model))
+                            if tree.is_descendant_of(model, tree.workspace()).unwrap_or(false) =>
+                        {
+                            self.characters.insert(id, model);
+                        }
+                        _ => {
+                            self.characters.remove(&id);
+                        }
+                    }
+                }
+            }
             for &id in touched {
                 if seen.insert(id) {
                     ids.push(id);
@@ -1130,7 +1222,7 @@ mod tests {
         let near = |lo, hi| tree.parts_near_box(lo, hi);
         let mut mesh = Mesh::default();
         let find = |mesh: &mut Mesh, from: Vec3, to: Vec3| {
-            mesh.search(&tree, &near, from, to, Agent::default(), &|_| true).unwrap()
+            mesh.search(&tree, &near, from, to, Agent::default(), &|_| true, &[]).unwrap()
         };
         let (from, to) = (Vec3::new(0.0, 2.0, 0.0), Vec3::new(20.0, 2.0, 0.0));
         let (old, new) = (Vec3::new(-40.0, 2.0, 40.0), Vec3::new(-36.0, 2.0, 40.0));
@@ -1146,18 +1238,53 @@ mod tests {
         assert_eq!(find(&mut mesh, from, to), first);
     }
 
-    #[test]
-    fn characters_are_not_in_the_navmesh() {
-        let mut tree = floor();
+    fn character(tree: &mut InstanceTree, pos: [f32; 3], size: [f32; 3]) -> InstanceId {
         let model = tree.create(ClassKind::Model, "Npc").unwrap();
         tree.set_parent(model, Some(tree.workspace())).unwrap();
-        let body = block(&mut tree, [10.0, 5.0, 0.0], [1.0, 10.0, 100.0]);
+        let body = block(tree, pos, size);
         tree.set_parent(body, Some(model)).unwrap();
         let humanoid = tree.create(ClassKind::Humanoid, "Humanoid").unwrap();
         tree.set_parent(humanoid, Some(model)).unwrap();
+        humanoid
+    }
+
+    #[test]
+    fn characters_are_not_in_the_navmesh() {
+        let mut tree = floor();
+        let humanoid = character(&mut tree, [10.0, 5.0, 0.0], [1.0, 10.0, 100.0]);
         let (from, to) = (Vec3::new(0.0, 2.0, 0.0), Vec3::new(20.0, 2.0, 0.0));
-        assert_eq!(tree.find_path(from, to, Agent::default()).unwrap().len(), 2);
+        let path = tree.find_path(from, to, Agent::default()).unwrap();
+        assert!(path.iter().all(|w| w.position.z.abs() < 5.0), "{path:?}");
         tree.destroy(humanoid).unwrap();
         assert!(tree.find_path(from, to, Agent::default()).is_none());
+    }
+
+    #[test]
+    fn goes_round_other_characters() {
+        let mut tree = floor();
+        let (from, to) = (Vec3::new(0.0, 2.0, 0.0), Vec3::new(20.0, 2.0, 0.0));
+        assert_eq!(tree.find_path(from, to, Agent::default()).unwrap().len(), 2);
+        let humanoid = character(&mut tree, [10.0, 2.5, 0.0], [2.0, 5.0, 1.0]);
+        let path = tree.find_path(from, to, Agent::default()).unwrap();
+        assert!(path.len() > 2, "{path:?}");
+        for pair in path.windows(2) {
+            let (a, b) = (pair[0].position, pair[1].position);
+            for i in 0..=20 {
+                let p = a + (b - a) * (i as f32 / 20.0);
+                assert!((p.x - 10.0).abs() >= 2.0 || p.z.abs() >= 1.5, "{path:?}");
+            }
+        }
+        let model = tree.parent(humanoid).unwrap().unwrap();
+        tree.destroy(model).unwrap();
+        assert_eq!(tree.find_path(from, to, Agent::default()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn walks_up_to_a_character_at_the_goal_and_away_from_its_own() {
+        let mut tree = floor();
+        character(&mut tree, [0.0, 2.5, 0.0], [2.0, 5.0, 1.0]);
+        character(&mut tree, [20.0, 2.5, 0.0], [2.0, 5.0, 1.0]);
+        let (from, to) = (Vec3::new(0.0, 2.0, 0.0), Vec3::new(20.0, 2.0, 0.0));
+        assert_eq!(tree.find_path(from, to, Agent::default()).unwrap().len(), 2);
     }
 }
