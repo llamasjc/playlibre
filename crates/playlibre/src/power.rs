@@ -7,9 +7,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 static SAVING: AtomicBool = AtomicBool::new(false);
+static HALF: AtomicBool = AtomicBool::new(false);
+static WARM: AtomicBool = AtomicBool::new(false);
 
 pub fn saving() -> bool {
-    SAVING.load(Ordering::Relaxed)
+    SAVING.load(Ordering::Relaxed) || HALF.load(Ordering::Relaxed)
+}
+
+pub fn set_half(half: bool) {
+    HALF.store(half, Ordering::Relaxed);
+}
+
+pub fn warm() -> bool {
+    WARM.load(Ordering::Relaxed)
+}
+
+pub fn still_warm(was: bool, status: i32, headroom: f32) -> bool {
+    let headroom = if headroom.is_nan() { 0.0 } else { headroom };
+    status >= 1 || headroom >= if was { 0.6 } else { 0.75 }
 }
 
 /// The shortest time a frame may take, if longer than the screen's own.
@@ -93,14 +108,26 @@ fn watch() {
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
-        let hot = sdk >= 29
-            && env
-                .call_method(&manager, "getCurrentThermalStatus", "()I", &[])
-                .and_then(|v| v.i())
-                .is_ok_and(|status| status >= THERMAL_MODERATE);
+        let status = if sdk >= 29 {
+            env.call_method(&manager, "getCurrentThermalStatus", "()I", &[]).and_then(|v| v.i()).unwrap_or(0)
+        } else {
+            0
+        };
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
+        let hot = status >= THERMAL_MODERATE;
+        let headroom = if sdk >= 30 {
+            env.call_method(&manager, "getThermalHeadroom", "(I)F", &[JValue::Int(10)])
+                .and_then(|v| v.f())
+                .unwrap_or(f32::NAN)
+        } else {
+            f32::NAN
+        };
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        WARM.store(still_warm(warm(), status, headroom), Ordering::Relaxed);
         let battery_mode = games.as_ref().is_some_and(|games| {
             env.call_method(games, "getGameMode", "()I", &[])
                 .and_then(|v| v.i())
@@ -117,6 +144,16 @@ fn watch() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_phones_cool_down_before_going_back() {
+        assert!(!still_warm(false, 0, f32::NAN));
+        assert!(still_warm(false, 1, 0.2));
+        assert!(still_warm(false, 0, 0.8));
+        assert!(!still_warm(false, 0, 0.7));
+        assert!(still_warm(true, 0, 0.7));
+        assert!(!still_warm(true, 0, 0.5));
+    }
 
     #[test]
     fn saving_halves_the_frame_rate() {

@@ -412,6 +412,16 @@ pub fn editor_ui(
             // Handed over now: Home returns before the end.
             asks.quality = quality.clone();
         }
+        if crate::MOBILE
+            && playlibre_engine::view::low_end_phone(
+                &info.name,
+                crate::debugging::memory().map_or(0, |(total, _)| (total * 1_073_741_824.0) as u64),
+            )
+            && let Some(q) = quality.as_mut()
+        {
+            q.low_end();
+            asks.quality = quality.clone();
+        }
         if format!("{:?}", info.device_type) == "Cpu" {
             if let Some(q) = quality.as_mut() {
                 q.software();

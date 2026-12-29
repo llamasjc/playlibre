@@ -63,7 +63,7 @@ pub fn device_line() -> String {
 }
 
 /// Total and available memory in GB, where the system says.
-fn memory() -> Option<(f64, f64)> {
+pub(crate) fn memory() -> Option<(f64, f64)> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let field = |name: &str| -> Option<f64> {
         let line = text.lines().find(|l| l.starts_with(name))?;

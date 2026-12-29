@@ -936,6 +936,11 @@ fn cap_frame_rate(
     mut last: Local<Option<bevy::platform::time::Instant>>,
     mut not_before: ResMut<bevy::winit::NotBefore>,
 ) {
+    if MOBILE {
+        let quality = quality.bypass_change_detection();
+        quality.set_warm(power::warm());
+        power::set_half(quality.half_rate());
+    }
     let saving = power::saving();
     playlibre_engine::view::FPS_CAP.store(if saving { 30 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
     playlibre_engine::view::SCREEN_PACED.store(vsync(), std::sync::atomic::Ordering::Relaxed);

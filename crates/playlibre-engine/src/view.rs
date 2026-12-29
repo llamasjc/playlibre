@@ -2284,9 +2284,14 @@ pub struct GraphicsQuality {
     phone: bool,
     /// Drawing on the processor, without a graphics driver.
     software: bool,
-    /// On a phone at level 1, the share of the pixels still drawn once
-    /// frames are slow even there.
-    squeeze: f32,
+    squeeze: usize,
+    squeeze_wait: f32,
+    since_squeeze: Option<f32>,
+    warm: bool,
+    low_end: bool,
+    half: Option<f32>,
+    half_retry: f32,
+    since_half: Option<f32>,
     /// Seconds left before frames count again.
     settle: f32,
     /// A slow graphics card: see [`GraphicsQuality::weak_card`].
@@ -2328,7 +2333,14 @@ impl GraphicsQuality {
             upscaled: false,
             phone: false,
             software: false,
-            squeeze: 1.0,
+            squeeze: 0,
+            squeeze_wait: Self::SQUEEZE_WAIT,
+            since_squeeze: None,
+            warm: false,
+            low_end: false,
+            half: None,
+            half_retry: Self::RETRY,
+            since_half: None,
             settle: Self::SETTLE,
             weak: false,
             busy: 0.0,
@@ -2409,15 +2421,39 @@ impl GraphicsQuality {
     const PHONE_START: u8 = 3;
     const PHONE_TOP: u8 = 6;
     const PHONE_LIGHTS: usize = 8;
-    /// The fewest pixels for each point a slow phone goes down to.
-    const SQUEEZE_FLOOR: f32 = 0.7;
+    const SQUEEZE: [f32; 4] = [1.0, 0.9, 0.8, 0.7];
+    const SQUEEZE_WAIT: f32 = 4.0;
+    const WARM_TOP: u8 = 4;
+    const LOW_END_TOP: u8 = 3;
+
+    pub fn low_end(&mut self) {
+        self.low_end = true;
+        if self.auto {
+            self.level = 1;
+            self.ceiling = self.ceiling.min(Self::LOW_END_TOP);
+            self.look = self.look.map(|_| 1);
+        }
+    }
+
+    pub fn set_warm(&mut self, warm: bool) {
+        self.warm = warm;
+    }
+
+    pub fn half_rate(&self) -> bool {
+        self.half.is_some()
+    }
+
+    fn squeeze_floor(&self) -> usize {
+        if self.warm { 1 } else { 0 }
+    }
 
     /// The highest level automatic climbs back to.
     fn top(&self) -> u8 {
         if self.software {
             1
         } else if self.phone {
-            Self::PHONE_TOP
+            let top = if self.low_end { Self::LOW_END_TOP } else { Self::PHONE_TOP };
+            if self.warm { top.min(Self::WARM_TOP) } else { top }
         } else {
             Self::MAX
         }
@@ -2432,10 +2468,14 @@ impl GraphicsQuality {
         let weak = self.weak;
         let busy = self.busy;
         let browser = self.browser;
+        let warm = self.warm;
+        let low_end = self.low_end;
         *self = Self::new(auto, level);
         self.phone = phone;
         self.browser = browser;
         self.software = software;
+        self.warm = warm;
+        self.low_end = low_end;
         if weak {
             self.weak_card();
         }
@@ -2444,7 +2484,7 @@ impl GraphicsQuality {
             self.ceiling = 1;
         }
         if phone && auto {
-            self.ceiling = Self::PHONE_TOP.max(self.level);
+            self.ceiling = self.top().max(self.level);
         }
         self.target = target;
         self.average = average;
@@ -2503,16 +2543,62 @@ impl GraphicsQuality {
             self.hold(Self::SETTLE);
             return true;
         }
-        if self.slow_for > 3.0 && self.phone && self.level == 1 && self.squeeze > Self::SQUEEZE_FLOOR {
-            self.squeeze = (self.squeeze - 0.15).max(Self::SQUEEZE_FLOOR);
-            self.slow_for = 0.0;
-            self.fast_for = 0.0;
-            return false;
-        }
-        if self.fast_for > 12.0 && self.phone && self.level == 1 && self.squeeze < 1.0 {
-            self.squeeze = (self.squeeze + 0.15).min(1.0);
-            self.fast_for = 0.0;
-            return false;
+        if self.phone {
+            if let Some(t) = &mut self.since_squeeze {
+                *t += dt;
+            }
+            if let Some(t) = &mut self.since_half {
+                *t += dt;
+            }
+            if let Some(t) = &mut self.half {
+                *t += dt;
+                if *t > self.half_retry {
+                    self.half = None;
+                    self.since_half = Some(0.0);
+                    self.hold(Self::SETTLE);
+                    return false;
+                }
+            }
+            if self.squeeze < self.squeeze_floor() {
+                self.squeeze = self.squeeze_floor();
+            }
+            if self.warm && self.level > Self::WARM_TOP {
+                self.drop_to(Self::WARM_TOP);
+                return true;
+            }
+            let last = Self::SQUEEZE.len() - 1;
+            if self.slow_for > 1.0 && self.squeeze < last {
+                self.squeeze += 1;
+                if self.since_squeeze.is_some_and(|t| t < 15.0) {
+                    self.squeeze_wait = (self.squeeze_wait * 2.0).min(Self::RETRY);
+                }
+                self.since_squeeze = None;
+                self.slow_for = 0.0;
+                self.fast_for = 0.0;
+                return false;
+            }
+            if self.slow_for > 3.0 && self.level == 1 && self.half.is_none() {
+                self.half_retry = match self.since_half {
+                    Some(t) if t < 30.0 => (self.half_retry * 2.0).min(Self::RETRY_MAX),
+                    _ => Self::RETRY,
+                };
+                self.half = Some(0.0);
+                self.hold(Self::SETTLE);
+                return false;
+            }
+            if self.half.is_some() {
+                return false;
+            }
+            if self.fast_for > self.squeeze_wait && self.squeeze > self.squeeze_floor() {
+                self.squeeze -= 1;
+                self.since_squeeze = Some(0.0);
+                self.fast_for = 0.0;
+                return false;
+            }
+            if self.since_squeeze.is_some_and(|t| t > 60.0) {
+                self.squeeze_wait = Self::SQUEEZE_WAIT;
+                self.since_squeeze = None;
+            }
         }
         if self.slow_for > wait && self.level > self.floor() {
             let step = self.step(goal);
@@ -2520,7 +2606,14 @@ impl GraphicsQuality {
                 self.retry = (self.retry * 2.0).min(Self::RETRY_MAX);
             }
             if self.phone {
+                let drawn = self.density();
                 self.level = self.level.saturating_sub(step).max(1);
+                let base = self.density_at(self.level);
+                self.squeeze = Self::SQUEEZE
+                    .iter()
+                    .position(|s| base * s <= drawn + 0.01)
+                    .unwrap_or(Self::SQUEEZE.len() - 1)
+                    .max(self.squeeze_floor());
                 // The costliest effects go with the first drop, not one by
                 // one after everything else.
                 if self.level <= Self::LOOK_PLAIN {
@@ -2538,7 +2631,11 @@ impl GraphicsQuality {
             self.hold(Self::SETTLE);
             return true;
         }
-        if self.fast_for > 8.0 && self.level < self.ceiling && self.busy < goal * Self::ROOM {
+        if self.fast_for > 8.0
+            && self.level < self.ceiling
+            && self.busy < goal * Self::ROOM
+            && (!self.phone || self.squeeze <= self.squeeze_floor())
+        {
             self.level += 1;
             // Fast after all: a slow card gets the look others start with.
             if self.weak && self.level == 6 {
@@ -2549,6 +2646,15 @@ impl GraphicsQuality {
             return true;
         }
         false
+    }
+
+    fn drop_to(&mut self, level: u8) {
+        self.level = level;
+        self.ceiling = self.ceiling.min(level);
+        self.look = self.look.map(|l| l.min(level));
+        self.since_drop = 0.0;
+        self.since_climb = None;
+        self.hold(Self::SETTLE);
     }
 
     /// The lowest level automatic drops to.
@@ -2806,18 +2912,26 @@ impl GraphicsQuality {
     /// On a phone or tablet, how many pixels the 3D view draws for each
     /// point of the screen (menus and text stay at the screen's own). A
     /// phone's screen packs in three or more; the 3D view looks much the
-    /// same at far fewer, and each one it skips is time saved. A phone at
-    /// level 1, when frames are still slow there, goes on down to 0.7.
+    /// same at far fewer, and each one it skips is time saved. A phone with
+    /// slow frames draws down to 0.7 of that before dropping a level.
     /// `None` on a computer outside a browser: the 3D view draws every pixel.
     pub fn render_density(&self) -> Option<f32> {
-        (self.phone || self.browser || WEB && !self.every_pixel()).then_some(match self.level {
-            1 if self.phone => self.squeeze,
+        (self.phone || self.browser || WEB && !self.every_pixel()).then(|| self.density())
+    }
+
+    fn density(&self) -> f32 {
+        let squeeze = if self.phone { Self::SQUEEZE[self.squeeze] } else { 1.0 };
+        self.density_at(self.level) * squeeze
+    }
+
+    fn density_at(&self, level: u8) -> f32 {
+        match level {
             1 | 2 => 1.0,
             3 | 4 => 1.25,
             5 | 6 => 1.5,
             7 | 8 => 2.0,
             _ => 3.0,
-        })
+        }
     }
 }
 
@@ -2833,6 +2947,23 @@ pub fn slow_card(name: &str, integrated: bool) -> bool {
         word == "GT"
             || word.strip_prefix("MX").is_some_and(|n| n.len() == 3 && n.bytes().all(|b| b.is_ascii_digit()))
     })
+}
+
+pub fn low_end_phone(name: &str, memory: u64) -> bool {
+    if memory > 0 && memory < 3_400_000_000 {
+        return true;
+    }
+    let number =
+        |rest: &str| rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().ok();
+    name.contains("PowerVR")
+        || name.contains("Mali-T")
+        || name.split("Mali-G").nth(1).and_then(number).is_some_and(|n| matches!(n, 31 | 51 | 52 | 57))
+        || name
+            .split("Adreno")
+            .nth(1)
+            .map(|r| r.trim_start_matches(|c: char| !c.is_ascii_digit()))
+            .and_then(number)
+            .is_some_and(|n| n < 615)
 }
 
 fn ambient_occlusion() -> bevy::pbr::ScreenSpaceAmbientOcclusion {
@@ -6763,11 +6894,105 @@ mod tests {
         }
         assert_eq!(q.level, 1);
         assert_eq!(q.render_density(), Some(0.7));
-        for _ in 0..6000 {
+        for _ in 0..40000 {
             q.frame(1.0 / 120.0);
         }
         assert!(q.level > 1);
         assert!(q.render_density().unwrap() >= 1.0);
+    }
+
+    #[test]
+    fn phones_draw_fewer_pixels_before_dropping_a_level() {
+        let mut q = GraphicsQuality::new(true, 5).phone();
+        q.set(true, 5);
+        q.hold(0.0);
+        q.settle = 0.0;
+        for _ in 0..(40 * 3) {
+            q.frame(1.0 / 40.0);
+        }
+        assert_eq!(q.level, 5);
+        assert!(q.render_density().unwrap() < 1.5);
+        for _ in 0..(40 * 4) {
+            q.frame(1.0 / 40.0);
+        }
+        assert!(q.level < 5);
+        for _ in 0..(60 * 30) {
+            q.frame(1.0 / 60.0);
+        }
+        assert_eq!(q.render_density(), Some(q.density_at(q.level)));
+    }
+
+    #[test]
+    fn warm_phones_step_down() {
+        let mut q = GraphicsQuality::new(true, 6).phone();
+        q.set(true, 6);
+        q.settle = 0.0;
+        q.set_warm(true);
+        assert!(q.frame(1.0 / 60.0));
+        assert_eq!(q.level, GraphicsQuality::WARM_TOP);
+        for _ in 0..(400 * 60) {
+            q.frame(1.0 / 60.0);
+        }
+        assert_eq!(q.level, GraphicsQuality::WARM_TOP);
+        assert_eq!(q.render_density(), Some(1.25 * 0.9));
+        q.set_warm(false);
+        for _ in 0..(400 * 60) {
+            q.frame(1.0 / 60.0);
+        }
+        assert_eq!(q.level, GraphicsQuality::PHONE_TOP);
+    }
+
+    #[test]
+    fn the_slowest_phones_pace_at_half_rate() {
+        let mut q = GraphicsQuality::new(true, 1).phone();
+        for _ in 0..(20 * 30) {
+            if q.half_rate() {
+                break;
+            }
+            q.frame(1.0 / 20.0);
+        }
+        assert!(q.half_rate());
+        for _ in 0..(30 * 29) {
+            q.frame(1.0 / 30.0);
+        }
+        assert!(q.half_rate());
+        for _ in 0..(30 * 5) {
+            q.frame(1.0 / 30.0);
+        }
+        assert!(!q.half_rate());
+        for _ in 0..(20 * 10) {
+            q.frame(1.0 / 20.0);
+        }
+        assert!(q.half_rate());
+        assert_eq!(q.half_retry, GraphicsQuality::RETRY * 2.0);
+        let mut fast = GraphicsQuality::new(true, 1).phone();
+        for _ in 0..(60 * 60) {
+            fast.frame(1.0 / 60.0);
+        }
+        assert!(!fast.half_rate());
+    }
+
+    #[test]
+    fn low_end_phones_start_lowest_and_stay_low() {
+        let mut q = GraphicsQuality::default().phone();
+        q.low_end();
+        assert_eq!(q.level, 1);
+        for _ in 0..(400 * 60) {
+            q.frame(1.0 / 60.0);
+        }
+        assert_eq!(q.level, GraphicsQuality::LOW_END_TOP);
+        q.set(true, 6);
+        assert_eq!(q.ceiling, 6);
+        let mut fixed = GraphicsQuality::new(false, 8).phone();
+        fixed.low_end();
+        assert_eq!(fixed.level, 8);
+        assert!(low_end_phone("Adreno (TM) 506", 0));
+        assert!(low_end_phone("Adreno (TM) 610", 6_000_000_000));
+        assert!(!low_end_phone("Adreno (TM) 740", 8_000_000_000));
+        assert!(low_end_phone("Mali-G52 MC2", 4_000_000_000));
+        assert!(!low_end_phone("Mali-G710 MC10", 8_000_000_000));
+        assert!(low_end_phone("PowerVR Rogue GE8320", 0));
+        assert!(low_end_phone("Mali-G78", 3_000_000_000));
     }
 
     #[test]
