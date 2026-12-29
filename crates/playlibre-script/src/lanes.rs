@@ -344,7 +344,13 @@ pub(crate) fn note_destroyed(main: &Lua, changes: &[Change]) {
 
 /// How many lanes may be away at once, leaving cores for the game and its drawing.
 fn most_away() -> usize {
-    if cfg!(target_arch = "wasm32") { 0 } else { crate::cores::fast_count().saturating_sub(2) }
+    if cfg!(target_arch = "wasm32") {
+        0
+    } else if cfg!(target_os = "android") {
+        crate::cores::all_count().saturating_sub(2)
+    } else {
+        crate::cores::fast_count().saturating_sub(2)
+    }
 }
 
 /// Picks out the message jobs known to be long, which the game doesn't wait

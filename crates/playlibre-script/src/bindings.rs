@@ -4582,10 +4582,6 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
         let host = host(lua);
         let tree = host.tree.borrow();
         drop(part_index(host, &tree));
-        let mut poses = host.server_poses.borrow_mut();
-        if !poses.is_empty() {
-            poses.retain(|id, _| tree.is_destroyed(*id) == Ok(false));
-        }
     }
     let now = {
         let host = host(lua);
@@ -4840,6 +4836,14 @@ fn forget_destroyed(lua: &Lua, changes: &[Change]) {
         return;
     }
     host(lua).destroyed_since.set(host(lua).destroyed_since.get() + dead.len());
+    {
+        let mut poses = host(lua).server_poses.borrow_mut();
+        if !poses.is_empty() {
+            for id in &dead {
+                poses.remove(id);
+            }
+        }
+    }
     let gone: Vec<Connection> = {
         let mut connections = host(lua).connections.borrow_mut();
         let mut gone = Vec::new();

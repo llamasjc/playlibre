@@ -400,7 +400,6 @@ fn worker(workers: &Workers, i: usize, ready: fn()) -> std::sync::mpsc::Sender<T
         std::thread::Builder::new()
             .name("parallel scripts".into())
             .spawn(move || {
-                crate::cores::busy();
                 ready();
                 while let Ok(task) = rx.recv() {
                     task();
@@ -416,7 +415,14 @@ fn worker(workers: &Workers, i: usize, ready: fn()) -> std::sync::mpsc::Sender<T
 /// `i` on its own. On a computer with few cores the threads that draw and
 /// step the game go first.
 pub(crate) fn run_loose(i: usize, task: Task) {
-    let ready = if cfg!(target_os = "android") { || () } else { crate::cores::stay_back };
+    let ready: fn() = if cfg!(target_os = "android") {
+        || ()
+    } else {
+        || {
+            crate::cores::busy();
+            crate::cores::stay_back();
+        }
+    };
     worker(&LOOSE_WORKERS, i, ready).send(task).expect("a thread for parallel scripts");
 }
 
@@ -432,7 +438,7 @@ pub(crate) fn run_all<T: Send, F: FnOnce() -> T + Send>(mut jobs: Vec<F>) -> Vec
         // SAFETY: every task reports back, even on a panic, and all are
         // waited for before returning.
         let task: Task = unsafe { std::mem::transmute(task) };
-        worker(&WORKERS, i, || ()).send(task).expect("a thread for parallel scripts");
+        worker(&WORKERS, i, crate::cores::busy).send(task).expect("a thread for parallel scripts");
     }
     let mine = std::panic::catch_unwind(std::panic::AssertUnwindSafe(last));
     let mut theirs: Vec<Option<std::thread::Result<T>>> = (0..n).map(|_| None).collect();
