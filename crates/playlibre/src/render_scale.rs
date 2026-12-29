@@ -26,6 +26,56 @@ pub struct RenderScale {
     picture: Option<Handle<Image>>,
     last_share: f32,
     covered: bool,
+    pub fit: Option<f32>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Fit {
+    pub scale: f32,
+    since: f32,
+    fast_for: f32,
+}
+
+impl Default for Fit {
+    fn default() -> Self {
+        Self { scale: 1.0, since: 0.0, fast_for: 0.0 }
+    }
+}
+
+#[allow(dead_code)]
+impl Fit {
+    pub const LOWEST: f32 = 0.5;
+    const STEP: f32 = 0.05;
+
+    pub fn frame(&mut self, dt: f32, draw: f32, ready: f32, goal: f32) -> bool {
+        self.since += dt;
+        let s = self.scale;
+        let up = (s + Self::STEP).min(1.0);
+        let room = draw * (up / s).powi(2) < goal * 0.75;
+        self.fast_for = if room { self.fast_for + dt } else { 0.0 };
+        if self.since < 0.5 {
+            return false;
+        }
+        if self.holding(draw, ready, goal) {
+            let to = round(s * (goal * 0.75 / draw).sqrt());
+            self.scale = to.min(s - Self::STEP).max(s - 0.2).max(Self::LOWEST);
+        } else if self.fast_for > 2.0 && s < 1.0 {
+            self.scale = round(up);
+        } else {
+            return false;
+        }
+        self.since = 0.0;
+        self.fast_for = 0.0;
+        true
+    }
+
+    pub fn holding(&self, draw: f32, ready: f32, goal: f32) -> bool {
+        draw > ready && draw > goal * 0.9 && self.scale > Self::LOWEST + 0.01
+    }
+}
+
+fn round(scale: f32) -> f32 {
+    (scale * 20.0).round() / 20.0
 }
 
 /// The share of the window's pixels the 3D view draws, for a window of
@@ -51,7 +101,8 @@ pub fn apply(
     let Ok(window) = window.single() else { return };
     let ppp = window.scale_factor();
     scale.pixels_per_point = ppp;
-    let share = quality.as_ref().map_or(1.0, |q| share(q.render_density(), ppp) * q.render_share());
+    let share = quality.as_ref().map_or(1.0, |q| share(q.render_density(), ppp) * q.render_share())
+        * scale.fit.unwrap_or(1.0);
     let size = UVec2::new(
         ((window.physical_width() as f32 * share).ceil() as u32).max(1),
         ((window.physical_height() as f32 * share).ceil() as u32).max(1),
@@ -150,6 +201,41 @@ mod tests {
         // Never more than the screen has, nor so few it looks smeared.
         assert_eq!(share(Some(2.0), 1.0), 1.0);
         assert_eq!(share(Some(0.5), 4.0), 0.2);
+    }
+
+    #[test]
+    fn fewer_pixels_while_the_card_is_slow() {
+        let goal = 1.0 / 60.0;
+        let mut fit = Fit::default();
+        let draw = |fit: &Fit, full: f32| full * fit.scale * fit.scale;
+        for _ in 0..600 {
+            let d = draw(&fit, 0.025);
+            fit.frame(goal, d, 0.005, goal);
+        }
+        assert!(fit.scale < 1.0 && fit.scale >= Fit::LOWEST);
+        assert!(draw(&fit, 0.025) < goal * 0.9);
+        let settled = fit.scale;
+        for _ in 0..600 {
+            let d = draw(&fit, 0.025);
+            fit.frame(goal, d, 0.005, goal);
+        }
+        assert_eq!(fit.scale, settled);
+        for _ in 0..3000 {
+            let d = draw(&fit, 0.008);
+            fit.frame(goal, d, 0.005, goal);
+        }
+        assert_eq!(fit.scale, 1.0);
+        let mut busy = Fit::default();
+        for _ in 0..600 {
+            busy.frame(goal, 0.02, 0.03, goal);
+        }
+        assert_eq!(busy.scale, 1.0);
+        let mut slow = Fit::default();
+        for _ in 0..600 {
+            slow.frame(goal, 0.2, 0.005, goal);
+        }
+        assert_eq!(slow.scale, Fit::LOWEST);
+        assert!(!slow.holding(0.2, 0.005, goal));
     }
 
     /// Taking over the size a tiling window manager gave the window comes with

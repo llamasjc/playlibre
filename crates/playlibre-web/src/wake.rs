@@ -30,6 +30,7 @@ const EARLY: f64 = 0.15;
 const ASK: i32 = 2;
 /// How much each frame moves the averages.
 const AVERAGE: f64 = 0.15;
+const CAP: f64 = 1000.0 / 60.0;
 
 /// How the frames handed to the graphics card are getting on. All times are
 /// in milliseconds.
@@ -87,6 +88,29 @@ thread_local! {
     static ASKING: Cell<bool> = const { Cell::new(false) };
     static DEVICE: RefCell<Option<RenderDevice>> = const { RefCell::new(None) };
     static STEPPED: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
+    static SEEN: Cell<(f64, f64)> = const { Cell::new((0.0, 1000.0 / 60.0)) };
+    static OPENED: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
+}
+
+pub fn timings() -> (f64, f64) {
+    let card = CARD.get();
+    (card.draw, card.ready)
+}
+
+pub fn screen() -> f64 {
+    SEEN.get().1
+}
+
+pub fn goal() -> f64 {
+    interval(screen())
+}
+
+fn interval(screen: f64) -> f64 {
+    screen * ((CAP - screen * 0.5) / screen).ceil().max(1.0)
+}
+
+fn early(since: f64, screen: f64) -> bool {
+    since < interval(screen) - screen * 0.5
 }
 
 pub fn idle(on: bool) {
@@ -196,16 +220,13 @@ fn step() {
 
 /// The least time between two pictures of the screen, or as long as the card
 /// takes for one: more of them can't be seen.
-#[cfg(target_feature = "atomics")]
 fn note_screen(at: f64) {
-    thread_local! {
-        static SEEN: Cell<(f64, f64)> = const { Cell::new((0.0, 1000.0 / 60.0)) };
-    }
     let (last, least) = SEEN.get();
     let since = at - last;
     let least = if since > 2.5 { (least * 1.000_1).min(since) } else { least };
     SEEN.set((at, least));
-    playlibre_engine::overlap::set_screen(least.max(CARD.get().draw) / 1000.0);
+    #[cfg(target_feature = "atomics")]
+    playlibre_engine::overlap::set_screen(interval(least).max(CARD.get().draw) / 1000.0);
 }
 
 fn frames() {
@@ -216,23 +237,37 @@ fn frames() {
             frame(now());
         }
     });
-    *next.borrow_mut() = Some(Closure::new(move |_at: f64| {
+    *next.borrow_mut() = Some(Closure::new(move |at: f64| {
         request(&again);
-        #[cfg(target_feature = "atomics")]
-        note_screen(_at);
+        note_screen(at);
         ask();
         let now = now();
         let since = now - STEPPED.get();
         let card = CARD.get();
-        if WAITING.get() && card.behind > 0 || IDLE.get() && since < IDLE_STEP {
+        if WAITING.get() && card.behind > 0
+            || IDLE.get() && since < IDLE_STEP
+            || early(at - OPENED.get(), screen())
+        {
             return;
         }
         WAITING.set(false);
-        match card.wait(now) {
-            Some(wait) if wait >= 1.0 => WAITING.set(later(&start, wait as i32)),
-            Some(_) => frame(now),
-            None if since >= LONGEST_WAIT => frame(now),
-            None => {}
+        let made = match card.wait(now) {
+            Some(wait) if wait >= 1.0 => {
+                WAITING.set(later(&start, wait as i32));
+                WAITING.get()
+            }
+            Some(_) => {
+                frame(now);
+                true
+            }
+            None if since >= LONGEST_WAIT => {
+                frame(now);
+                true
+            }
+            None => false,
+        };
+        if made {
+            OPENED.set(at);
         }
     }));
     request(&next);

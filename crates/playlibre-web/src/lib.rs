@@ -18,6 +18,7 @@ mod alloc;
 mod assets;
 #[path = "../../playlibre/src/emoji.rs"]
 mod emoji;
+mod fit;
 mod i18n;
 mod lock;
 mod play;
@@ -182,7 +183,7 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
         .insert_non_send(web)
         .add_plugins((EnginePlugin, RenderPlugin, wake::PacePlugin))
         .add_systems(Startup, setup_ui_camera)
-        .add_systems(Update, check_card)
+        .add_systems(Update, (check_card, fit::adapt))
         .add_systems(PreUpdate, play::trackpad.after(bevy::input::InputSystems))
         .add_systems(EguiPrimaryContextPass, (play::play_ui, draw_emoji, check_fonts).chain())
         .add_systems(EguiPrimaryContextPass, lock::watch.after(play::play_ui))

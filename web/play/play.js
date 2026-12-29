@@ -182,15 +182,32 @@ function rejoining() {
   }
 }
 
+function speed(kind) {
+  try {
+    return Number(localStorage.getItem(`playlibre.speed.${kind}`)) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function webglFaster() {
+  const gpu = speed('webgpu');
+  const gl = speed('webgl');
+  if (!gpu) return false;
+  return gl ? gl > gpu + 0.5 : gpu < 3;
+}
+
 let adapter;
 function webgpu() {
   adapter ||= (async () => {
     try {
       if (sessionStorage.getItem(NO_GPU)) return false;
     } catch {}
+    if (webgl2() && webglFaster()) return false;
     try {
       const found = await Promise.race([navigator.gpu?.requestAdapter(), sleep(3000)]);
       window.playlibreCard = found?.info?.vendor;
+      if (found && (found.info?.isFallbackAdapter || found.isFallbackAdapter) && webgl2()) return false;
       return !!found;
     } catch {
       return false;
