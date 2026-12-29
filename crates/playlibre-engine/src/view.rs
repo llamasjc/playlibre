@@ -5301,6 +5301,7 @@ fn hide_self_in_first_person(
 }
 
 const WEB: bool = cfg!(target_arch = "wasm32");
+const PUT_BACK: bool = !WEB && !cfg!(target_os = "macos");
 
 const COMPUTER_FPS: f32 = 500.0;
 const WEBGL: bool = bevy::pbr::MAX_CASCADES_PER_LIGHT == 1;
@@ -5341,7 +5342,7 @@ fn lock_cursor(
         }
         if !turning
             && let Some(at) = held_at.take()
-            && !WEB
+            && PUT_BACK
         {
             put_cursor(entity, &mut window, at);
         }
@@ -5354,14 +5355,14 @@ fn lock_cursor(
         let mode =
             if lock { bevy::window::CursorGrabMode::Locked } else { bevy::window::CursorGrabMode::None };
         let drawn = CURSOR_DRAWN.load(std::sync::atomic::Ordering::Relaxed);
-        let visible = !playing || (asked.shown && !first && !turning && !drawn);
+        let visible = !playing || (asked.shown && !first && !drawn);
         if cursor.grab_mode != mode {
             cursor.grab_mode = mode;
         }
         if cursor.visible != visible {
             cursor.visible = visible;
         }
-        if lock && !WEB {
+        if lock && PUT_BACK {
             let middle = Vec2::new(window.width(), window.height()) / 2.0;
             let keep = held_at.or(*locked_at).unwrap_or(middle);
             if window.cursor_position().is_some_and(|at| at.distance(keep) > 1.0) {
