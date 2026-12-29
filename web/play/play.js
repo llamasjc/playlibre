@@ -442,6 +442,20 @@ $('game').addEventListener('mousedown', (e) => {
   if (e.button === 1) e.preventDefault();
 });
 
+$('game').addEventListener('pointerdown', () => {
+  if (window.playlibreHold && !document.pointerLockElement) {
+    Promise.resolve($('game').requestPointerLock()).catch(() => {});
+  }
+});
+
+document.addEventListener('fullscreenchange', () => {
+  if (document.fullscreenElement) navigator.keyboard?.lock?.(['Escape']).catch(() => {});
+});
+
+addEventListener('beforeunload', (e) => {
+  if (joined && !leaving && !window.playlibreLeaving) e.preventDefault();
+});
+
 addEventListener('keydown', (e) => {
   if (e.key === 'F1' || (e.shiftKey && e.key === 'F11')) e.preventDefault();
 });

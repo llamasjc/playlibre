@@ -91,6 +91,7 @@ pub struct Web {
     pub(crate) lines: VecDeque<(String, String, f64)>,
     pub(crate) draft: String,
     pub(crate) chat_open: bool,
+    pub(crate) hint_at: Option<f64>,
     pub(crate) focus_chat: bool,
     pub(crate) paused: bool,
     pub(crate) tab: MenuTab,
@@ -816,7 +817,10 @@ fn chat(ui: &mut egui::Ui, web: &mut Web, session: &mut playlibre_engine::PlaySe
                 .take(if open { SHOWN_OPEN } else { SHOWN_CLOSED })
                 .map(|(who, text, _)| (who.clone(), text.clone()))
                 .collect();
-            let hint = level == ChatLevel::Guest && web.lines.is_empty();
+            let hint = level == ChatLevel::Guest
+                && web.lines.is_empty()
+                && !web.loading.covering()
+                && now - *web.hint_at.get_or_insert(now) < CHAT_FADE;
             if !open && recent.is_empty() && !hint {
                 return;
             }
@@ -1161,6 +1165,7 @@ fn player_list(ui: &mut egui::Ui, tree: &InstanceTree, me: Option<InstanceId>) {
 /// Back to the game's page on the site.
 fn leave() {
     let Some(window) = web_sys::window() else { return };
+    let _ = js_sys::Reflect::set(&window, &"playlibreLeaving".into(), &true.into());
     let back = window
         .document()
         .and_then(|d| d.get_element_by_id("back"))
@@ -1171,6 +1176,9 @@ fn leave() {
 
 /// The game is over or the connection went: say so, with a way back in.
 fn ended(ctx: &egui::Context, why: &str) {
+    if let Some(window) = web_sys::window() {
+        let _ = js_sys::Reflect::set(&window, &"playlibreLeaving".into(), &true.into());
+    }
     egui::CentralPanel::no_frame().show(&mut root_ui(ctx), |ui| {
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(170));
