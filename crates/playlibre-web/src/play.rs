@@ -173,6 +173,7 @@ pub fn play_ui(
     captions: Res<playlibre_engine::sounds::Captions>,
     wheel: Res<bevy::input::mouse::AccumulatedMouseScroll>,
     motion: Res<bevy::input::mouse::AccumulatedMouseMotion>,
+    turning: Res<playlibre_engine::view::Turning>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
     web.frames += 1;
@@ -556,6 +557,13 @@ pub fn play_ui(
     let cursor_drawn = !web.paused
         && over_view
         && pointer.zip(session.mouse_icon()).is_some_and(|(at, icon)| gui::draw_cursor(&ctx, &icon, at));
+    if turning.0
+        && !cursor_drawn
+        && session.mouse_behavior().shown
+        && let Some(at) = pointer
+    {
+        draw_arrow(&ctx, at);
+    }
     playlibre_engine::view::CURSOR_DRAWN.store(cursor_drawn, std::sync::atomic::Ordering::Relaxed);
     let on_hotbar = hotbar_hit.iter().copied().find(|(_, r)| pointer.is_some_and(|p| r.contains(p)));
 
@@ -710,6 +718,26 @@ fn pick(tree: &InstanceTree, ray: Ray3d) -> Option<InstanceId> {
 }
 
 /// The whole page, to lay the screens out in.
+fn draw_arrow(ctx: &egui::Context, at: egui::Pos2) {
+    let place =
+        |points: &[(f32, f32)]| points.iter().map(|&(x, y)| at + egui::vec2(x, y)).collect::<Vec<_>>();
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("game-cursor")));
+    let none = egui::Stroke::NONE;
+    painter.add(egui::Shape::convex_polygon(
+        place(&[(0.0, 0.0), (0.0, 17.0), (12.0, 12.0)]),
+        Color32::WHITE,
+        none,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        place(&[(3.0, 12.0), (7.0, 20.0), (10.0, 19.0), (7.0, 11.0)]),
+        Color32::WHITE,
+        none,
+    ));
+    let outline =
+        place(&[(0.0, 0.0), (0.0, 17.0), (4.0, 13.0), (7.0, 20.0), (10.0, 19.0), (7.0, 12.0), (12.0, 12.0)]);
+    painter.add(egui::Shape::closed_line(outline, egui::Stroke::new(1.0, Color32::BLACK)));
+}
+
 fn root_ui(ctx: &egui::Context) -> egui::Ui {
     egui::Ui::new(
         ctx.clone(),
