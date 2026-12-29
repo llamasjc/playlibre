@@ -129,10 +129,10 @@ pub fn busy_tids() -> Vec<i32> {
 }
 
 /// Lets the threads that draw and step the game go before this one.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 pub fn stay_back() {
-    // SAFETY: on Linux and Android this only changes the calling thread.
+    // SAFETY: on Linux this only changes the calling thread.
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 10);
     }
@@ -153,7 +153,7 @@ pub fn stay_back() {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn stay_back() {}
 
 /// Lets waits end on the millisecond.
