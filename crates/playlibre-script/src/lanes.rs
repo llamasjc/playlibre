@@ -229,9 +229,11 @@ pub(crate) fn actor_of(tree: &InstanceTree, id: InstanceId) -> Option<InstanceId
     None
 }
 
+pub(crate) type Vms = smallvec::SmallVec<[Lua; 4]>;
+
 /// The lanes of the game whose main VM is `main`, main VM first.
 /// Waits for lanes that are away.
-pub(crate) fn all_vms(main: &Lua) -> Vec<Lua> {
+pub(crate) fn all_vms(main: &Lua) -> Vms {
     bring_back(main, |_| true);
     vms_here(main)
 }
@@ -242,7 +244,7 @@ pub(crate) fn count(main: &Lua) -> usize {
 }
 
 /// [`all_vms`] without the lanes that are away.
-pub(crate) fn vms_here(main: &Lua) -> Vec<Lua> {
+pub(crate) fn vms_here(main: &Lua) -> Vms {
     let pool = host(main).lanes.pool.borrow();
     let lanes = pool.iter().filter_map(|slot| match slot {
         Slot::Here(lua) => Some(lua.clone()),
@@ -730,7 +732,7 @@ fn readings(main: &Lua) -> crate::parallel::Readings {
 fn run_phase(main: &Lua) {
     let host = host(main);
     let mut work = Vec::new();
-    for lua in vms_here(main).split_off(1) {
+    for lua in vms_here(main).into_iter().skip(1) {
         let lanes = &crate::bindings::host(&lua).lanes;
         if !lanes.parallel.borrow().is_empty() {
             let usual = lanes.usual.get();

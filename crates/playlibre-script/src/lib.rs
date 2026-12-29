@@ -509,7 +509,7 @@ impl ScriptRuntime {
     }
 
     /// The main VM and every Actor lane's (see [`lanes`]).
-    fn vms(&self) -> Vec<Lua> {
+    fn vms(&self) -> lanes::Vms {
         lanes::all_vms(&self.lua)
     }
 
@@ -524,7 +524,7 @@ impl ScriptRuntime {
         Self::each_of(lanes::vms_here(&self.lua), f)
     }
 
-    fn each_of(vms: Vec<Lua>, f: impl Fn(&Lua) -> Vec<ScriptError>) -> Vec<ScriptError> {
+    fn each_of(vms: lanes::Vms, f: impl Fn(&Lua) -> Vec<ScriptError>) -> Vec<ScriptError> {
         vms.iter()
             .flat_map(|lua| {
                 let mut errors = f(lua);
