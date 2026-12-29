@@ -370,6 +370,15 @@ impl Run {
         }
     }
 
+    /// A bit for each whose ball is smaller than `least`.
+    fn smaller(&self, least: f32) -> u64 {
+        if least <= 0.0 {
+            return 0;
+        }
+        let count = self.shown.count_ones() as usize;
+        bits_of(&self.radius[..count], |r| *r < least)
+    }
+
     /// Tests them all against the planes of a view.
     fn test(&self, planes: &[Vec4]) -> Found {
         let mut least = f32::INFINITY;
@@ -1118,11 +1127,12 @@ fn look_from_the_sun(
     mut seen: ResMut<Seen>,
     mut suns: Query<Sun, Without<SpotLight>>,
     mut things: ParamSet<(Query<Caster, Casting>, Query<&mut ViewVisibility, Without<NoCpuCulling>>)>,
-    ranges: Option<Res<VisibleEntityRanges>>,
+    (ranges, quality): (Option<Res<VisibleEntityRanges>>, Option<Res<crate::view::GraphicsQuality>>),
     mut scratch: Local<Scratch>,
     mut casters: Option<ResMut<Casters>>,
     mut fresh: Local<Vec<Entity>>,
 ) {
+    let speck = quality.map_or(0.0, |q| q.smallest_caster());
     let seen = &mut *seen;
     let scratch = &mut *scratch;
     fresh.clear();
@@ -1162,6 +1172,11 @@ fn look_from_the_sun(
                 })
             };
             let axes: Vec<(Vec3, Vec3)> = (0..count).map(axes).collect();
+            let least: Vec<f32> = (0..count)
+                .map(|n| {
+                    turns.and_then(|t| t.cascades.get(view)?.get(n)).map_or(0.0, |c| c.texel_size * speck)
+                })
+                .collect();
             if lists.len() != pieces {
                 changed = true;
                 lists.clear();
@@ -1227,10 +1242,11 @@ fn look_from_the_sun(
                     scratch.unsure.clear();
                     match table.filter(|_| on != 0).and_then(|t| t.runs.get(r)) {
                         Some(balls) => {
-                            for planes in &scratch.planes {
+                            for (planes, least) in scratch.planes.iter().zip(&least) {
                                 let found = balls.test(planes);
-                                scratch.sure.push(spread(found.sure, on));
-                                scratch.unsure.push(spread(found.unsure, on));
+                                let small = spread(balls.smaller(*least), on);
+                                scratch.sure.push(spread(found.sure, on) & !small);
+                                scratch.unsure.push(spread(found.unsure, on) & !small);
                             }
                         }
                         None if uncut => {
@@ -1366,6 +1382,20 @@ mod tests {
 
     #[derive(Resource, Default)]
     struct News(Vec<Entity>);
+
+    #[test]
+    fn specks_are_found_by_their_size() {
+        let mut run = Run::default();
+        let places: Vec<GlobalTransform> =
+            (0..3).map(|n| GlobalTransform::from_xyz(n as f32, 0.0, 0.0)).collect();
+        let boxes = [0.1, 2.0, 0.2].map(|h| Aabb { center: Vec3A::ZERO, half_extents: Vec3A::splat(h) });
+        run.shown = 0b101;
+        run.measure(0, u64::MAX, &places, Some(&boxes));
+        assert_eq!(run.smaller(0.0), 0);
+        assert_eq!(run.smaller(0.3), 0b01);
+        assert_eq!(run.smaller(0.5), 0b11);
+        assert_eq!(spread(run.smaller(0.3), run.shown), 0b001);
+    }
 
     /// A world with this file's systems, and one with Bevy's.
     fn apps() -> [App; 2] {

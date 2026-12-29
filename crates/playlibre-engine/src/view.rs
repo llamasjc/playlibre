@@ -2750,11 +2750,18 @@ impl GraphicsQuality {
             return far.min(if self.look() >= 6 { 300.0 } else { 200.0 });
         }
         match (self.phone, self.look()) {
-            (true, 0..=7) => far.min(160.0),
+            (true, 0..=5) => far.min(120.0),
+            (true, 6 | 7) => far.min(160.0),
+            (true, 8 | 9) => far.min(300.0),
             (false, 0..=6) => far.min(250.0),
             (false, 7) => far.min(600.0),
             _ => far,
         }
+    }
+
+    /// Casters smaller than this many texels of a shadow map are left out of it.
+    pub fn smallest_caster(&self) -> f32 {
+        if self.phone && self.look() < 8 { 2.0 } else { 0.0 }
     }
 
     pub fn light_shadows(&self) -> usize {
@@ -7353,6 +7360,9 @@ mod tests {
             (Filter::Temporal, Filter::Hardware2x2)
         );
         assert!(phone.shadow_distance() < computer.shadow_distance());
+        assert!(phone.smallest_caster() > 0.0 && computer.smallest_caster() == 0.0);
+        let shadows = |l| GraphicsQuality::new(false, l).phone().shadow_distance();
+        assert!(shadows(5) < shadows(7) && shadows(7) < shadows(9) && shadows(9) < shadows(10));
         assert!(phone.small_part_reach() < 1.0 && computer.small_part_reach() == 1.0);
         assert!(phone.far_model() < computer.far_model());
         assert!(phone.sky_reflections() && !GraphicsQuality::new(false, 4).phone().sky_reflections());
@@ -7361,6 +7371,7 @@ mod tests {
         let top = GraphicsQuality::new(false, 10).phone();
         assert_eq!(top.shadow_filter(), Filter::Gaussian);
         assert_eq!(top.shadow_distance(), GraphicsQuality::new(false, 10).shadow_distance());
+        assert_eq!(top.smallest_caster(), 0.0);
         assert_eq!((top.small_part_reach(), top.far_model()), (1.0, FAR_MODEL));
     }
 
