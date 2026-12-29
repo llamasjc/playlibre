@@ -1568,16 +1568,16 @@ impl FromWorld for GpuPreprocessingSupport {
         let device = world.resource::<RenderDevice>();
 
         // Filter Android drivers that are incompatible with GPU preprocessing:
-        // - We filter out Adreno 730 and earlier GPUs (except 720, as it's newer
-        //   than 730).
+        // - We limit Adreno 730 and earlier GPUs (except 720, as it's newer
+        //   than 730) to preprocessing only (no culling).
         // - We filter out Mali GPUs with driver versions lower than 48.
         // - We limit Pixel 10 GPUs (all versions for now) to preprocessing only (no culling)
         fn is_non_supported_android_device(adapter_info: &RenderAdapterInfo) -> bool {
-            crate::get_adreno_model(adapter_info).is_some_and(|model| model != 720 && model <= 730)
-                || crate::get_mali_driver_version(adapter_info).is_some_and(|version| version < 48)
+            crate::get_mali_driver_version(adapter_info).is_some_and(|version| version < 48)
         }
         fn is_preprocessing_only_android_device(adapter_info: &RenderAdapterInfo) -> bool {
             crate::get_pixel10_driver_version(adapter_info).is_some()
+                || crate::get_adreno_model(adapter_info).is_some_and(|model| model != 720 && model <= 730)
         }
 
         let culling_feature_support = device
