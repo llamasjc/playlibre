@@ -2712,11 +2712,12 @@ impl GraphicsQuality {
     /// look at the shadow map for each pixel instead of nine below level
     /// 8: shadow edges are a little harder, and the 3D view much cheaper.
     /// A computer takes four below level 7 (our bevy_pbr draws those for
-    /// `Temporal`).
+    /// `Temporal`), and one in a browser.
     pub fn shadow_filter(&self) -> bevy::light::ShadowFilteringMethod {
         use bevy::light::ShadowFilteringMethod as Filter;
         match (self.phone, self.look()) {
             (true, 0..=7) => Filter::Hardware2x2,
+            (false, 0..=6) if WEB => Filter::Hardware2x2,
             (false, 0..=6) => Filter::Temporal,
             _ => Filter::Gaussian,
         }

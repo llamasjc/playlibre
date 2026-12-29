@@ -105,6 +105,20 @@ impl Material for SkyMaterial {
         DOME_BIAS
     }
 
+    fn specialize(
+        _: &bevy::pbr::MaterialPipeline,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        _: &bevy::mesh::MeshVertexBufferLayoutRef,
+        _: bevy::pbr::MaterialPipelineKey<Self>,
+    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        if let Some(target) =
+            descriptor.fragment.as_mut().and_then(|f| f.targets.first_mut()).and_then(Option::as_mut)
+        {
+            target.blend = None;
+        }
+        Ok(())
+    }
+
     fn enable_prepass() -> bool {
         false
     }
