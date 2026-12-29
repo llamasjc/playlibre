@@ -303,7 +303,7 @@ pub(crate) fn draw_skins(
     >,
     mut joints: JointQuery,
     mut drawn: DrawnQuery,
-    cameras: Query<&GlobalTransform, With<crate::view::CameraRig>>,
+    cameras: Query<&GlobalTransform, (With<crate::view::CameraRig>, Without<SkinJoint>)>,
     quality: Option<Res<crate::view::GraphicsQuality>>,
 ) {
     let _timed = crate::view::TimedSync::dressing();
