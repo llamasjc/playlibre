@@ -532,17 +532,16 @@ fn extract(mut commands: Commands, looks: Extract<Res<HighlightLooks>>) {
 
 fn extract_pieces(
     looks: Extract<Res<HighlightLooks>>,
-    pieces: Extract<Query<(&GlobalTransform, &Mesh3d, &HighlightPiece, &ViewVisibility)>>,
+    pieces: Extract<Query<MaskSource>>,
     mut kept: ResMut<MaskPieces>,
 ) {
     kept.0.clear();
     if looks.shown {
-        kept.0.extend(
-            pieces
-                .iter()
-                .filter(|(.., seen)| seen.get())
-                .map(|(at, mesh, piece, _)| (at.to_matrix(), mesh.id(), piece.slot, piece.occluded)),
-        );
+        kept.0.extend(pieces.iter().filter(|(_, _, _, seen, _)| seen.get()).map(
+            |(at, mesh, piece, _, aabb)| {
+                (at.to_matrix(), mesh.id(), piece.slot, piece.occluded, aabb.copied())
+            },
+        ));
     }
 }
 
@@ -644,7 +643,17 @@ struct MaskPiece {
 }
 
 #[derive(Resource, Default)]
-struct MaskPieces(Vec<(Mat4, AssetId<Mesh>, u32, bool)>);
+struct MaskPieces(Vec<KeptPiece>);
+
+type KeptPiece = (Mat4, AssetId<Mesh>, u32, bool, Option<Aabb>);
+
+type MaskSource = (
+    &'static GlobalTransform,
+    &'static Mesh3d,
+    &'static HighlightPiece,
+    &'static ViewVisibility,
+    Option<&'static Aabb>,
+);
 
 #[derive(Resource, Default)]
 struct MaskUniform(DynamicUniformBuffer<MaskPiece>);
@@ -935,7 +944,7 @@ fn prepare_pieces(
     if !looks.shown {
         return;
     }
-    pieces.0.sort_by_key(|&(_, mesh, slot, _)| (slot, mesh));
+    pieces.0.sort_by_key(|&(_, mesh, slot, ..)| (slot, mesh));
     uniform.0.clear();
     let mut lists = Vec::new();
     // Most pieces share a few meshes, and finding a pipeline is slow.
@@ -947,8 +956,24 @@ fn prepare_pieces(
                 .clip_from_world
                 .unwrap_or_else(|| view.clip_from_view * view.world_from_view.to_matrix().inverse());
         let mut draws = Vec::with_capacity(pieces.0.len());
-        for &(world_from_local, mesh_id, slot, occluded) in &pieces.0 {
+        for &(world_from_local, mesh_id, slot, occluded, aabb) in &pieces.0 {
             let Some(mesh) = meshes.get(mesh_id) else { continue };
+            let packed = mesh
+                .layout
+                .0
+                .get_attribute_compression()
+                .contains(bevy::mesh::MeshAttributeCompressionFlags::COMPRESS_POSITION);
+            let world_from_local = match aabb.filter(|_| packed) {
+                Some(aabb) => {
+                    world_from_local
+                        * Mat4::from_scale_rotation_translation(
+                            aabb.half_extents.into(),
+                            Quat::IDENTITY,
+                            aabb.center.into(),
+                        )
+                }
+                None => world_from_local,
+            };
             let topology = mesh.primitive_topology();
             let key = MaskKey {
                 topology,

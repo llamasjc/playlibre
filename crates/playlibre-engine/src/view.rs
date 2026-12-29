@@ -1569,7 +1569,8 @@ impl PartMeshes {
 /// there are few enough corners. Texture positions stay full size when
 /// they span so far that a step would show (a wobbling texture), and with
 /// WebGL 2, where each mesh with packed ones needs a bind group of its own.
-/// Places stay full size: packed ones weren't drawn at all.
+/// On a phone (see [`SMALL_PLACES`]) places are 16-bit fractions of the
+/// mesh's bounds too: 8 bytes a corner instead of 12.
 pub(crate) fn pack_mesh(mesh: &mut Mesh) {
     use bevy::mesh::{AttributeQuantization, VertexAttributeValues};
     let uv_span = match mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
@@ -1588,8 +1589,16 @@ pub(crate) fn pack_mesh(mesh: &mut Mesh) {
     if mesh.attribute(Mesh::ATTRIBUTE_COLOR).is_some() {
         let _ = mesh.quantize_colors(AttributeQuantization::Unorm16);
     }
+    if SMALL_PLACES.load(std::sync::atomic::Ordering::Relaxed) && !WEBGL {
+        let _ = mesh.compress_positions();
+    }
     mesh.compress_indices();
 }
+
+/// Whether [`pack_mesh`] packs places too: on phones and tablets, whose
+/// graphics chips read every byte of a corner from slow shared memory.
+pub static SMALL_PLACES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(cfg!(any(target_os = "android", target_os = "ios")));
 
 /// Whether the game's GUI covers the whole 3D view with something solid
 /// (a loading screen): then the view isn't drawn at all, and the frames it
