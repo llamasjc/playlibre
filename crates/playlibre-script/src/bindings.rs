@@ -5184,9 +5184,6 @@ pub(crate) fn close(lua: &Lua) -> Vec<ScriptError> {
         Ok(Value::Table(t)) => t.sequence_values::<Function>().filter_map(Result::ok).collect(),
         _ => Vec::new(),
     };
-    if funcs.is_empty() {
-        return Vec::new();
-    }
     for f in funcs {
         if let Err(err) = spawn(lua, f, MultiValue::new(), CLOSING, None) {
             host(lua)
@@ -5196,11 +5193,23 @@ pub(crate) fn close(lua: &Lua) -> Vec<ScriptError> {
         }
     }
     let mut errors = take_errors(lua);
+    // Saves started by leaving players, or that wait a moment first, get
+    // to finish: run on until saved data has stayed the same a while.
+    let mut data = host(lua).data.borrow().clone();
+    let mut still = 0;
     for _ in 0..300 {
-        if !host(lua).waiting.borrow().iter().any(|w| &*w.script == CLOSING) {
+        let closing = host(lua).waiting.borrow().iter().any(|w| &*w.script == CLOSING);
+        if !closing && (still >= 20 || host(lua).waiting.borrow().is_empty()) {
             break;
         }
         errors.extend(step(lua, 0.1));
+        let now = host(lua).data.borrow().clone();
+        if now == data {
+            still += 1;
+        } else {
+            data = now;
+            still = 0;
+        }
     }
     errors
 }

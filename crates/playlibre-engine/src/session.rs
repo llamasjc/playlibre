@@ -738,7 +738,7 @@ impl PlaySession {
             avatar.seating.stand(&mut tree, c);
             let _ = tree.destroy(c.model);
         }
-        let _ = tree.destroy(player);
+        let _ = tree.set_parent(player, None);
     }
 
     /// Kills the local player's character, as the reference platform's Reset Character does.
