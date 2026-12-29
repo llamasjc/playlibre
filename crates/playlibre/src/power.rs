@@ -43,6 +43,14 @@ pub fn frame_time(saving: bool, millihertz: u32, scrolling: bool) -> Option<Dura
     }
 }
 
+pub fn next_start(last: i64, frame: i64, beat: i64, period: i64) -> i64 {
+    if period <= 0 {
+        return last + frame;
+    }
+    let target = last + ((frame + period / 2) / period).max(1) * period;
+    beat + (target - beat + period / 2).div_euclid(period) * period
+}
+
 pub fn frame_nanos(saving: bool, millihertz: u32) -> i64 {
     let screen = 1_000_000_000_000 / i64::from(millihertz.max(1));
     frame_time(saving, millihertz, false).map_or(screen, |t| screen.max(t.as_nanos() as i64))
@@ -166,6 +174,26 @@ mod tests {
         assert_eq!(frame_nanos(false, 60_000), 16_666_666);
         assert_eq!(frame_nanos(false, 120_000), 15_166_000);
         assert_eq!(frame_nanos(true, 120_000), 33_000_000);
+    }
+
+    #[test]
+    fn frames_land_on_the_screen() {
+        let p = 16_666_667;
+        assert_eq!(next_start(0, 33_000_000, 0, p), 2 * p);
+        assert_eq!(next_start(1_000_000, 33_000_000, 0, p), 2 * p);
+        assert_eq!(next_start(9_000_000, 33_000_000, 0, p), 3 * p);
+        assert_eq!(next_start(2 * p, 33_000_000, 5 * p + 300, p), 4 * p + 300);
+        let fast = 8_333_333;
+        assert_eq!(next_start(0, 15_166_000, 0, fast), 2 * fast);
+        assert_eq!(next_start(0, 33_000_000, 0, fast), 4 * fast);
+        assert_eq!(next_start(0, 33_000_000, -3 * 11_111_111, 11_111_111), 3 * 11_111_111);
+        let mut at = 0;
+        for _ in 0..200 {
+            let next = next_start(at, 33_000_000, 0, p);
+            assert_eq!(next - at, 2 * p);
+            at = next;
+        }
+        assert_eq!(next_start(5, 33_000_000, 0, 0), 33_000_005);
     }
 
     #[test]

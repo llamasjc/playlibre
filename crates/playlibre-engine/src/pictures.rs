@@ -28,7 +28,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 #[cfg(feature = "view")]
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "view")]
@@ -864,7 +864,7 @@ fn view_pixels(
     mut height: u32,
     sampler: ImageSampler,
     data_picture: bool,
-    pack: bool,
+    pack: u8,
     max: u32,
 ) -> Option<Image> {
     if level.len() != (width * height * 4) as usize || width == 0 || height == 0 {
@@ -874,19 +874,20 @@ fn view_pixels(
     while width.max(height) > max.min(MAX_SIDE) {
         (level, width, height) = shrink(&level, width, height);
     }
-    let pack = pack && !data_picture && width >= 4 && height >= 4;
-    if pack && !(width.is_multiple_of(4) && height.is_multiple_of(4)) {
-        (level, width, height) = to_blocks(&level, width, height);
+    let block = if pack == ASTC { ASTC_BLOCK } else { 4 };
+    let pack = if data_picture || width < block || height < block { PLAIN } else { pack };
+    if pack != PLAIN && !(width.is_multiple_of(block) && height.is_multiple_of(block)) {
+        (level, width, height) = to_blocks(&level, width, height, block);
     }
     let solid = level.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
     let mut data = Vec::new();
     let mut levels = 0;
     let (mut w, mut h) = (width, height);
     loop {
-        if pack {
-            data.extend(crate::etc::encode(&level, w, h, !solid));
-        } else {
-            data.extend_from_slice(&level);
+        match pack {
+            ETC2 => data.extend(crate::etc::encode(&level, w, h, !solid)),
+            ASTC => data.extend(astc_encode(&level, w, h, !solid)?),
+            _ => data.extend_from_slice(&level),
         }
         levels += 1;
         if w == 1 && h == 1 {
@@ -895,10 +896,11 @@ fn view_pixels(
         (level, w, h) = shrink(&level, w, h);
     }
     let format = match (pack, solid, data_picture) {
-        (true, true, _) => TextureFormat::Etc2Rgb8UnormSrgb,
-        (true, false, _) => TextureFormat::Etc2Rgba8UnormSrgb,
-        (false, _, true) => TextureFormat::Rgba8Unorm,
-        (false, _, false) => TextureFormat::Rgba8UnormSrgb,
+        (ASTC, _, _) => ASTC_FORMAT,
+        (ETC2, true, _) => TextureFormat::Etc2Rgb8UnormSrgb,
+        (ETC2, false, _) => TextureFormat::Etc2Rgba8UnormSrgb,
+        (_, _, true) => TextureFormat::Rgba8Unorm,
+        (_, _, false) => TextureFormat::Rgba8UnormSrgb,
     };
     Some(view_image(data, width, height, format, levels, sampler))
 }
@@ -925,11 +927,12 @@ fn view_image(
 }
 
 #[cfg(feature = "view")]
-const FORMATS: [TextureFormat; 4] = [
+const FORMATS: [TextureFormat; 5] = [
     TextureFormat::Rgba8UnormSrgb,
     TextureFormat::Rgba8Unorm,
     TextureFormat::Etc2Rgb8UnormSrgb,
     TextureFormat::Etc2Rgba8UnormSrgb,
+    ASTC_FORMAT,
 ];
 
 #[cfg(feature = "view")]
@@ -942,7 +945,7 @@ pub(crate) async fn view_picture(
     #[cfg(target_arch = "wasm32")]
     {
         let mut w = crate::offload::Writer::default();
-        w.u8(u8::from(PACK.load(Ordering::Relaxed)));
+        w.u8(PACK.load(Ordering::Relaxed));
         w.u32(side);
         w.bytes(&bytes);
         if let Some(out) = crate::offload::call(crate::offload::PICTURE, w.0).await {
@@ -953,13 +956,8 @@ pub(crate) async fn view_picture(
 }
 
 #[cfg(feature = "view")]
-fn view_picture_now(
-    bytes: &[u8],
-    sampler: ImageSampler,
-    side: u32,
-    pack: bool,
-) -> Option<(Image, u32, bool)> {
-    let kept = if pack { packed_name(bytes, side) } else { None };
+fn view_picture_now(bytes: &[u8], sampler: ImageSampler, side: u32, pack: u8) -> Option<(Image, u32, bool)> {
+    let kept = if pack != PLAIN { packed_name(bytes, side, pack) } else { None };
     if let Some(name) = &kept
         && let Some(done) = read_packed(name).and_then(|out| picture_done(out, sampler.clone()))
     {
@@ -994,12 +992,12 @@ pub fn set_packed_dir(dir: PathBuf) {
 }
 
 #[cfg(feature = "view")]
-fn packed_name(bytes: &[u8], side: u32) -> Option<String> {
+fn packed_name(bytes: &[u8], side: u32, pack: u8) -> Option<String> {
     use blake2::{Blake2s256, Digest};
     PACKED.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?;
     let hash = Blake2s256::digest(bytes);
     let hex: String = hash[..16].iter().map(|b| format!("{b:02x}")).collect();
-    Some(format!("{hex}-{}-1", side.max(1)))
+    Some(format!("{hex}-{}-{pack}", side.max(1)))
 }
 
 #[cfg(feature = "view")]
@@ -1045,7 +1043,7 @@ fn trim_packed(dir: &Path, most: u64) {
 pub(crate) fn picture_work(job: &[u8]) -> Vec<u8> {
     let mut r = crate::offload::Reader(job);
     let (Some(pack), Some(side), Some(bytes)) = (r.u8(), r.u32(), r.bytes()) else { return vec![0] };
-    let Some((image, full, solid)) = view_picture_now(bytes, ImageSampler::Default, side, pack != 0) else {
+    let Some((image, full, solid)) = view_picture_now(bytes, ImageSampler::Default, side, pack) else {
         return vec![0];
     };
     picture_bytes(&image, full, solid)
@@ -1083,12 +1081,66 @@ fn picture_done(mut out: Vec<u8>, sampler: ImageSampler) -> Option<(Image, u32, 
 }
 
 #[cfg(feature = "view")]
-static PACK: AtomicBool = AtomicBool::new(false);
+static PACK: AtomicU8 = AtomicU8::new(PLAIN);
+
+#[cfg(feature = "view")]
+const PLAIN: u8 = 0;
+#[cfg(feature = "view")]
+const ETC2: u8 = 1;
+#[cfg(feature = "view")]
+const ASTC: u8 = 2;
+
+#[cfg(feature = "view")]
+const ASTC_BLOCK: u32 = 6;
+
+#[cfg(feature = "view")]
+const ASTC_FORMAT: TextureFormat = TextureFormat::Astc {
+    block: bevy::render::render_resource::AstcBlock::B6x6,
+    channel: bevy::render::render_resource::AstcChannel::UnormSrgb,
+};
+
+#[cfg(feature = "view")]
+const HAS_ASTC: bool = cfg!(all(target_arch = "aarch64", any(target_os = "android", target_os = "ios")));
+
+#[cfg(all(
+    feature = "view",
+    any(
+        all(target_arch = "aarch64", any(target_os = "android", target_os = "ios")),
+        all(test, target_arch = "x86_64")
+    )
+))]
+fn astc_encode(pixels: &[u8], width: u32, height: u32, alpha: bool) -> Option<Vec<u8>> {
+    crate::astc::encode(pixels, width, height, alpha)
+}
+
+#[cfg(all(
+    feature = "view",
+    not(any(
+        all(target_arch = "aarch64", any(target_os = "android", target_os = "ios")),
+        all(test, target_arch = "x86_64")
+    ))
+))]
+fn astc_encode(_: &[u8], _: u32, _: u32, _: bool) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(feature = "view")]
+fn pick_pack(phone: bool, astc: bool, formats: CompressedImageFormats) -> u8 {
+    if !phone {
+        PLAIN
+    } else if astc && formats.contains(CompressedImageFormats::ASTC_LDR) {
+        ASTC
+    } else if formats.contains(CompressedImageFormats::ETC2) {
+        ETC2
+    } else {
+        PLAIN
+    }
+}
 
 #[cfg(feature = "view")]
 pub fn use_gpu_formats(formats: CompressedImageFormats) {
     let phone = cfg!(any(target_os = "android", target_os = "ios"));
-    PACK.store(phone && formats.contains(CompressedImageFormats::ETC2), Ordering::Relaxed);
+    PACK.store(pick_pack(phone, HAS_ASTC, formats), Ordering::Relaxed);
 }
 
 #[cfg(feature = "view")]
@@ -1097,8 +1149,8 @@ pub fn note_gpu_formats(support: Option<bevy::prelude::Res<bevy::image::Compress
 }
 
 #[cfg(feature = "view")]
-fn to_blocks(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
-    let (w, h) = (width / 4 * 4, height / 4 * 4);
+fn to_blocks(pixels: &[u8], width: u32, height: u32, block: u32) -> (Vec<u8>, u32, u32) {
+    let (w, h) = (width / block * block, height / block * block);
     let mut out = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
         let sy = ((y as f32 + 0.5) * height as f32 / h as f32 - 0.5).max(0.0);
@@ -1348,7 +1400,7 @@ mod tests {
         job.bytes(&bytes);
         let (image, full, solid) = picture_done(picture_work(&job.0), ImageSampler::linear()).unwrap();
         let (here, here_full, here_solid) =
-            view_picture_now(&bytes, ImageSampler::linear(), 128, false).unwrap();
+            view_picture_now(&bytes, ImageSampler::linear(), 128, PLAIN).unwrap();
         assert_eq!(
             (image.width(), image.height(), full, solid),
             (here.width(), here.height(), here_full, here_solid)
@@ -1364,7 +1416,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         set_packed_dir(dir.clone());
         let bytes = bytes_for(&format!("{BUILT_IN}baize")).unwrap();
-        let (first, full, solid) = view_picture_now(&bytes, ImageSampler::linear(), 256, true).unwrap();
+        let (first, full, solid) = view_picture_now(&bytes, ImageSampler::linear(), 256, ETC2).unwrap();
         let kept = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -1372,12 +1424,12 @@ mod tests {
             .count();
         assert_eq!(kept, 1);
         let (again, again_full, again_solid) =
-            view_picture_now(&bytes, ImageSampler::linear(), 256, true).unwrap();
+            view_picture_now(&bytes, ImageSampler::linear(), 256, ETC2).unwrap();
         assert_eq!((full, solid), (again_full, again_solid));
         assert_eq!(first.texture_descriptor, again.texture_descriptor);
         assert_eq!(first.data, again.data);
         trim_packed(&dir, 0);
-        assert!(read_packed(&packed_name(&bytes, 256).unwrap()).is_none());
+        assert!(read_packed(&packed_name(&bytes, 256, ETC2).unwrap()).is_none());
         *PACKED.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1395,18 +1447,24 @@ mod tests {
     #[test]
     fn only_phones_pack_pictures() {
         use_gpu_formats(CompressedImageFormats::NONE);
-        assert!(!PACK.load(Ordering::Relaxed));
+        assert_eq!(PACK.load(Ordering::Relaxed), PLAIN);
+        let both = CompressedImageFormats::ETC2 | CompressedImageFormats::ASTC_LDR;
+        assert_eq!(pick_pack(false, true, both), PLAIN);
+        assert_eq!(pick_pack(true, true, both), ASTC);
+        assert_eq!(pick_pack(true, false, both), ETC2);
+        assert_eq!(pick_pack(true, true, CompressedImageFormats::ETC2), ETC2);
+        assert_eq!(pick_pack(true, true, CompressedImageFormats::NONE), PLAIN);
         if cfg!(any(target_os = "android", target_os = "ios")) {
             return;
         }
-        use_gpu_formats(CompressedImageFormats::ETC2);
-        assert!(!PACK.load(Ordering::Relaxed));
+        use_gpu_formats(both);
+        assert_eq!(PACK.load(Ordering::Relaxed), PLAIN);
     }
 
     #[test]
     fn packed_levels_are_whole_blocks() {
         let pixels = vec![200u8; 162 * 252 * 4];
-        let image = view_pixels(pixels, 162, 252, ImageSampler::linear(), false, true, MAX_SIDE).unwrap();
+        let image = view_pixels(pixels, 162, 252, ImageSampler::linear(), false, ETC2, MAX_SIDE).unwrap();
         assert_eq!(image.texture_descriptor.format, TextureFormat::Etc2Rgba8UnormSrgb);
         assert_eq!((image.width(), image.height()), (160, 252));
         assert_eq!(image.texture_descriptor.mip_level_count, 8);
@@ -1414,10 +1472,37 @@ mod tests {
             (0..8).map(|l| (160u32 >> l).max(1).div_ceil(4) * (252u32 >> l).max(1).div_ceil(4)).sum();
         assert_eq!(image.data.as_ref().map(Vec::len), Some(blocks as usize * 16));
         let solid = [[90u8, 120, 30, 255]; 64].concat();
-        let image = view_pixels(solid.clone(), 8, 8, ImageSampler::linear(), false, true, MAX_SIDE).unwrap();
+        let image = view_pixels(solid.clone(), 8, 8, ImageSampler::linear(), false, ETC2, MAX_SIDE).unwrap();
         assert_eq!(image.texture_descriptor.format, TextureFormat::Etc2Rgb8UnormSrgb);
-        let bumps = view_pixels(solid, 8, 8, ImageSampler::linear(), true, true, MAX_SIDE).unwrap();
+        let bumps = view_pixels(solid, 8, 8, ImageSampler::linear(), true, ETC2, MAX_SIDE).unwrap();
         assert_eq!(bumps.texture_descriptor.format, TextureFormat::Rgba8Unorm);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn astc_levels_are_whole_blocks() {
+        let pixels = vec![200u8; 130 * 128 * 4];
+        let image = view_pixels(pixels, 130, 128, ImageSampler::linear(), false, ASTC, MAX_SIDE).unwrap();
+        assert_eq!(image.texture_descriptor.format, ASTC_FORMAT);
+        assert_eq!((image.width(), image.height()), (126, 126));
+        assert_eq!(image.texture_descriptor.mip_level_count, 7);
+        let blocks: u32 = (0..7).map(|l| (126u32 >> l).max(1).div_ceil(6).pow(2)).sum();
+        assert_eq!(image.data.as_ref().map(Vec::len), Some(blocks as usize * 16));
+        let small = vec![200u8; 4 * 4 * 4];
+        let image = view_pixels(small, 4, 4, ImageSampler::linear(), false, ASTC, MAX_SIDE).unwrap();
+        assert_eq!(image.texture_descriptor.format, TextureFormat::Rgba8UnormSrgb);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn astc_pictures_come_back_whole() {
+        let bytes = bytes_for(&format!("{BUILT_IN}baize")).unwrap();
+        let (image, full, solid) = view_picture_now(&bytes, ImageSampler::linear(), 256, ASTC).unwrap();
+        let (back, back_full, back_solid) =
+            picture_done(picture_bytes(&image, full, solid), ImageSampler::linear()).unwrap();
+        assert_eq!(back.texture_descriptor.format, ASTC_FORMAT);
+        assert_eq!((back.width(), back_full, back_solid), (252, full, solid));
+        assert_eq!(back.data, image.data);
     }
 
     #[test]

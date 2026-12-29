@@ -55,6 +55,12 @@ smallvec = "1"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rapier3d = { workspace = true, features = ["parallel"] }
 
+[target.'cfg(all(target_arch = "aarch64", any(target_os = "android", target_os = "ios")))'.dependencies]
+ctt-astcenc = "0.7"
+
+[target.'cfg(target_arch = "x86_64")'.dev-dependencies]
+ctt-astcenc = "0.7"
+
 [dev-dependencies]
 texture2ddecoder = "0.1"
 binrw = "0.15"

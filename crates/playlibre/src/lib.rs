@@ -174,6 +174,8 @@ mod viewport;
 mod viewport_frame;
 #[cfg(feature = "app")]
 mod voice;
+#[cfg(all(feature = "app", target_os = "android"))]
+mod vsync;
 mod web_requests;
 #[cfg(feature = "app")]
 mod wine;
@@ -860,6 +862,8 @@ fn open(args: Vec<String>) {
     app.add_systems(Upkeep, pace_menus);
     #[cfg(target_os = "android")]
     power::start();
+    #[cfg(target_os = "android")]
+    vsync::start();
     app.add_plugins(shader_cache::ShaderCachePlugin);
     if MOBILE {
         app.insert_resource(bevy::winit::WinitSettings {
@@ -957,8 +961,30 @@ fn cap_frame_rate(
     let scrolling = fling::MOVING.load(std::sync::atomic::Ordering::Relaxed);
     let frame = if MOBILE { power::frame_time(saving, hz, scrolling) } else { None };
     let now = bevy::platform::time::Instant::now();
-    not_before.0 = frame.zip(*last).map(|(frame, at)| at + frame).filter(|at| *at > now);
+    not_before.0 = frame.zip(*last).map(|(frame, at)| next_frame(at, frame, hz)).filter(|at| *at > now);
     *last = Some(not_before.0.unwrap_or(now));
+}
+
+#[cfg(feature = "app")]
+fn next_frame(
+    at: bevy::platform::time::Instant,
+    frame: std::time::Duration,
+    hz: u32,
+) -> bevy::platform::time::Instant {
+    #[cfg(target_os = "android")]
+    if let Some(beat) = vsync::beat()
+        && hz > 0
+    {
+        let since = |t: bevy::platform::time::Instant| {
+            if t >= beat { (t - beat).as_nanos() as i64 } else { -((beat - t).as_nanos() as i64) }
+        };
+        let period = 1_000_000_000_000 / i64::from(hz);
+        let next = power::next_start(since(at), frame.as_nanos() as i64, 0, period);
+        let gap = std::time::Duration::from_nanos(next.unsigned_abs());
+        return if next >= 0 { beat + gap } else { beat - gap };
+    }
+    let _ = hz;
+    at + frame
 }
 
 #[cfg(feature = "app")]

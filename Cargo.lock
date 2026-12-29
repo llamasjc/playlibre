@@ -3199,6 +3199,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctt-astcenc"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8411a77c93f85191f606f9fad3af3f36ba4702f690d8d222571f274fc8af59c6"
+dependencies = [
+ "bitflags 2.13.2",
+ "cc",
+ "paste",
+]
+
+[[package]]
 name = "ctutils"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7398,6 +7409,7 @@ dependencies = [
  "bytemuck",
  "chacha20poly1305",
  "cpal",
+ "ctt-astcenc",
  "data-encoding",
  "flate2",
  "getrandom 0.3.4",

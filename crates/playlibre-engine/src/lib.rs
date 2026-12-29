@@ -12,6 +12,14 @@ mod along;
 pub mod animate;
 #[cfg(feature = "view")]
 pub mod aside;
+#[cfg(all(
+    feature = "view",
+    any(
+        all(target_arch = "aarch64", any(target_os = "android", target_os = "ios")),
+        all(test, target_arch = "x86_64")
+    )
+))]
+mod astc;
 #[cfg(feature = "view")]
 pub mod audio;
 mod beat;
