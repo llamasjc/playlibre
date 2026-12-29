@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bevy::camera::primitives::Aabb;
 use bevy::image::ImageSampler;
@@ -20,9 +21,15 @@ pub struct PictureStream {
     since: f32,
 }
 
+pub type Make = Arc<dyn Fn(u32) -> Option<(Image, u32)> + Send + Sync>;
+
+enum Source {
+    Named(String, ImageSampler),
+    Made(Make),
+}
+
 struct Streamed {
-    name: String,
-    sampler: ImageSampler,
+    source: Source,
     full: u32,
     side: u32,
     bytes: u64,
@@ -48,13 +55,20 @@ impl Default for PictureStream {
 
 impl PictureStream {
     pub fn add(&mut self, id: AssetId<Image>, name: &str, sampler: ImageSampler, image: &Image, full: u32) {
+        self.keep(id, Source::Named(name.to_owned(), sampler), image, full);
+    }
+
+    pub fn add_made(&mut self, id: AssetId<Image>, make: Make, image: &Image, full: u32) {
+        self.keep(id, Source::Made(make), image, full);
+    }
+
+    fn keep(&mut self, id: AssetId<Image>, source: Source, image: &Image, full: u32) {
         let side = image.width().max(image.height()).max(1);
         let bytes = image.data.as_ref().map_or(0, Vec::len) as u64;
         self.pictures.insert(
             id,
             Streamed {
-                name: name.to_owned(),
-                sampler,
+                source,
                 full: full.max(side),
                 side,
                 bytes,
@@ -194,13 +208,17 @@ pub(crate) fn stream_pictures(
     }
     for (material, at, aabb, visible) in &users {
         let Some(m) = materials.get(&material.0) else { continue };
-        let Some(texture) = &m.base_color_texture else { continue };
-        let Some(picture) = stream.pictures.get_mut(&texture.id()) else { continue };
-        if !picture.materials.contains(&material.0.id()) {
-            picture.materials.push(material.0.id());
-        }
-        if visible.get() {
-            picture.want = picture.want.max(level_for(pixels_wanted(&eyes, m, 1.0, at, aabb), picture.full));
+        let textures = [&m.base_color_texture, &m.normal_map_texture, &m.metallic_roughness_texture];
+        let mut pixels = None;
+        for texture in textures.into_iter().flatten() {
+            let Some(picture) = stream.pictures.get_mut(&texture.id()) else { continue };
+            if !picture.materials.contains(&material.0.id()) {
+                picture.materials.push(material.0.id());
+            }
+            if visible.get() {
+                let want = *pixels.get_or_insert_with(|| pixels_wanted(&eyes, m, 1.0, at, aabb));
+                picture.want = picture.want.max(level_for(want, picture.full));
+            }
         }
     }
     let cuts = Shape::ALL.map(Shape::smallest_cut);
@@ -244,10 +262,20 @@ pub(crate) fn stream_pictures(
     let pool = AsyncComputeTaskPool::get_or_init(TaskPool::default);
     for (_, id, side) in moves.into_iter().take(LOADS.saturating_sub(busy)) {
         let p = stream.pictures.get_mut(&id).unwrap();
-        let (name, sampler) = (p.name.clone(), p.sampler.clone());
-        p.loading = Some(pool.spawn(async move {
-            crate::pictures::view_picture(name, sampler, side).await.map(|(image, full, _)| (image, full))
-        }));
+        p.loading = Some(match &p.source {
+            Source::Named(name, sampler) => {
+                let (name, sampler) = (name.clone(), sampler.clone());
+                pool.spawn(async move {
+                    crate::pictures::view_picture(name, sampler, side)
+                        .await
+                        .map(|(image, full, _)| (image, full))
+                })
+            }
+            Source::Made(make) => {
+                let make = make.clone();
+                pool.spawn(async move { make(side) })
+            }
+        });
     }
 }
 

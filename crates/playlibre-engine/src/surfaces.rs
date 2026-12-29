@@ -25,6 +25,7 @@ use playlibre_instance::PartShape;
 use playlibre_instance::surface::{SurfaceAlpha, SurfaceLook};
 
 use crate::part_changes::PartChanges;
+use crate::picture_stream::{Make, PictureStream, START_SIDE};
 use crate::view::{
     LookKey, MaterialTextures, PartAppearance, PartGeometry, PartMeshFile, PartMeshTexture, PartMeshes,
     PartSurface, SharedMaterials, material_for,
@@ -55,6 +56,7 @@ impl<T> Slot<T> {
 /// see-through (Overlay and TintMask only differ from Opaque then).
 struct ColorPicture {
     image: Image,
+    full: u32,
     see_through: bool,
 }
 
@@ -85,11 +87,11 @@ struct MaterialKey {
 pub(crate) struct SurfacePictures {
     colors: HashMap<String, Slot<ColorPicture>>,
     color_handles: HashMap<String, Option<(Handle<Image>, bool)>>,
-    baked: HashMap<BakeKey, Slot<Image>>,
+    baked: HashMap<BakeKey, Slot<(Image, u32)>>,
     baked_handles: HashMap<BakeKey, Option<Handle<Image>>>,
-    normals: HashMap<String, Slot<Image>>,
+    normals: HashMap<String, Slot<(Image, u32)>>,
     normal_handles: HashMap<String, Option<Handle<Image>>>,
-    metal_rough: HashMap<(String, String), Slot<Image>>,
+    metal_rough: HashMap<(String, String), Slot<(Image, u32)>>,
     metal_rough_handles: HashMap<(String, String), Option<Handle<Image>>>,
     materials: HashMap<MaterialKey, Handle<StandardMaterial>>,
     /// Unit shape meshes with picture positions in tiles, by shape, size
@@ -129,11 +131,19 @@ fn pixels(name: &str) -> Option<(Vec<u8>, u32, u32)> {
     Some((data, w as u32, h as u32))
 }
 
+fn sized(data: Vec<u8>, w: u32, h: u32, data_picture: bool, side: u32) -> Option<(Image, u32)> {
+    crate::pictures::view_from_pixels_at(data, w, h, repeating(), data_picture, side)
+}
+
 fn read_color(name: String) -> Option<ColorPicture> {
-    let (data, w, h) = pixels(&name)?;
+    color_at(&name, START_SIDE)
+}
+
+fn color_at(name: &str, side: u32) -> Option<ColorPicture> {
+    let (data, w, h) = pixels(name)?;
     let see_through = data.as_chunks::<4>().0.iter().any(|p| p[3] < 250);
-    let image = crate::pictures::view_from_pixels(data, w, h, repeating(), false)?;
-    Some(ColorPicture { image, see_through })
+    let (image, full) = sized(data, w, h, false, side)?;
+    Some(ColorPicture { image, full, see_through })
 }
 
 fn byte(x: f32) -> u8 {
@@ -146,11 +156,14 @@ fn rgb8(c: playlibre_instance::Color3) -> [u8; 3] {
 
 /// The colour picture with its alpha used up: laid over the part's colour
 /// (Overlay) or limiting the tint (TintMask). Solid all over.
-fn bake(key: BakeKey) -> Option<Image> {
-    let BakeKey(name, alpha, tint, under) = key;
-    let (mut data, w, h) = pixels(&name)?;
-    bake_pixels(&mut data, alpha, tint, under);
-    crate::pictures::view_from_pixels(data, w, h, repeating(), false)
+fn bake(key: BakeKey) -> Option<(Image, u32)> {
+    bake_at(&key, START_SIDE)
+}
+
+fn bake_at(BakeKey(name, alpha, tint, under): &BakeKey, side: u32) -> Option<(Image, u32)> {
+    let (mut data, w, h) = pixels(name)?;
+    bake_pixels(&mut data, *alpha, *tint, *under);
+    sized(data, w, h, false, side)
 }
 
 fn bake_pixels(data: &mut [u8], alpha: SurfaceAlpha, tint: [u8; 3], under: [u8; 3]) {
@@ -171,17 +184,25 @@ fn bake_pixels(data: &mut [u8], alpha: SurfaceAlpha, tint: [u8; 3], under: [u8; 
     }
 }
 
-fn read_normal(name: String) -> Option<Image> {
-    let (data, w, h) = pixels(&name)?;
-    crate::pictures::view_from_pixels(data, w, h, repeating(), true)
+fn read_normal(name: String) -> Option<(Image, u32)> {
+    normal_at(&name, START_SIDE)
+}
+
+fn normal_at(name: &str, side: u32) -> Option<(Image, u32)> {
+    let (data, w, h) = pixels(name)?;
+    sized(data, w, h, true, side)
 }
 
 /// Metalness and roughness in one picture, as the material reads them:
 /// roughness in green, metalness in blue. A missing one is full (the
 /// material's own amount then stands).
-fn read_metal_rough((metal, rough): (String, String)) -> Option<Image> {
-    let metal = (!metal.is_empty()).then(|| pixels(&metal)).flatten();
-    let rough = (!rough.is_empty()).then(|| pixels(&rough)).flatten();
+fn read_metal_rough(key: (String, String)) -> Option<(Image, u32)> {
+    metal_rough_at(&key, START_SIDE)
+}
+
+fn metal_rough_at((metal, rough): &(String, String), side: u32) -> Option<(Image, u32)> {
+    let metal = (!metal.is_empty()).then(|| pixels(metal)).flatten();
+    let rough = (!rough.is_empty()).then(|| pixels(rough)).flatten();
     let (w, h) = match (&metal, &rough) {
         (Some((_, w, h)), _) | (None, Some((_, w, h))) => (*w, *h),
         (None, None) => return None,
@@ -202,14 +223,27 @@ fn read_metal_rough((metal, rough): (String, String)) -> Option<Image> {
             data.extend([255, at(&rough, x, y), at(&metal, x, y), 255]);
         }
     }
-    crate::pictures::view_from_pixels(data, w, h, repeating(), true)
+    sized(data, w, h, true, side)
+}
+
+fn streamed(
+    images: &mut Assets<Image>,
+    stream: &mut PictureStream,
+    (image, full): (Image, u32),
+    make: Make,
+) -> Handle<Image> {
+    let handle = images.add(image);
+    if let Some(image) = images.get(&handle) {
+        stream.add_made(handle.id(), make, image, full);
+    }
+    handle
 }
 
 /// Takes in whatever finished reading; true if anything did.
 fn collect<K: Clone + Eq + std::hash::Hash, T, H: Clone>(
     slots: &mut HashMap<K, Slot<T>>,
     handles: &mut HashMap<K, Option<H>>,
-    mut keep: impl FnMut(T) -> H,
+    mut keep: impl FnMut(&K, T) -> H,
 ) -> bool {
     let mut arrived = false;
     for (key, slot) in slots.iter_mut() {
@@ -217,7 +251,7 @@ fn collect<K: Clone + Eq + std::hash::Hash, T, H: Clone>(
             && task.is_finished()
         {
             let done = bevy::tasks::block_on(bevy::tasks::poll_once(task)).flatten();
-            let handle = done.map(&mut keep);
+            let handle = done.map(|t| keep(key, t));
             handles.insert(key.clone(), handle);
             *slot = Slot::Done(None);
             arrived = true;
@@ -309,6 +343,7 @@ pub(crate) fn use_surfaces(
     mut files: ResMut<crate::mesh_files::MeshFiles>,
     mut shared: ResMut<SharedMaterials>,
     mut images: ResMut<Assets<Image>>,
+    mut stream: ResMut<PictureStream>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut changes: ResMut<PartChanges>,
@@ -346,10 +381,24 @@ pub(crate) fn use_surfaces(
             }
         }
     }
-    arrived |= collect(&mut cache.colors, &mut cache.color_handles, |c| (images.add(c.image), c.see_through));
-    arrived |= collect(&mut cache.baked, &mut cache.baked_handles, |i| images.add(i));
-    arrived |= collect(&mut cache.normals, &mut cache.normal_handles, |i| images.add(i));
-    arrived |= collect(&mut cache.metal_rough, &mut cache.metal_rough_handles, |i| images.add(i));
+    let (images, stream) = (&mut *images, &mut *stream);
+    arrived |= collect(&mut cache.colors, &mut cache.color_handles, |name, c| {
+        let name = name.clone();
+        let make: Make = Arc::new(move |side| color_at(&name, side).map(|c| (c.image, c.full)));
+        (streamed(images, stream, (c.image, c.full), make), c.see_through)
+    });
+    arrived |= collect(&mut cache.baked, &mut cache.baked_handles, |key, i| {
+        let key = key.clone();
+        streamed(images, stream, i, Arc::new(move |side| bake_at(&key, side)))
+    });
+    arrived |= collect(&mut cache.normals, &mut cache.normal_handles, |name, i| {
+        let name = name.clone();
+        streamed(images, stream, i, Arc::new(move |side| normal_at(&name, side)))
+    });
+    arrived |= collect(&mut cache.metal_rough, &mut cache.metal_rough_handles, |key, i| {
+        let key = key.clone();
+        streamed(images, stream, i, Arc::new(move |side| metal_rough_at(&key, side)))
+    });
     cache.colors.retain(|_, s| matches!(s, Slot::Loading(_)));
     cache.baked.retain(|_, s| matches!(s, Slot::Loading(_)));
     cache.normals.retain(|_, s| matches!(s, Slot::Loading(_)));
@@ -572,6 +621,13 @@ fn material_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surface_pictures_start_small() {
+        let (image, full) = sized(vec![128; 512 * 512 * 4], 512, 512, true, 128).unwrap();
+        assert_eq!((image.width(), full), (128, 512));
+        assert_eq!(image.texture_descriptor.mip_level_count, 8);
+    }
 
     #[test]
     fn tiled_blocks_count_tiles_along_each_side() {

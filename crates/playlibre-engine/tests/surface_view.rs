@@ -164,6 +164,12 @@ fn variants_and_surface_appearances_draw_their_pictures() {
     assert!(material.base_color_texture.is_some(), "the variant's colour picture");
     assert!(material.normal_map_texture.is_some(), "the variant's bumps");
     assert!(material.metallic_roughness_texture.is_some(), "the variant's roughness");
+    let stream = app.world().resource::<playlibre_engine::picture_stream::PictureStream>();
+    for texture in
+        [&material.base_color_texture, &material.normal_map_texture, &material.metallic_roughness_texture]
+    {
+        assert!(stream.side(texture.as_ref().unwrap().id()).is_some());
+    }
     let tiled = mesh.0;
 
     let (material, _, surfaced) = drawn(&mut app, ball);

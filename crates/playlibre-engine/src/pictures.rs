@@ -858,6 +858,21 @@ pub fn view_from_pixels(
 }
 
 #[cfg(feature = "view")]
+pub fn view_from_pixels_at(
+    level: Vec<u8>,
+    width: u32,
+    height: u32,
+    sampler: ImageSampler,
+    data_picture: bool,
+    side: u32,
+) -> Option<(Image, u32)> {
+    let full = full_side(width, height);
+    let image =
+        view_pixels(level, width, height, sampler, data_picture, PACK.load(Ordering::Relaxed), side.max(1))?;
+    Some((image, full))
+}
+
+#[cfg(feature = "view")]
 fn view_pixels(
     mut level: Vec<u8>,
     mut width: u32,
