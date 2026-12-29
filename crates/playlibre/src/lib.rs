@@ -127,7 +127,7 @@ mod saved_data;
 #[cfg(feature = "app")]
 mod script_check;
 mod server;
-#[cfg(all(feature = "app", not(any(target_os = "android", target_os = "ios"))))]
+#[cfg(feature = "app")]
 mod shader_cache;
 mod shared_on_hub;
 mod slot;
@@ -855,7 +855,6 @@ fn open(args: Vec<String>) {
     app.add_systems(Upkeep, pace_menus);
     #[cfg(target_os = "android")]
     power::start();
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     app.add_plugins(shader_cache::ShaderCachePlugin);
     if MOBILE {
         app.insert_resource(bevy::winit::WinitSettings {

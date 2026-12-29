@@ -81,6 +81,7 @@ fn gl_file() -> std::path::PathBuf {
 pub fn note_crash(text: &str) {
     if cfg!(target_os = "android") && text.contains("vulkan.") {
         let _ = std::fs::write(gl_file(), "");
+        let _ = std::fs::remove_dir_all(crate::server::data_dir().join("shaders"));
     }
 }
 
