@@ -2930,7 +2930,12 @@ impl GraphicsQuality {
 
     /// How far past its range a light is still drawn, in studs.
     pub fn light_reach(&self) -> f32 {
-        self.view_distance().min(if self.phone { 400.0 } else { 800.0 })
+        let most = match (self.phone, self.look()) {
+            (true, 0..=7) => 160.0,
+            (true, _) => 400.0,
+            _ => 800.0,
+        };
+        self.view_distance().min(most)
     }
 
     /// How far from the camera, in studs, terrain is drawn with cells
@@ -5555,7 +5560,7 @@ const WEBGL: bool = bevy::pbr::MAX_CASCADES_PER_LIGHT == 1;
 /// The most lights drawn with WebGL 2 (see [`GraphicsQuality::lights`]).
 const WEB_LIGHTS: usize = 128;
 
-const WEB_CLUSTERS: u32 = 512;
+const FEW_CLUSTERS: u32 = 512;
 
 /// In first person the mouse pointer is hidden and held in the middle of
 /// the window, so moving the mouse only looks round. Turning the camera
@@ -5698,7 +5703,7 @@ struct Lamps {
     read: (usize, usize),
     all: Vec<(InstanceId, Option<InstanceId>, ClassKind, Option<Lamp>)>,
     at: HashMap<InstanceId, Vec<usize>>,
-    picked: Option<(Option<Vec3>, usize, f32, usize)>,
+    picked: Option<(Option<Vec3>, Option<Vec3>, usize, f32, usize)>,
     fading: bool,
 }
 
@@ -5755,6 +5760,12 @@ impl Lamps {
     }
 }
 
+/// Whether a lamp `to` away from the camera lights what is drawn. With
+/// `ahead`, a lamp whose light stays behind the camera is left out.
+fn lamp_near(to: Vec3, range: f32, reach: f32, ahead: Option<Vec3>) -> bool {
+    to.length() < range + reach && ahead.is_none_or(|a| to.dot(a) >= -range)
+}
+
 /// Puts a Bevy light at every enabled point, spot and surface light inside
 /// a part.
 #[allow(clippy::too_many_arguments)]
@@ -5771,26 +5782,32 @@ fn sync_lights(
     mut lamps: Local<Lamps>,
 ) {
     let changed = lamps.refresh(&engine.tree.borrow());
+    let phone = quality.is_phone();
     let eye = cameras.iter().next().map(|t| t.translation());
+    let ahead = cameras.iter().next().filter(|_| phone).map(|t| *t.forward());
     let (most, reach, shadowed) = (quality.lights(), quality.light_reach(), quality.light_shadows());
-    let picked = lamps.picked.is_some_and(|(at, m, r, s)| {
+    let picked = lamps.picked.is_some_and(|(at, facing, m, r, s)| {
         let near = match (at, eye) {
-            (Some(a), Some(b)) => a.distance_squared(b) < 1.0,
+            (Some(a), Some(b)) => a.distance_squared(b) < if phone { 4.0 } else { 1.0 },
             (a, b) => a == b,
         };
-        near && m == most && r == reach && s == shadowed
+        let turned = match (facing, ahead) {
+            (Some(a), Some(b)) => a.dot(b) < 0.97,
+            (a, b) => a.is_some() != b.is_some(),
+        };
+        near && !turned && m == most && r == reach && s == shadowed
     });
     if picked && !changed && !lamps.fading {
         return;
     }
-    lamps.picked = Some((eye, most, reach, shadowed));
+    lamps.picked = Some((eye, ahead, most, reach, shadowed));
     let step = time.delta_secs() / LIGHT_FADE;
     let was_dropped = std::mem::take(&mut *dropped);
     let mut wanted: HashMap<InstanceId, Lamp> =
         lamps.all.iter().filter_map(|(id, _, _, look)| Some((*id, (*look)?))).collect();
     if let Some(eye) = eye {
         wanted.retain(|id, w| {
-            let keep = w.transform.translation.distance(eye) < w.range + reach;
+            let keep = lamp_near(w.transform.translation - eye, w.range, reach, ahead);
             if !keep {
                 dropped.insert(*id);
             }
@@ -5798,19 +5815,20 @@ fn sync_lights(
         });
     }
     let few = wanted.is_empty() && points.is_empty() && spots.is_empty();
+    let coarse = WEBGL || phone;
     for (camera, grid) in &grids {
         use bevy::light::cluster::ClusterConfig;
         let fits = match grid {
             Some(ClusterConfig::Single) => few,
-            Some(ClusterConfig::FixedZ { total, .. }) => !few && (!WEBGL || *total == WEB_CLUSTERS),
-            _ => !few && !WEBGL,
+            Some(ClusterConfig::FixedZ { total, .. }) => !few && (*total == FEW_CLUSTERS) == coarse,
+            _ => !few && !coarse,
         };
         if !fits {
             let grid = if few {
                 ClusterConfig::Single
-            } else if WEBGL {
+            } else if coarse {
                 ClusterConfig::FixedZ {
-                    total: WEB_CLUSTERS,
+                    total: FEW_CLUSTERS,
                     z_slices: 8,
                     z_config: default(),
                     dynamic_resizing: false,
@@ -7344,6 +7362,18 @@ mod tests {
         assert!(GraphicsQuality::new(false, 8).phone().screen_effects());
         assert!(GraphicsQuality::new(false, 6).screen_effects());
         assert_eq!(GraphicsQuality::new(false, 6).lights(), 32);
+        assert_eq!(phone.light_reach(), 160.0);
+        assert_eq!(GraphicsQuality::new(false, 8).phone().light_reach(), 400.0);
+    }
+
+    #[test]
+    fn phones_leave_out_lamps_behind() {
+        let ahead = Some(Vec3::NEG_Z);
+        assert!(lamp_near(Vec3::new(0.0, 0.0, -50.0), 10.0, 160.0, ahead));
+        assert!(lamp_near(Vec3::new(0.0, 0.0, 8.0), 10.0, 160.0, ahead));
+        assert!(!lamp_near(Vec3::new(0.0, 0.0, 12.0), 10.0, 160.0, ahead));
+        assert!(lamp_near(Vec3::new(0.0, 0.0, 12.0), 10.0, 160.0, None));
+        assert!(!lamp_near(Vec3::new(0.0, 0.0, -200.0), 10.0, 160.0, ahead));
     }
 
     #[test]
