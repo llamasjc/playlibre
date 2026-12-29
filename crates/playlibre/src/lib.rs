@@ -947,7 +947,7 @@ fn cap_frame_rate(
 ) {
     if MOBILE {
         let quality = quality.bypass_change_detection();
-        quality.set_warm(power::warm());
+        quality.set_heat(power::heat());
         power::set_half(quality.half_rate());
     }
     let saving = power::saving();

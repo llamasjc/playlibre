@@ -3,28 +3,58 @@
 
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 use std::time::Duration;
 
-static SAVING: AtomicBool = AtomicBool::new(false);
+static SAVER: AtomicBool = AtomicBool::new(false);
 static HALF: AtomicBool = AtomicBool::new(false);
-static WARM: AtomicBool = AtomicBool::new(false);
+static STATUS: AtomicI32 = AtomicI32::new(0);
+static HEADROOM: AtomicU32 = AtomicU32::new(0x7fc0_0000);
+static HEAT: AtomicU8 = AtomicU8::new(0);
 
 pub fn saving() -> bool {
-    SAVING.load(Ordering::Relaxed) || HALF.load(Ordering::Relaxed)
+    SAVER.load(Ordering::Relaxed)
+        || HALF.load(Ordering::Relaxed)
+        || hot(heat(), STATUS.load(Ordering::Relaxed))
 }
 
 pub fn set_half(half: bool) {
     HALF.store(half, Ordering::Relaxed);
 }
 
-pub fn warm() -> bool {
-    WARM.load(Ordering::Relaxed)
+/// How hot the phone is getting, 0 to 3.
+pub fn heat() -> u8 {
+    HEAT.load(Ordering::Relaxed)
 }
 
-pub fn still_warm(was: bool, status: i32, headroom: f32) -> bool {
+const MODERATE: i32 = 2;
+
+fn hot(heat: u8, status: i32) -> bool {
+    heat >= 3 || status >= MODERATE
+}
+
+const HEAT_AT: [f32; 3] = [0.75, 0.85, 0.95];
+const COOLER: f32 = 0.15;
+
+/// From the thermal status (0 none to 6 shutdown) and the headroom forecast
+/// (1 where the phone slows itself down), going down only once the headroom
+/// is well below where it went up.
+pub fn next_heat(was: u8, status: i32, headroom: f32) -> u8 {
+    let from_status = status.clamp(0, 3) as u8;
     let headroom = if headroom.is_nan() { 0.0 } else { headroom };
-    status >= 1 || headroom >= if was { 0.6 } else { 0.75 }
+    let from_headroom = (1..=3u8)
+        .take_while(|&level| {
+            let at = HEAT_AT[usize::from(level - 1)];
+            headroom >= if level <= was { at - COOLER } else { at }
+        })
+        .last()
+        .unwrap_or(0);
+    from_status.max(from_headroom)
+}
+
+fn update() {
+    let headroom = f32::from_bits(HEADROOM.load(Ordering::Relaxed));
+    HEAT.store(next_heat(heat(), STATUS.load(Ordering::Relaxed), headroom), Ordering::Relaxed);
 }
 
 /// The shortest time a frame may take, if longer than the screen's own.
@@ -63,12 +93,73 @@ pub fn start() {
 
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
+mod thermal {
+    use std::ffi::c_void;
+
+    type Acquire = unsafe extern "C" fn() -> *mut c_void;
+    type Status = unsafe extern "C" fn(*mut c_void) -> i32;
+    type Headroom = unsafe extern "C" fn(*mut c_void, i32) -> f32;
+    type Callback = unsafe extern "C" fn(*mut c_void, i32);
+    type Listen = unsafe extern "C" fn(*mut c_void, Callback, *mut c_void) -> i32;
+
+    pub struct Thermal {
+        manager: *mut c_void,
+        status: Status,
+        headroom: Option<Headroom>,
+    }
+
+    unsafe extern "C" fn changed(_: *mut c_void, status: i32) {
+        super::STATUS.store(status, std::sync::atomic::Ordering::Relaxed);
+        super::update();
+    }
+
+    impl Thermal {
+        pub fn load() -> Option<Thermal> {
+            // SAFETY: the NDK's signatures for these symbols (API 30, headroom 31).
+            unsafe {
+                let lib = libc::dlopen(c"libandroid.so".as_ptr(), libc::RTLD_NOW);
+                if lib.is_null() {
+                    return None;
+                }
+                let sym = |name: &std::ffi::CStr| {
+                    let p = libc::dlsym(lib, name.as_ptr());
+                    (!p.is_null()).then_some(p)
+                };
+                let acquire: Acquire = std::mem::transmute(sym(c"AThermal_acquireManager")?);
+                let status: Status = std::mem::transmute(sym(c"AThermal_getCurrentThermalStatus")?);
+                let listen: Listen = std::mem::transmute(sym(c"AThermal_registerThermalStatusListener")?);
+                let headroom = sym(c"AThermal_getThermalHeadroom")
+                    .map(|p| std::mem::transmute::<*mut c_void, Headroom>(p));
+                let manager = acquire();
+                if manager.is_null() {
+                    return None;
+                }
+                listen(manager, changed, std::ptr::null_mut());
+                Some(Thermal { manager, status, headroom })
+            }
+        }
+
+        pub fn status(&self) -> i32 {
+            // SAFETY: a manager from AThermal_acquireManager, never released.
+            unsafe { (self.status)(self.manager) }
+        }
+
+        pub fn headroom(&self, seconds: i32) -> f32 {
+            // SAFETY: as above.
+            self.headroom.map_or(f32::NAN, |h| unsafe { h(self.manager, seconds) })
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)]
 fn watch() {
     use jni::JavaVM;
     use jni::objects::{JObject, JValue};
 
-    const THERMAL_MODERATE: i32 = 2;
     const GAME_MODE_BATTERY: i32 = 3;
+    const FORECAST: i32 = 10;
+    let thermal = thermal::Thermal::load();
     let Some(app) = bevy::android::ANDROID_APP.get() else { return };
     // SAFETY: the Java VM and activity Android gave the app, alive for as
     // long as it runs.
@@ -110,42 +201,56 @@ fn watch() {
     } else {
         None
     };
+    let mut tick = 0u32;
     loop {
-        let saver =
-            env.call_method(&manager, "isPowerSaveMode", "()Z", &[]).and_then(|v| v.z()).unwrap_or(false);
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-        }
-        let status = if sdk >= 29 {
-            env.call_method(&manager, "getCurrentThermalStatus", "()I", &[]).and_then(|v| v.i()).unwrap_or(0)
+        let (status, headroom) = if let Some(thermal) = &thermal {
+            (thermal.status(), thermal.headroom(FORECAST))
         } else {
-            0
+            let status = if sdk >= 29 {
+                env.call_method(&manager, "getCurrentThermalStatus", "()I", &[])
+                    .and_then(|v| v.i())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            let headroom = if sdk >= 30 {
+                env.call_method(&manager, "getThermalHeadroom", "(I)F", &[JValue::Int(FORECAST)])
+                    .and_then(|v| v.f())
+                    .unwrap_or(f32::NAN)
+            } else {
+                f32::NAN
+            };
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            (status, headroom)
         };
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
+        STATUS.store(status, Ordering::Relaxed);
+        if !headroom.is_nan() {
+            HEADROOM.store(headroom.to_bits(), Ordering::Relaxed);
         }
-        let hot = status >= THERMAL_MODERATE;
-        let headroom = if sdk >= 30 {
-            env.call_method(&manager, "getThermalHeadroom", "(I)F", &[JValue::Int(10)])
-                .and_then(|v| v.f())
-                .unwrap_or(f32::NAN)
-        } else {
-            f32::NAN
-        };
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
+        update();
+        if tick.is_multiple_of(3) {
+            let saver =
+                env.call_method(&manager, "isPowerSaveMode", "()Z", &[]).and_then(|v| v.z()).unwrap_or(false);
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            let battery_mode = games.as_ref().is_some_and(|games| {
+                env.call_method(games, "getGameMode", "()I", &[])
+                    .and_then(|v| v.i())
+                    .is_ok_and(|mode| mode == GAME_MODE_BATTERY)
+            });
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            SAVER.store(saver || battery_mode, Ordering::Relaxed);
         }
-        WARM.store(still_warm(warm(), status, headroom), Ordering::Relaxed);
-        let battery_mode = games.as_ref().is_some_and(|games| {
-            env.call_method(games, "getGameMode", "()I", &[])
-                .and_then(|v| v.i())
-                .is_ok_and(|mode| mode == GAME_MODE_BATTERY)
-        });
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-        }
-        SAVING.store(saver || hot || battery_mode, Ordering::Relaxed);
-        std::thread::sleep(Duration::from_secs(5));
+        tick = tick.wrapping_add(1);
+        std::thread::sleep(Duration::from_secs(2));
     }
 }
 
@@ -155,12 +260,27 @@ mod tests {
 
     #[test]
     fn warm_phones_cool_down_before_going_back() {
-        assert!(!still_warm(false, 0, f32::NAN));
-        assert!(still_warm(false, 1, 0.2));
-        assert!(still_warm(false, 0, 0.8));
-        assert!(!still_warm(false, 0, 0.7));
-        assert!(still_warm(true, 0, 0.7));
-        assert!(!still_warm(true, 0, 0.5));
+        assert_eq!(next_heat(0, 0, f32::NAN), 0);
+        assert_eq!(next_heat(0, 1, 0.2), 1);
+        assert_eq!(next_heat(0, 0, 0.8), 1);
+        assert_eq!(next_heat(0, 0, 0.7), 0);
+        assert_eq!(next_heat(1, 0, 0.7), 1);
+        assert_eq!(next_heat(1, 0, 0.5), 0);
+    }
+
+    #[test]
+    fn hotter_phones_get_hotter_levels() {
+        assert_eq!(next_heat(0, 0, 0.9), 2);
+        assert_eq!(next_heat(0, 0, 0.97), 3);
+        assert_eq!(next_heat(3, 0, 0.82), 3);
+        assert_eq!(next_heat(3, 0, 0.75), 2);
+        assert_eq!(next_heat(2, 0, 0.65), 1);
+        assert_eq!(next_heat(1, 0, 0.55), 0);
+        assert_eq!(next_heat(0, 2, 0.1), 2);
+        assert_eq!(next_heat(0, 5, f32::NAN), 3);
+        assert!(!hot(2, 0));
+        assert!(hot(3, 0));
+        assert!(hot(0, MODERATE));
     }
 
     #[test]

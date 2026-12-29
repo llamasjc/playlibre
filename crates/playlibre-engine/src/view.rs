@@ -2299,7 +2299,7 @@ pub struct GraphicsQuality {
     squeeze: usize,
     squeeze_wait: f32,
     since_squeeze: Option<f32>,
-    warm: bool,
+    heat: u8,
     low_end: bool,
     half: Option<f32>,
     half_retry: f32,
@@ -2350,7 +2350,7 @@ impl GraphicsQuality {
             squeeze: 0,
             squeeze_wait: Self::SQUEEZE_WAIT,
             since_squeeze: None,
-            warm: false,
+            heat: 0,
             low_end: false,
             half: None,
             half_retry: Self::RETRY,
@@ -2437,7 +2437,7 @@ impl GraphicsQuality {
     const PHONE_LIGHTS: usize = 8;
     const SQUEEZE: [f32; 4] = [1.0, 0.9, 0.8, 0.7];
     const SQUEEZE_WAIT: f32 = 4.0;
-    const WARM_TOP: u8 = 4;
+    const HEAT_TOP: [u8; 4] = [Self::MAX, 4, 3, 2];
     const LOW_END_TOP: u8 = 3;
 
     pub fn low_end(&mut self) {
@@ -2449,8 +2449,10 @@ impl GraphicsQuality {
         }
     }
 
-    pub fn set_warm(&mut self, warm: bool) {
-        self.warm = warm;
+    /// How hot the phone is getting, 0 to 3: each step lowers the highest
+    /// level and draws fewer pixels.
+    pub fn set_heat(&mut self, heat: u8) {
+        self.heat = heat.min(3);
     }
 
     pub fn half_rate(&self) -> bool {
@@ -2458,7 +2460,7 @@ impl GraphicsQuality {
     }
 
     fn squeeze_floor(&self) -> usize {
-        if self.warm { 1 } else { 0 }
+        usize::from(self.heat.min(2))
     }
 
     /// The highest level automatic climbs back to.
@@ -2467,7 +2469,7 @@ impl GraphicsQuality {
             1
         } else if self.phone {
             let top = if self.low_end { Self::LOW_END_TOP } else { Self::PHONE_TOP };
-            if self.warm { top.min(Self::WARM_TOP) } else { top }
+            top.min(Self::HEAT_TOP[usize::from(self.heat)])
         } else {
             Self::MAX
         }
@@ -2482,13 +2484,13 @@ impl GraphicsQuality {
         let weak = self.weak;
         let busy = self.busy;
         let browser = self.browser;
-        let warm = self.warm;
+        let heat = self.heat;
         let low_end = self.low_end;
         *self = Self::new(auto, level);
         self.phone = phone;
         self.browser = browser;
         self.software = software;
-        self.warm = warm;
+        self.heat = heat;
         self.low_end = low_end;
         if weak {
             self.weak_card();
@@ -2576,8 +2578,9 @@ impl GraphicsQuality {
             if self.squeeze < self.squeeze_floor() {
                 self.squeeze = self.squeeze_floor();
             }
-            if self.warm && self.level > Self::WARM_TOP {
-                self.drop_to(Self::WARM_TOP);
+            let cap = Self::HEAT_TOP[usize::from(self.heat)];
+            if self.level > cap {
+                self.drop_to(cap);
                 return true;
             }
             let last = Self::SQUEEZE.len() - 1;
@@ -6988,19 +6991,42 @@ mod tests {
         let mut q = GraphicsQuality::new(true, 6).phone();
         q.set(true, 6);
         q.settle = 0.0;
-        q.set_warm(true);
+        q.set_heat(1);
         assert!(q.frame(1.0 / 60.0));
-        assert_eq!(q.level, GraphicsQuality::WARM_TOP);
+        assert_eq!(q.level, 4);
         for _ in 0..(400 * 60) {
             q.frame(1.0 / 60.0);
         }
-        assert_eq!(q.level, GraphicsQuality::WARM_TOP);
+        assert_eq!(q.level, 4);
         assert_eq!(q.render_density(), Some(1.25 * 0.9));
-        q.set_warm(false);
+        q.set_heat(0);
         for _ in 0..(400 * 60) {
             q.frame(1.0 / 60.0);
         }
         assert_eq!(q.level, GraphicsQuality::PHONE_TOP);
+    }
+
+    #[test]
+    fn hotter_phones_step_down_further() {
+        let mut q = GraphicsQuality::new(true, 6).phone();
+        q.set(true, 6);
+        q.settle = 0.0;
+        q.set_heat(2);
+        assert!(q.frame(1.0 / 60.0));
+        assert_eq!(q.level, 3);
+        for _ in 0..(60 * 60) {
+            q.frame(1.0 / 60.0);
+        }
+        assert_eq!(q.render_density(), Some(1.25 * 0.8));
+        q.set_heat(3);
+        q.settle = 0.0;
+        assert!(q.frame(1.0 / 60.0));
+        assert_eq!(q.level, 2);
+        q.set_heat(1);
+        for _ in 0..(400 * 60) {
+            q.frame(1.0 / 60.0);
+        }
+        assert_eq!(q.level, 4);
     }
 
     #[test]
