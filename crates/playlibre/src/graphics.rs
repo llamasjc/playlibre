@@ -22,9 +22,10 @@ pub fn render_plugin() -> RenderPlugin {
 }
 
 fn creation() -> RenderCreation {
-    RenderCreation::Automatic(Box::new(settings(
-        cfg!(target_os = "android") && (!has_vulkan() || gl_file().exists()),
-    )))
+    if cfg!(target_os = "android") {
+        let _ = std::fs::remove_file(crate::server::data_dir().join("opengl"));
+    }
+    RenderCreation::Automatic(Box::new(settings(cfg!(target_os = "android") && !has_vulkan())))
 }
 
 /// What to do when the graphics card stops answering or runs out of
@@ -91,13 +92,8 @@ fn settings(gles_only: bool) -> WgpuSettings {
     settings
 }
 
-fn gl_file() -> std::path::PathBuf {
-    crate::server::data_dir().join("opengl")
-}
-
 pub fn note_crash(text: &str) {
     if cfg!(target_os = "android") && text.contains("vulkan.") {
-        let _ = std::fs::write(gl_file(), "");
         let _ = std::fs::remove_dir_all(crate::server::data_dir().join("shaders"));
     }
 }
