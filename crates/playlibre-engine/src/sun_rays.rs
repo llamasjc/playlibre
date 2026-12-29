@@ -83,11 +83,13 @@ fn follow(
     engine: NonSend<EngineState>,
     mut commands: Commands,
     cameras: Query<(Entity, &Camera, &GlobalTransform, Option<&SunRays>), With<CameraRig>>,
+    quality: Option<Res<crate::view::GraphicsQuality>>,
 ) {
     let (look, day) = {
         let tree = engine.tree.borrow();
         (rays_look(&tree), crate::view::sky_now(&tree))
     };
+    let look = look.filter(|_| quality.as_deref().is_none_or(|q| q.screen_effects()));
     let sun = day.sun;
     for (entity, camera, at, current) in &cameras {
         let wanted = look.and_then(|look| {

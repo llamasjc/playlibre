@@ -288,7 +288,8 @@ fn sync_screen_effects(
     let next = coming.as_ref().and_then(|c| c.0.as_ref()).map(|(quality, _)| glow(Some(quality)));
     let grade = grading(&tree);
     let tone = tonemapping(&tree);
-    let blur = blur_look(&tree).filter(|_| !cfg!(target_arch = "wasm32"));
+    let blur = blur_look(&tree)
+        .filter(|_| !cfg!(target_arch = "wasm32") && quality.as_deref().is_none_or(|q| q.screen_effects()));
     for (entity, bloom, current, current_tone, dof, rig) in &cameras {
         let wanted = if rig { now } else { next.unwrap_or(now) };
         if blur != *blurred || blur.is_some() != dof.is_some() {
