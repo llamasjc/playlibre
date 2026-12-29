@@ -303,6 +303,8 @@ pub(crate) fn draw_skins(
     >,
     mut joints: JointQuery,
     mut drawn: DrawnQuery,
+    cameras: Query<&GlobalTransform, With<crate::view::CameraRig>>,
+    quality: Option<Res<crate::view::GraphicsQuality>>,
 ) {
     let _timed = crate::view::TimedSync::dressing();
     let skins = &mut *skins;
@@ -397,6 +399,11 @@ pub(crate) fn draw_skins(
         );
     }
 
+    let eye = cameras
+        .iter()
+        .next()
+        .filter(|_| quality.as_ref().is_some_and(|q| q.is_phone()))
+        .map(|t| crate::thin::Eye::new(iv(t.translation()), iv(*t.forward())));
     let structure = tree.workspace_structure();
     let turn = skins.frame % 60;
     let mut hide: Vec<Entity> = Vec::new();
@@ -426,7 +433,10 @@ pub(crate) fn draw_skins(
             let e = entities.0.get(&id)?;
             parts.get(*e).ok().map(|(_, _, _, t, _)| cframe_of(t))
         };
-        if view.rig.pose(&tree, part_cf, &view.rest, &part_at, &mut view.now) {
+        let due = eye.is_none_or(|e| {
+            crate::thin::due(skins.frame, entity.to_bits(), e.every(part_cf.pos, 4.0)) || view.now.is_empty()
+        });
+        if due && view.rig.pose(&tree, part_cf, &view.rest, &part_at, &mut view.now) {
             let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
             for ((j, cf), reach) in view.joints.iter().zip(&view.now).zip(&view.reaches) {
                 if *reach > 0.0 {

@@ -1404,6 +1404,7 @@ struct Peer {
     /// How far their graphics level draws, sent further than the game's
     /// streaming radius when it is bigger.
     reach: f32,
+    near: f32,
     /// `PersistentPerPlayer` models `AddPersistentPlayer` added them to.
     persistent: HashSet<InstanceId>,
     logs: bool,
@@ -1455,6 +1456,7 @@ impl Peer {
             stream: Replicator { split_motion: true, ..Replicator::sending(code) },
             stream_requests: Vec::new(),
             reach: 0.0,
+            near: NEAR_MOVES,
             persistent: HashSet::new(),
             logs: false,
             fast_from: None,
@@ -1682,6 +1684,8 @@ impl Links {
 pub(crate) struct Joined {
     conn: Conn,
     reach: f32,
+    eye: Option<crate::thin::Eye>,
+    thin: bool,
     /// The host's ids (as bits) to ours, and back.
     ids: HashMap<u64, InstanceId>,
     pub(crate) back: HashMap<InstanceId, u64>,
@@ -2549,7 +2553,7 @@ impl StepChanges {
         let moves: Vec<(u64, [f32; 6])> = self
             .motion
             .iter()
-            .filter(|m| near.is_none_or(|at| nearby(step, m, at)))
+            .filter(|m| near.is_none_or(|at| nearby(step, m, at, peer.near)))
             .map(|m| {
                 let (p, o) = (m.position, m.orientation);
                 (m.id.to_bits(), [p.x, p.y, p.z, o.x, o.y, o.z])
@@ -2596,13 +2600,13 @@ impl StepChanges {
     }
 }
 
-fn nearby(step: u64, m: &Motion, at: Vec3) -> bool {
+fn nearby(step: u64, m: &Motion, at: Vec3, near: f32) -> bool {
     let distance = (m.position - at).length();
-    let every = if distance <= NEAR_MOVES {
+    let every = if distance <= near {
         1
-    } else if distance <= NEAR_MOVES * 2.0 {
+    } else if distance <= near * 2.0 {
         2
-    } else if distance <= NEAR_MOVES * 4.0 {
+    } else if distance <= near * 4.0 {
         4
     } else {
         8
@@ -2611,6 +2615,7 @@ fn nearby(step: u64, m: &Motion, at: Vec3) -> bool {
 }
 
 const NEAR_MOVES: f32 = 128.0;
+const PHONE_NEAR_MOVES: f32 = 64.0;
 
 /// How many steps apart a streamed player's whole share is looked at again
 /// when they have moved, and when they haven't.
@@ -4252,10 +4257,19 @@ impl Joined {
         let Some(moment) = self.timeline.advance(host_clock()) else { return };
         let delay = self.timeline.delay();
         let mut moved = Vec::new();
+        let (eye, frame) = (self.eye, self.clock.frames);
+        let mut bands: HashMap<InstanceId, (u64, u64)> = HashMap::new();
         self.glide.retain(|id, track| {
             let Some((at, turn)) = tree.pose(*id) else {
                 return false;
             };
+            if let Some(eye) = eye {
+                let up = tree.parent(*id).ok().flatten().unwrap_or(*id);
+                let (key, every) = *bands.entry(up).or_insert_with(|| (up.to_bits(), eye.every(at, 4.0)));
+                if !crate::thin::due(frame, key, every) {
+                    return true;
+                }
+            }
             // A script here moved it since: it's the script's until the
             // host moves it again.
             if track.drawn.is_some_and(|drawn| drawn != (at, turn)) {
@@ -4624,6 +4638,8 @@ impl PlaySession {
             name: name.to_owned(),
             look: None,
             reach: 0.0,
+            eye: None,
+            thin: false,
             calls: HashSet::new(),
             ended: false,
             turned_away: false,
@@ -4688,10 +4704,20 @@ impl PlaySession {
     /// Tells the host how far this computer draws, when joined.
     pub fn set_view_reach(&mut self, far: f32) {
         if let Link::Client(joined) = &mut self.link
-            && (joined.reach - far).abs() > 1.0
+            && ((joined.reach - far).abs() > 1.0 || joined.thin != joined.eye.is_some())
         {
-            joined.conn.send(&json!({ "t": "reach", "far": far }));
+            joined.thin = joined.eye.is_some();
+            let near = if joined.thin { PHONE_NEAR_MOVES } else { NEAR_MOVES };
+            joined.conn.send(&json!({ "t": "reach", "far": far, "near": near }));
             joined.reach = far;
+        }
+    }
+
+    /// The phone's camera, for bringing far and unseen things up to date less often.
+    pub fn set_thin(&mut self, eye: Option<crate::thin::Eye>) {
+        self.npcs.eye = eye;
+        if let Link::Client(joined) = &mut self.link {
+            joined.eye = eye;
         }
     }
 
@@ -5430,6 +5456,10 @@ impl PlaySession {
                 if kind == "reach" {
                     peer.reach =
                         message.get("far").and_then(Json::as_f64).unwrap_or(0.0).clamp(0.0, MAX_REACH) as f32;
+                    peer.near = message
+                        .get("near")
+                        .and_then(Json::as_f64)
+                        .map_or(NEAR_MOVES, |n| (n as f32).clamp(PHONE_NEAR_MOVES, NEAR_MOVES));
                     continue;
                 }
                 let Some(index) = self.avatar_of(player) else { continue };
@@ -7780,12 +7810,18 @@ mod tests {
             turned: true,
             stop,
         };
-        let sent = |x, stop| (0..64u64).filter(|s| nearby(*s, &at(x, stop), Vec3::ZERO)).count();
+        let sent = |x, stop| (0..64u64).filter(|s| nearby(*s, &at(x, stop), Vec3::ZERO, NEAR_MOVES)).count();
         assert_eq!(sent(10.0, false), 64);
         assert_eq!(sent(200.0, false), 32);
         assert_eq!(sent(400.0, false), 16);
         assert_eq!(sent(5000.0, false), 8);
         assert_eq!(sent(5000.0, true), 64);
+        let phone =
+            |x| (0..64u64).filter(|s| nearby(*s, &at(x, false), Vec3::ZERO, PHONE_NEAR_MOVES)).count();
+        assert_eq!(phone(10.0), 64);
+        assert_eq!(phone(100.0), 32);
+        assert_eq!(phone(200.0), 16);
+        assert_eq!(phone(400.0), 8);
     }
 
     #[test]

@@ -40,6 +40,7 @@ struct Walker {
     stride: f32,
     body: Body,
     made: Option<Made>,
+    anim: Option<Option<playlibre_instance::animation::Pose>>,
 }
 
 #[derive(Debug)]
@@ -115,6 +116,8 @@ pub struct Npcs {
     ways: HashMap<InstanceId, Vec3>,
     dead: HashSet<InstanceId>,
     bodies: HashMap<InstanceId, Walker>,
+    pub(crate) eye: Option<crate::thin::Eye>,
+    frame: u64,
 }
 
 /// How the animations playing on a humanoid turn its limbs, if any play.
@@ -268,8 +271,12 @@ impl Npcs {
         anim: &AnimationPose<'_>,
     ) -> (Vec<(InstanceId, bool)>, Vec<InstanceId>) {
         let mut moves = Vec::with_capacity(poses.len());
+        self.frame = self.frame.wrapping_add(1);
         for pose in poses {
             let Some(new_pos) = tree.get_vec3(pose.root, Property::Position) else { continue };
+            let due = self
+                .eye
+                .is_none_or(|e| crate::thin::due(self.frame, pose.humanoid.to_bits(), e.every(new_pos, 3.0)));
             let new_yaw = if (pose.dir.x != 0.0 || pose.dir.z != 0.0)
                 && crate::character::auto_rotates(tree, pose.humanoid)
             {
@@ -295,8 +302,11 @@ impl Npcs {
                 walker.stride = crate::character::stride_after(walker.stride, moved, dt);
                 let swing = crate::character::swing_for(walker.stride);
                 let walk = crate::character::walk_pose(swing, false);
-                let body =
-                    crate::character::Pose { swing, anim: anim(pose.humanoid, walk), ..Default::default() };
+                let posed = match walker.anim {
+                    Some(posed) if !due => posed,
+                    _ => *walker.anim.insert(anim(pose.humanoid, walk)),
+                };
+                let body = crate::character::Pose { swing, anim: posed, ..Default::default() };
                 (head, limbs, body)
             });
             let body = std::mem::take(&mut walker.body);

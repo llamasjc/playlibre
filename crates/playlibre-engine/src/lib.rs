@@ -126,6 +126,7 @@ pub mod sun_rays;
 mod surfaces;
 #[cfg(feature = "view")]
 mod terrain_view;
+pub mod thin;
 #[cfg(feature = "view")]
 mod tint;
 #[cfg(feature = "view")]

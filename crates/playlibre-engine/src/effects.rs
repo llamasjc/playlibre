@@ -630,6 +630,7 @@ struct Emitter {
     /// Where it emitted from last frame, for particles locked to it.
     last: Option<(Vec3, Quat)>,
     seen: u32,
+    owed: f32,
 }
 
 impl Emitter {
@@ -646,6 +647,7 @@ impl Emitter {
             rng: seed | 1,
             last: None,
             seen: 0,
+            owed: 0.0,
         }
     }
 }
@@ -838,6 +840,12 @@ fn update_particles(
     let eye_turn = camera.map_or(Quat::IDENTITY, |t| t.rotation());
     let ahead = eye_turn * Vec3::NEG_Z;
     let reach = quality.as_ref().map_or(500.0, |q| q.particle_reach());
+    let thin = eye.filter(|_| quality.as_ref().is_some_and(|q| q.is_phone())).map(|e| {
+        crate::thin::Eye::new(
+            playlibre_instance::Vec3::new(e.x, e.y, e.z),
+            playlibre_instance::Vec3::new(ahead.x, ahead.y, ahead.z),
+        )
+    });
     let share = quality.as_ref().map_or(1.0, |q| q.particles());
     let tree = engine.tree.borrow();
     let wind = to_bevy(crate::wind::global_wind(&tree));
@@ -890,7 +898,7 @@ fn update_particles(
                 continue;
             }
             let revision = tree.revision(id).unwrap_or(0);
-            let Emitter { particles, batch, settings: kept, colours, carry, rng, last, .. } = emitter;
+            let Emitter { particles, batch, settings: kept, colours, carry, rng, last, owed, .. } = emitter;
             if kept.as_ref().is_none_or(|(at, _)| *at != revision) {
                 *kept = settings(&tree, id, class).map(|s| (revision, s));
                 if let Some((_, s)) = kept {
@@ -903,7 +911,13 @@ fn update_particles(
                 batch.clear(&mut painter.commands);
                 continue;
             };
-            let dt = raw_dt * s.pace;
+            let middle = playlibre_instance::Vec3::new(centre.x, centre.y, centre.z);
+            let size = (half * s.area).length() + (s.speed.1.abs() * s.life.1).min(200.0);
+            let seen = thin.is_none_or(|e| e.sees(middle, size));
+            *owed += raw_dt;
+            let stepped =
+                thin.is_none_or(|e| crate::thin::due(u64::from(now), id.to_bits(), e.every(middle, size)));
+            let dt = if stepped { std::mem::take(owed) * s.pace } else { 0.0 };
             let was = last.replace((centre, rot));
             let carried = match was {
                 Some((was, turned)) if s.locked => Some((was, rot * turned.inverse(), centre)),
@@ -974,6 +988,17 @@ fn update_particles(
                         turn_speed: between(rng, s.rot_speed),
                     });
                 }
+            }
+            if !seen {
+                if stepped {
+                    particles.retain(|p| p.age + dt < p.life);
+                    for p in particles.iter_mut() {
+                        p.age += dt;
+                        p.pos += p.vel * dt;
+                    }
+                }
+                batch.clear(&mut painter.commands);
+                continue;
             }
             let push = s.accel * dt;
             let keep = 0.5f32.powf(s.drag * dt).min(4.0);

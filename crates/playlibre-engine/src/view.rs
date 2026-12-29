@@ -777,6 +777,7 @@ fn step_session(
     mut took: ResMut<StepTime>,
     mut stepped: ResMut<crate::between::Stepped>,
     quality: Option<Res<GraphicsQuality>>,
+    cameras: Query<&GlobalTransform, With<CameraRig>>,
 ) {
     let engine = &mut *engine;
     let aside = stepped.took.take();
@@ -786,6 +787,14 @@ fn step_session(
     };
     if let Some(q) = &quality {
         session.set_graphics_level((!q.auto).then_some(q.level));
+        let eye = cameras.iter().next().filter(|_| q.is_phone()).map(|t| {
+            let (at, ahead) = (t.translation(), t.forward());
+            crate::thin::Eye::new(
+                playlibre_instance::Vec3::new(at.x, at.y, at.z),
+                playlibre_instance::Vec3::new(ahead.x, ahead.y, ahead.z),
+            )
+        });
+        session.set_thin(eye);
         session.set_view_reach(q.view_distance());
     }
     if let Some(aside) = aside {
