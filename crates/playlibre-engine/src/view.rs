@@ -2358,6 +2358,7 @@ impl GraphicsQuality {
         [300.0, 350.0, 450.0, 550.0, 650.0, 800.0, 1000.0, 1250.0, 1500.0, 2000.0];
     const LIGHTS: [usize; 10] = [0, 0, 4, 8, 16, 32, usize::MAX, usize::MAX, usize::MAX, usize::MAX];
     const PARTICLES: [f32; 10] = [0.2, 0.3, 0.4, 0.5, 0.6, 0.75, 0.9, 1.0, 1.0, 1.0];
+    const PHONE_PARTICLES: [usize; 10] = [400, 500, 600, 800, 1000, 1200, 1500, 2000, 2500, 3000];
 
     pub fn new(auto: bool, level: u8) -> Self {
         let level = level.clamp(1, Self::MAX);
@@ -2921,6 +2922,16 @@ impl GraphicsQuality {
     /// How many of the particles emitters ask for are sent out.
     pub fn particles(&self) -> f32 {
         Self::PARTICLES[usize::from(self.level.clamp(1, Self::MAX) - 1)]
+    }
+
+    /// Most particles in the air at once across all emitters, on a phone or tablet.
+    pub fn particle_budget(&self) -> Option<usize> {
+        self.phone.then(|| Self::PHONE_PARTICLES[self.index()])
+    }
+
+    /// Most particles one emitter keeps in the air at once.
+    pub fn particles_each(&self) -> usize {
+        if self.phone && self.look() < 8 { 200 } else { 400 }
     }
 
     /// How far away emitters still send out particles, in studs.

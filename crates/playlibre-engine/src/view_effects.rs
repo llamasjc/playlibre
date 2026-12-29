@@ -732,6 +732,7 @@ const STRIP_PAINT: Paint = Paint {
     opaque: false,
     two_sided: true,
     additive: false,
+    shadowed: true,
 };
 
 /// What a strip's colours are scaled by: its brightness, white.

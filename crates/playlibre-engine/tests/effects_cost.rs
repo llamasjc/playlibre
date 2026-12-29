@@ -5,7 +5,7 @@
 //!
 //! `cargo test --release -p playlibre-engine --test effects_cost -- --ignored --nocapture`
 //!
-//! `EC_FRAMES=240` draws fewer frames, `EC_LEVEL=6` draws at that graphics level,
+//! `EC_FRAMES=240` draws fewer frames, `EC_LEVEL=6` draws at that graphics level, `EC_PHONE=1` as a phone,
 //! `EC_SIZE=16` draws that many pixels across, and `EC_ONLY=particles`
 //! (or `cards`, `trails`, `beams`, `highlights`, `none`) draws 200 of just those.
 
@@ -146,6 +146,10 @@ fn map() -> InstanceTree {
 fn effects_draw_cheaply() {
     let kind: String = env("EC_ONLY", String::new());
     let tree = if kind.is_empty() { map() } else { only(&kind) };
+    let mut quality = playlibre_engine::view::GraphicsQuality::new(false, env("EC_LEVEL", 8));
+    if env("EC_PHONE", 0) == 1 {
+        quality = quality.phone();
+    }
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
@@ -156,7 +160,7 @@ fn effects_draw_cheaply() {
     )
     .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(DT as f64)))
     .insert_non_send(EngineState::new(tree))
-    .insert_resource(playlibre_engine::view::GraphicsQuality::new(false, env("EC_LEVEL", 8)))
+    .insert_resource(quality)
     .add_plugins((EnginePlugin, RenderPlugin))
     .add_systems(Update, (aim_off_screen, sway));
     app.finish();

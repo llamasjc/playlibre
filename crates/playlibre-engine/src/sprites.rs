@@ -83,6 +83,7 @@ pub(crate) struct Paint {
     pub opaque: bool,
     pub two_sided: bool,
     pub additive: bool,
+    pub shadowed: bool,
 }
 
 type PaintKey = (Option<AssetId<Image>>, [u32; 3], [bool; 4]);
@@ -320,6 +321,7 @@ pub(crate) struct Batch {
     entity: Option<Entity>,
     size: Option<(Shape, usize)>,
     paint: Option<PaintKey>,
+    shadowed: bool,
 }
 
 impl Batch {
@@ -451,12 +453,20 @@ impl Painter<'_, '_> {
             if let Some(material) = material {
                 p.0 = material;
             }
+            if batch.shadowed != paint.shadowed {
+                let mut entity = self.commands.entity(entity);
+                if paint.shadowed {
+                    entity.remove::<bevy::light::NotShadowReceiver>();
+                } else {
+                    entity.insert(bevy::light::NotShadowReceiver);
+                }
+            }
         } else {
             let (Some(mesh), Some(material)) = (mesh, material) else {
                 batch.clear(&mut self.commands);
                 return;
             };
-            let entity = self.commands.spawn((
+            let mut entity = self.commands.spawn((
                 Sprite,
                 Mesh3d(mesh),
                 MeshMaterial3d(material),
@@ -466,10 +476,14 @@ impl Painter<'_, '_> {
                 tag,
                 bevy::light::NotShadowCaster,
             ));
+            if !paint.shadowed {
+                entity.insert(bevy::light::NotShadowReceiver);
+            }
             batch.entity = Some(entity.id());
         }
         batch.size = Some((shape, size));
         batch.paint = Some(key);
+        batch.shadowed = paint.shadowed;
     }
 }
 

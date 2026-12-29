@@ -680,6 +680,9 @@ struct Emitters {
     eye: Vec3,
     /// How far the camera has gone.
     gone: f32,
+    /// How many particles emitters near enough kept in the air last frame
+    /// would keep there, without a budget.
+    wanted: f32,
 }
 
 const EMITTERS: [ClassKind; 4] =
@@ -773,6 +776,7 @@ impl Look {
             opaque: !carded && !self.additive && self.opacity.iter().all(|(_, a)| *a >= 0.999),
             two_sided: carded,
             additive: self.additive,
+            shadowed: true,
         }
     }
 }
@@ -817,12 +821,12 @@ fn update_particles(
     time: Res<Time>,
     mut emitters: ResMut<Emitters>,
     mut painter: Painter,
-    cameras: Query<&GlobalTransform, With<crate::view::CameraRig>>,
+    cameras: Query<(&GlobalTransform, Option<&Projection>), With<crate::view::CameraRig>>,
     quality: Option<Res<crate::view::GraphicsQuality>>,
     mut images: Option<ResMut<Assets<Image>>>,
     mut pictures: Local<EffectPictures>,
     mut puff: Local<Option<Handle<Image>>>,
-    mut order: Local<Vec<(f32, u32)>>,
+    mut order: Local<Vec<u64>>,
 ) {
     pictures.refresh(images.as_deref_mut());
     if puff.is_none()
@@ -835,7 +839,7 @@ fn update_particles(
         *m.entry(id).or_default() += n;
         m
     });
-    let camera = cameras.iter().next();
+    let (camera, projection) = cameras.iter().next().unzip();
     let eye = camera.map(|t| t.translation());
     let eye_turn = camera.map_or(Quat::IDENTITY, |t| t.rotation());
     let ahead = eye_turn * Vec3::NEG_Z;
@@ -846,7 +850,18 @@ fn update_particles(
             playlibre_instance::Vec3::new(ahead.x, ahead.y, ahead.z),
         )
     });
-    let share = quality.as_ref().map_or(1.0, |q| q.particles());
+    let phone = quality.as_ref().is_some_and(|q| q.is_phone());
+    let each = quality.as_ref().map_or(MAX_PARTICLES, |q| q.particles_each());
+    let crowd = match quality.as_ref().and_then(|q| q.particle_budget()) {
+        Some(budget) if emitters.wanted > budget as f32 => budget as f32 / emitters.wanted,
+        _ => 1.0,
+    };
+    let full = quality.as_ref().map_or(1.0, |q| q.particles());
+    let share = full * crowd;
+    let lens = match projection.flatten() {
+        Some(Projection::Perspective(p)) => 2.0 * (p.fov / 2.0).tan(),
+        _ => 1.4,
+    };
     let tree = engine.tree.borrow();
     let wind = to_bevy(crate::wind::global_wind(&tree));
     let emitters = &mut *emitters;
@@ -857,6 +872,7 @@ fn update_particles(
         emitters.eye = eye;
     }
     let gone = emitters.gone;
+    let mut wanted = 0.0;
     let mut rearranged = false;
     for (class, (ids, waits)) in EMITTERS.into_iter().zip(&mut emitters.lists) {
         let found = tree.descendants_of_class(tree.workspace(), class);
@@ -927,16 +943,19 @@ fn update_particles(
                 Some((was, _)) if raw_dt > 0.0 => (centre - was) / raw_dt,
                 _ => Vec3::ZERO,
             };
-            let far = eye.map_or(0.0, |e| e.distance(centre) - reach);
+            let away = eye.map_or(0.0, |e| e.distance(centre));
+            let far = away - reach;
             let near = eye.is_none() || far < 0.0;
             let mut count = if near { burst as usize } else { 0 };
             if enabled && near {
-                *carry += s.rate.max(0.0) * share * dt;
+                let thin = if phone { thinned(away, reach) } else { 1.0 };
+                wanted += s.rate.max(0.0) * full * thin * (s.life.0 + s.life.1) / 2.0;
+                *carry += s.rate.max(0.0) * share * thin * dt;
                 let whole = carry.floor();
                 *carry -= whole;
                 count += whole as usize;
             }
-            let mut count = count.min(MAX_PARTICLES.saturating_sub(particles.len()));
+            let mut count = count.min(each.saturating_sub(particles.len()));
             let own = match s.picture.as_deref().filter(|_| images.is_some()).map(|p| pictures.get(p)) {
                 Some(crate::pictures::Got::Ready(p)) => Some(p),
                 Some(crate::pictures::Got::Loading) => {
@@ -1018,13 +1037,18 @@ fn update_particles(
                 p.turn += p.turn_speed * dt;
                 true
             });
-            let paint = s.look.paint(picture);
-            // See-through ones are drawn from the farthest to the nearest.
+            let mut paint = s.look.paint(picture);
+            paint.shadowed = paint.opaque || !phone;
+            // See-through ones are drawn from the farthest to the nearest,
+            // unless they all fit in a small spot on a phone's screen.
             order.clear();
-            order.extend(particles.iter().enumerate().map(|(i, p)| (p.pos.dot(ahead), i as u32)));
-            if !paint.opaque && !paint.additive {
-                order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            if !paint.opaque && !paint.additive && !(phone && size * 2.0 < away * lens * SMALL) {
+                order.extend(particles.iter().enumerate().map(|(i, p)| sort_key(p.pos.dot(ahead), i)));
+                order.sort_unstable();
+            } else {
+                order.extend(0..particles.len() as u64);
             }
+            let fade = eye.filter(|_| phone && !paint.opaque);
             let shape = match (carded, s.look.cube) {
                 (true, _) => Shape::Card,
                 (_, true) => Shape::Cube,
@@ -1032,11 +1056,18 @@ fn update_particles(
             };
             let brightest = colours.brightest;
             painter.draw(batch, shape, &paint, colours, |pieces| {
-                for (_, i) in order.iter() {
-                    let p = &particles[*i as usize];
+                for key in order.iter() {
+                    let p = &particles[*key as u32 as usize];
                     let t = p.age / p.life;
                     let size = sample_number(&s.size, t);
-                    let colour = pack_colour(s.look.at(t), brightest);
+                    let mut look = s.look.at(t);
+                    if let Some(e) = fade {
+                        look.alpha *= near_fade(size / (e.distance(p.pos) * lens));
+                        if look.alpha <= 0.0 {
+                            continue;
+                        }
+                    }
+                    let colour = pack_colour(look, brightest);
                     let (turn, frame) = if carded {
                         let frame = book.frame(p.age, p.life, p.rate, p.first, p.seed);
                         (
@@ -1055,6 +1086,7 @@ fn update_particles(
             });
         }
     }
+    emitters.wanted = wanted;
     if !rearranged {
         return;
     }
@@ -1066,6 +1098,31 @@ fn update_particles(
         emitter.batch.clear(&mut painter.commands);
         false
     });
+}
+
+/// Emitters smaller than this share of a phone's screen draw their
+/// see-through particles in any order.
+const SMALL: f32 = 0.05;
+
+/// A sort key putting the farthest first.
+fn sort_key(ahead: f32, i: usize) -> u64 {
+    let bits = ahead.to_bits();
+    let ordered = if bits >> 31 == 1 { !bits } else { bits | 1 << 31 };
+    u64::from(!ordered) << 32 | i as u64
+}
+
+/// How much of a phone's particles an emitter `away` studs off sends out:
+/// all up close, half at the edge of `reach`.
+pub fn thinned(away: f32, reach: f32) -> f32 {
+    const CLOSE: f32 = 60.0;
+    1.0 - 0.5 * ((away - CLOSE) / (reach - CLOSE).max(1.0)).clamp(0.0, 1.0)
+}
+
+/// How much of a particle shows on a phone when it is `cover` of the
+/// screen high: those filling the screen fade out, so they don't draw
+/// every pixel over and over.
+pub fn near_fade(cover: f32) -> f32 {
+    ((0.8 - cover) / 0.4).clamp(0.0, 1.0)
 }
 
 /// Which way a picture particle's card faces: towards the camera (turned
@@ -1102,4 +1159,32 @@ pub fn particle_count(world: &World) -> usize {
 /// the default) or Occluded (1), as the public API docs number them.
 pub fn highlight_on_top(tree: &InstanceTree, id: InstanceId) -> bool {
     kept_number(tree, id, "DepthMode").is_none_or(|mode| mode as i64 != 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn farthest_sort_first() {
+        let mut keys: Vec<u64> =
+            [-3.0, 10.0, 0.0, -0.5, 2.5].iter().enumerate().map(|(i, d)| sort_key(*d, i)).collect();
+        keys.sort_unstable();
+        assert_eq!(keys.iter().map(|k| *k as u32).collect::<Vec<_>>(), [1, 4, 2, 3, 0]);
+    }
+
+    #[test]
+    fn far_emitters_send_out_fewer() {
+        assert_eq!(thinned(20.0, 300.0), 1.0);
+        assert_eq!(thinned(300.0, 300.0), 0.5);
+        assert_eq!(thinned(900.0, 300.0), 0.5);
+        assert!(thinned(180.0, 300.0) < 1.0);
+    }
+
+    #[test]
+    fn screen_filling_particles_fade() {
+        assert_eq!(near_fade(0.1), 1.0);
+        assert!((near_fade(0.6) - 0.5).abs() < 1e-5);
+        assert_eq!(near_fade(1.5), 0.0);
+    }
 }
