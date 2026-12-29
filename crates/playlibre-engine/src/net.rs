@@ -69,8 +69,10 @@ pub const DEFAULT_PORT: u16 = 7420;
 /// 16: parts fall to -500 by default, and anchored parts can be conveyors.
 /// 18: a player's computer moves the vehicle they drive, and loose parts
 ///     that joints hold together.
-pub const PROTOCOL: u64 = 18;
+/// 19: the parts a player's computer moves go as binary datagrams.
+pub const PROTOCOL: u64 = 19;
 /// Messages longer than this many bytes are sent compressed.
+const PACK_OVER: usize = 256;
 pub(crate) const COMPRESS_OVER: usize = 4096;
 /// How hard messages sent while playing are compressed.
 const QUICK: flate2::Compression = flate2::Compression::new(2);
@@ -105,6 +107,8 @@ const TURNS_EVERY: Duration = Duration::from_millis(15);
 /// in every frame while it walks: about 60 times a second.
 const STEPS_EVERY: Duration = Duration::from_millis(12);
 const MOVES_ON_WAY: usize = 6;
+const ACKS_EVERY: Duration = Duration::from_millis(50);
+const ACKS_AT_ONCE: usize = 8;
 const READ_BUDGET: usize = 1024 * 1024;
 const CHUNK: usize = 500;
 const APPLY_BUDGET: Duration = Duration::from_millis(8);
@@ -1133,7 +1137,7 @@ pub(crate) fn encode_line(line: Vec<u8>) -> std::sync::Arc<[u8]> {
 }
 
 fn encode_with(line: Vec<u8>, level: flate2::Compression) -> std::sync::Arc<[u8]> {
-    match (line.len() > COMPRESS_OVER).then(|| deflate_with(&line, level)).flatten() {
+    match (line.len() > PACK_OVER).then(|| deflate_with(&line, level)).flatten() {
         Some(packed) if packed.len() < line.len() => packed.into(),
         _ => line.into(),
     }
@@ -1756,6 +1760,7 @@ pub(crate) struct Joined {
     motion_at: HashMap<InstanceId, u64>,
     bases: snap::Bases,
     acks: Vec<u64>,
+    acked_at: Option<Instant>,
     owned: HashSet<u64>,
     /// Every part we move: those and what they carry.
     drives: HashSet<InstanceId>,
@@ -2542,7 +2547,14 @@ impl StepChanges {
     /// Sends the step to `peer`: the operations after an `at` with the
     /// step's number and the host's clock, then the moves as snapshots on
     /// its datagram lane when that works, on the connection otherwise.
-    fn send(&mut self, peer: &mut Peer, udp: Option<&UdpSocket>, now: Instant, near: Option<Vec3>) {
+    fn send(
+        &mut self,
+        peer: &mut Peer,
+        udp: Option<&UdpSocket>,
+        now: Instant,
+        near: Option<Vec3>,
+        theirs: impl Fn(InstanceId) -> bool,
+    ) {
         let step = self.step;
         let behind = peer.behind();
         let line = self.fast_line();
@@ -2553,7 +2565,7 @@ impl StepChanges {
         let moves: Vec<(u64, [f32; 6])> = self
             .motion
             .iter()
-            .filter(|m| near.is_none_or(|at| nearby(step, m, at, peer.near)))
+            .filter(|m| !theirs(m.id) && near.is_none_or(|at| nearby(step, m, at, peer.near)))
             .map(|m| {
                 let (p, o) = (m.position, m.orientation);
                 (m.id.to_bits(), [p.x, p.y, p.z, o.x, o.y, o.z])
@@ -3962,9 +3974,13 @@ impl Joined {
     }
 
     fn send_acks(&mut self, now: Instant) {
-        if self.acks.is_empty() {
+        if self.acks.is_empty()
+            || self.acks.len() < ACKS_AT_ONCE
+                && self.acked_at.is_some_and(|at| now.saturating_duration_since(at) < ACKS_EVERY)
+        {
             return;
         }
+        self.acked_at = Some(now);
         for body in snap::acks(&std::mem::take(&mut self.acks), lane::ROOM) {
             self.send_fast_bytes(&body, now);
         }
@@ -4180,16 +4196,28 @@ impl Joined {
                 continue;
             }
             self.sent_parts.insert(id, row);
-            let mut r = vec![json!(bits)];
-            r.extend(row.iter().map(|x| short(*x)));
-            rows.push(Json::Array(r));
+            rows.push((bits, row));
+        }
+        if fast {
+            let mut n = self.part_moves;
+            let bodies = snap::write_parts(&rows, lane::ROOM, || {
+                n += 1;
+                n
+            });
+            self.part_moves = n;
+            if bodies.iter().all(|(body, _)| self.send_fast_bytes(body, now)) {
+                return;
+            }
         }
         for chunk in rows.chunks(PARTS_PER_MESSAGE) {
             self.part_moves += 1;
-            let message = json!({ "t": "pm", "n": self.part_moves, "p": chunk });
-            if !self.send_fast(&message, now) {
-                self.conn.send(&message);
-            }
+            let p: Vec<Json> = chunk
+                .iter()
+                .map(|(bits, row)| {
+                    Json::Array(std::iter::once(json!(bits)).chain(row.iter().map(|x| short(*x))).collect())
+                })
+                .collect();
+            self.conn.send(&json!({ "t": "pm", "n": self.part_moves, "p": p }));
         }
     }
 
@@ -4383,6 +4411,10 @@ fn move_json(input: CharacterInput) -> Json {
 /// A number as a message carries it, to a thousandth.
 fn short(x: f32) -> Json {
     json!((f64::from(x) * 1000.0).round() / 1000.0)
+}
+
+fn exact(x: f32) -> Json {
+    json!(x.to_string().parse::<f64>().unwrap_or(f64::from(x)))
 }
 
 fn pose_from(v: [f32; 6]) -> (Vec3, Vec3) {
@@ -4648,6 +4680,7 @@ impl PlaySession {
             motion_at: HashMap::new(),
             bases: snap::Bases::default(),
             acks: Vec::new(),
+            acked_at: None,
             owned: HashSet::new(),
             drives: HashSet::new(),
             riding: None,
@@ -5261,9 +5294,18 @@ impl PlaySession {
                     }
                     continue;
                 }
-                if peer.fast_in.len() < MOST_DATAGRAMS_IN
-                    && let Ok(message) = serde_json::from_slice::<Json>(&body)
-                {
+                if peer.fast_in.len() >= MOST_DATAGRAMS_IN {
+                    continue;
+                }
+                if let Some((n, rows)) = snap::read_parts(&body) {
+                    let p: Vec<Json> = rows
+                        .into_iter()
+                        .map(|(bits, row)| {
+                            Json::Array(std::iter::once(json!(bits)).chain(row.map(|x| json!(x))).collect())
+                        })
+                        .collect();
+                    peer.fast_in.push(json!({ "t": "pm", "n": n, "p": p }));
+                } else if let Ok(message) = serde_json::from_slice::<Json>(&body) {
                     peer.fast_in.push(message);
                 }
             }
@@ -5892,7 +5934,9 @@ impl PlaySession {
                 peer.send(json!({ "t": "you", "player": bits(player) }));
                 peer.fresh = false;
             } else if let Some(changes) = &mut changes {
-                changes.send(peer, host.udp.as_ref(), now, centres.get(&player).copied());
+                let owned = &self.owners.owned;
+                let theirs = |id| owned.get(&id).is_some_and(|o| o.player == player && o.heard);
+                changes.send(peer, host.udp.as_ref(), now, centres.get(&player).copied(), theirs);
             }
             send_events(peer, player, &messages, &events, false, host.udp.as_ref(), now);
             peer.pump();
@@ -5987,11 +6031,14 @@ impl PlaySession {
                 peer.stream.take_motion(host.stamp.unwrap_or_else(host_clock));
             } else if !wait {
                 let ops = peer.stream.delta_streamed(&t, &focus);
+                let owned = &self.owners.owned;
+                let theirs = |id| owned.get(&id).is_some_and(|o| o.player == player && o.heard);
                 StepChanges::new(&mut peer.stream, ops, host.stamp.unwrap_or_else(host_clock)).send(
                     peer,
                     host.udp.as_ref(),
                     now,
                     None,
+                    theirs,
                 );
             }
             if !wait {
@@ -6874,21 +6921,21 @@ impl PlaySession {
         let flat = |(p, o): (Vec3, Vec3)| [p.x, p.y, p.z, o.x, o.y, o.z];
         for (player, part) in &drops {
             let mut row = vec![json!(bits(*part))];
-            row.extend(flat(t.pose(*part).unwrap_or_default()).map(|x| json!(x)));
+            row.extend(flat(t.pose(*part).unwrap_or_default()).map(exact));
             news.entry(*player).or_default().drop.push(Json::Array(row));
         }
         for (player, part) in &adds {
             let Some(own) = owned.get(part) else { continue };
             let (v, w) = (own.velocity, own.spin);
             let mut row = vec![json!(bits(*part))];
-            row.extend(flat(own.placed).into_iter().chain([v.x, v.y, v.z, w.x, w.y, w.z]).map(|x| json!(x)));
+            row.extend(flat(own.placed).into_iter().chain([v.x, v.y, v.z, w.x, w.y, w.z]).map(exact));
             let news = news.entry(*player).or_default();
             news.add.push(Json::Array(row));
             let mut with = vec![json!(bits(own.unit)), json!(bits(*part))];
             for p in &own.parts {
                 let offset = welds.offset_of(*p).unwrap_or_default();
                 let mut row = vec![json!(bits(*p))];
-                row.extend(flat((offset.pos, offset.rot.to_orientation())).map(|x| json!(x)));
+                row.extend(flat((offset.pos, offset.rot.to_orientation())).map(exact));
                 with.push(Json::Array(row));
             }
             news.with.push(Json::Array(with));
@@ -7894,7 +7941,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (18, 16103249109964775563),
+            (19, 16103249109964775563),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }

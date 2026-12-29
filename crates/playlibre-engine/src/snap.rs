@@ -320,6 +320,90 @@ pub(crate) fn read_acks(body: &[u8]) -> Option<Vec<u64>> {
     Some(seqs)
 }
 
+pub(crate) const PARTS: u8 = 0x04;
+const SPEED_SCALE: f32 = 512.0;
+const MOST: i64 = 1 << 40;
+
+pub(crate) type Row = [f32; 12];
+
+fn quantize_row(row: &Row) -> Option<[i64; 12]> {
+    if !row.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let fixed = |v: f32, scale: f32| ((v * scale).round() as i64).clamp(-MOST, MOST);
+    Some(std::array::from_fn(|i| match i {
+        0..3 => fixed(row[i], SCALE),
+        3..6 => turn(row[i]),
+        _ => fixed(row[i], SPEED_SCALE),
+    }))
+}
+
+pub(crate) fn write_parts(
+    rows: &[(u64, Row)],
+    room: usize,
+    mut n: impl FnMut() -> u64,
+) -> Vec<(Vec<u8>, usize)> {
+    let mut order: Vec<(u64, [i64; 12])> =
+        rows.iter().filter_map(|(bits, row)| Some((*bits, quantize_row(row)?))).collect();
+    order.sort_unstable_by_key(|(bits, _)| *bits);
+    let mut out: Vec<(Vec<u8>, usize)> = Vec::new();
+    let mut entry = Vec::with_capacity(64);
+    let (mut last_bits, mut last_at) = (0u64, [0i64; 3]);
+    for (bits, q) in order {
+        let write = |entry: &mut Vec<u8>, last_bits: u64, last_at: [i64; 3]| {
+            entry.clear();
+            write_varint(entry, bits - last_bits);
+            let d: [i64; 12] = std::array::from_fn(|i| if i < 3 { q[i] - last_at[i] } else { q[i] });
+            let flags = d.iter().enumerate().filter(|(_, d)| **d != 0).fold(0u64, |f, (i, _)| f | 1 << i);
+            write_varint(entry, flags);
+            for d in d.into_iter().filter(|d| *d != 0) {
+                write_varint(entry, zigzag(d));
+            }
+        };
+        write(&mut entry, last_bits, last_at);
+        if out.last().is_none_or(|(b, _)| b.len() + entry.len() > room) {
+            let mut body = vec![PARTS];
+            write_varint(&mut body, n());
+            out.push((body, 0));
+            write(&mut entry, 0, [0; 3]);
+        }
+        if let Some((body, count)) = out.last_mut() {
+            body.extend_from_slice(&entry);
+            *count += 1;
+        }
+        (last_bits, last_at) = (bits, [q[0], q[1], q[2]]);
+    }
+    out
+}
+
+pub(crate) fn read_parts(body: &[u8]) -> Option<(u64, Vec<(u64, Row)>)> {
+    let mut rest = body.strip_prefix(&[PARTS])?;
+    let n = read_varint(&mut rest)?;
+    let mut rows = Vec::new();
+    let (mut last_bits, mut last_at) = (0u64, [0i64; 3]);
+    while !rest.is_empty() {
+        let bits = last_bits.checked_add(read_varint(&mut rest)?)?;
+        let flags = read_varint(&mut rest)?;
+        let mut q = [0i64; 12];
+        for (i, q) in q.iter_mut().enumerate() {
+            if flags & (1 << i) != 0 {
+                *q = unzigzag(read_varint(&mut rest)?).clamp(-MOST, MOST);
+            }
+        }
+        for i in 0..3 {
+            q[i] = (q[i] + last_at[i]).clamp(-MOST, MOST);
+        }
+        (last_bits, last_at) = (bits, [q[0], q[1], q[2]]);
+        let row = std::array::from_fn(|i| match i {
+            0..3 => (q[i] as f64 / f64::from(SCALE)) as f32,
+            3..6 => wrap(q[i]) as f32 / 100.0,
+            _ => q[i] as f32 / SPEED_SCALE,
+        });
+        rows.push((bits, row));
+    }
+    Some((n, rows))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,5 +586,65 @@ mod tests {
             body[0] = ACK;
             let _ = read_acks(&body);
         }
+    }
+
+    #[test]
+    fn part_moves_fill_datagrams_and_read_back_close() {
+        let rows: Vec<(u64, Row)> = (0..100u64)
+            .map(|i| {
+                let f = i as f32;
+                let bits = (i % 3) << 32 | (i * 7 + 40);
+                (
+                    bits,
+                    [
+                        f * 2.5 - 30.0,
+                        1.5,
+                        f * 0.25,
+                        0.0,
+                        f * 3.4 - 170.0,
+                        0.0,
+                        8.0,
+                        0.0,
+                        -0.01 * f,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ],
+                )
+            })
+            .collect();
+        let mut n = 0;
+        let bodies = write_parts(&rows, 400, || {
+            n += 1;
+            n
+        });
+        assert!(bodies.len() > 1 && bodies.iter().all(|(b, _)| b.len() <= 400));
+        assert_eq!(bodies.iter().map(|(_, c)| c).sum::<usize>(), rows.len());
+        let mut read = Vec::new();
+        for (i, (body, count)) in bodies.iter().enumerate() {
+            let (seq, got) = read_parts(body).unwrap();
+            assert_eq!((seq, got.len()), (i as u64 + 1, *count));
+            read.extend(got);
+        }
+        read.sort_by_key(|(bits, _)| *bits);
+        let mut want = rows.clone();
+        want.sort_by_key(|(bits, _)| *bits);
+        for ((a, x), (b, y)) in read.iter().zip(&want) {
+            assert_eq!(a, b);
+            for (i, (x, y)) in x.iter().zip(y).enumerate() {
+                assert!((x - y).abs() < if (3..6).contains(&i) { 0.006 } else { 0.002 }, "{i}: {x} {y}");
+            }
+        }
+        let json: usize = rows.iter().map(|(_, r)| 13 + r.len() * 7).sum();
+        assert!(bodies.iter().map(|(b, _)| b.len()).sum::<usize>() * 3 < json);
+    }
+
+    #[test]
+    fn broken_part_moves_read_as_nothing() {
+        assert!(read_parts(&[PARTS]).is_none());
+        assert!(read_parts(&[PARTS, 1, 5, 0xFF]).is_none());
+        assert!(read_parts(&[MARK, 1]).is_none());
+        let rows = [(9u64, [f32::INFINITY; 12])];
+        assert!(write_parts(&rows, 400, || 1).is_empty());
     }
 }
