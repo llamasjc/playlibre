@@ -1433,6 +1433,7 @@ impl Plugin for RenderPlugin {
             .init_resource::<crate::devices::PadsInMenu>()
             .init_resource::<Walking>()
             .init_resource::<Turning>()
+            .init_resource::<Trackpad>()
             .add_systems(Update, (camera_controls, play_input, forward_keys).chain().in_set(EngineSet::Input))
             .init_resource::<crate::mesh_files::MeshFiles>()
             .init_resource::<MeshTextures>()
@@ -4402,6 +4403,11 @@ fn use_mesh_textures(
 #[derive(Resource, Default)]
 pub struct Turning(pub bool);
 
+#[derive(Resource, Default)]
+pub struct Trackpad(pub bool);
+
+const TRACKPAD_TURN: f32 = 0.004;
+
 /// A mouse move this far in one frame in a browser is the jump some take
 /// when the pointer locks or unlocks, not the player's hand.
 const MOST_WEB_MOVE: f32 = 600.0;
@@ -4422,6 +4428,7 @@ fn camera_controls(
     mut turning: ResMut<Turning>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
     mut motion_between: ResMut<crate::between::Motion>,
+    (mut pinches, trackpad): (MessageReader<bevy::input::gestures::PinchGesture>, Res<Trackpad>),
 ) {
     let scripted = engine.is_playing()
         && !capture.keyboard
@@ -4439,13 +4446,18 @@ fn camera_controls(
     touch.look = Vec2::ZERO;
     motion_between.turning = false;
     motion_between.turn_rate = pad.look * crate::devices::LOOK_SPEED;
-    let scroll_lines = if capture.pointer {
-        0.0
+    let pinch: f32 = pinches.read().map(|p| crate::camera::pinch_lines(p.0)).sum();
+    let swiping = if WEB { trackpad.0 } else { scroll.unit == MouseScrollUnit::Pixel };
+    let (scroll_lines, swipe, pinch) = if capture.pointer {
+        (0.0, Vec2::ZERO, 0.0)
+    } else if swiping {
+        (0.0, scroll.delta * TRACKPAD_TURN, pinch)
     } else {
-        match scroll.unit {
+        let lines = match scroll.unit {
             MouseScrollUnit::Line => scroll.delta.y,
             MouseScrollUnit::Pixel => scroll.delta.y / 40.0,
-        }
+        };
+        (lines, Vec2::ZERO, pinch)
     };
     for (mut rig, mut transform) in &mut rigs {
         // In first person the mouse looks round without a button held.
@@ -4455,11 +4467,12 @@ fn camera_controls(
             rig.yaw -= delta.x * crate::camera::MOUSE_TURN.0;
             rig.pitch -= delta.y * crate::camera::MOUSE_TURN.1;
         }
-        rig.yaw -= turn.x;
-        rig.pitch = (rig.pitch + turn.y).clamp(-crate::camera::MOST_PITCH, crate::camera::MOST_PITCH);
+        rig.yaw -= turn.x + swipe.x;
+        rig.pitch =
+            (rig.pitch + turn.y - swipe.y).clamp(-crate::camera::MOST_PITCH, crate::camera::MOST_PITCH);
         // Following, the comma and full stop keys swing the camera round
         // in steps, and I and O zoom, as well as the mouse.
-        let mut zoom_lines = scroll_lines + pad_zoom;
+        let mut zoom_lines = scroll_lines + pad_zoom + pinch;
         rig.yaw += pad.swing * std::f32::consts::FRAC_PI_4;
         if rig.mode == CameraMode::Follow && !capture.keyboard {
             if keys.just_pressed(KeyCode::Comma) {
@@ -4504,9 +4517,9 @@ fn camera_controls(
                     transform.translation +=
                         dir.normalize_or_zero() * rig.fly_speed * boost * time.delta_secs();
                 }
-                if scroll_lines != 0.0 {
+                if scroll_lines + pinch != 0.0 {
                     let fwd = transform.forward().as_vec3();
-                    transform.translation += fwd * scroll_lines * 3.0;
+                    transform.translation += fwd * (scroll_lines + pinch) * 3.0;
                 }
             }
             CameraMode::Follow => {

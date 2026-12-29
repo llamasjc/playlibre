@@ -159,6 +159,22 @@ impl Stats {
     }
 }
 
+pub fn trackpad(
+    mut trackpad: ResMut<playlibre_engine::view::Trackpad>,
+    mut input: ResMut<playlibre_engine::devices::VirtualInput>,
+) {
+    use wasm_bindgen::JsCast;
+    let Some(window) = web_sys::window() else { return };
+    let flag = js_sys::Reflect::get(&window, &"playlibreTrackpad".into()).ok().and_then(|v| v.as_bool());
+    trackpad.0 = flag.unwrap_or(false);
+    let pinch = js_sys::Reflect::get(&window, &"playlibrePinch".into())
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+        .and_then(|f| f.call0(&wasm_bindgen::JsValue::NULL).ok())
+        .and_then(|v| v.as_f64());
+    input.zoom += pinch.unwrap_or(0.0) as f32;
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn play_ui(
     mut contexts: EguiContexts,

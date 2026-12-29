@@ -456,6 +456,45 @@ addEventListener('beforeunload', (e) => {
   if (joined && !leaving && !window.playlibreLeaving) e.preventDefault();
 });
 
+let pinch = 0;
+let pinchScale = 0;
+window.playlibreTrackpad = false;
+window.playlibrePinch = () => {
+  const lines = pinch / Math.log(1.25);
+  pinch = 0;
+  return lines;
+};
+
+addEventListener(
+  'wheel',
+  (e) => {
+    if (e.target !== $('game')) return;
+    if (e.ctrlKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!pinchScale) pinch -= (e.deltaMode === 1 ? e.deltaY * 20 : e.deltaY) / 100;
+      return;
+    }
+    window.playlibreTrackpad =
+      e.deltaMode === 0 && (e.deltaX !== 0 || (e.wheelDeltaY ? e.wheelDeltaY % 120 !== 0 : !Number.isInteger(e.deltaY)));
+  },
+  { capture: true, passive: false },
+);
+
+addEventListener('gesturestart', (e) => {
+  e.preventDefault();
+  pinchScale = 1;
+});
+addEventListener('gesturechange', (e) => {
+  e.preventDefault();
+  if (e.scale > 0 && pinchScale) pinch += Math.log(e.scale / pinchScale);
+  pinchScale = e.scale;
+});
+addEventListener('gestureend', (e) => {
+  e.preventDefault();
+  pinchScale = 0;
+});
+
 addEventListener('keydown', (e) => {
   if (e.key === 'F1' || (e.shiftKey && e.key === 'F11')) e.preventDefault();
 });

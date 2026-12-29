@@ -46,6 +46,10 @@ pub fn zoom(distance: f32, lines: f32) -> f32 {
     zoomed.clamp(MIN_DISTANCE, MAX_DISTANCE)
 }
 
+pub fn pinch_lines(delta: f32) -> f32 {
+    -(1.0 + delta).max(0.01).ln() / 0.8f32.ln()
+}
+
 /// Moves a distance towards the one wanted, smoothly but quickly.
 pub fn ease(distance: f32, wanted: f32, dt: f32) -> f32 {
     if (wanted - distance).abs() < 0.01 {
@@ -184,6 +188,8 @@ mod tests {
         assert_eq!(zoom(2.2, 1.0), MIN_DISTANCE);
         assert_eq!(zoom(MIN_DISTANCE, -1.0), 2.0);
         assert_eq!(zoom(120.0, -3.0), MAX_DISTANCE);
+        assert!((zoom(10.0, pinch_lines(0.25)) - 8.0).abs() < 1e-4);
+        assert!(pinch_lines(-0.2) < 0.0);
         let mut d = 4.0;
         for _ in 0..60 {
             d = ease(d, 10.0, 1.0 / 60.0);
