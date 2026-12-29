@@ -599,6 +599,7 @@ pub(crate) struct Host {
     /// On one computer, the terrain as the server's scripts see it, once a
     /// LocalScript has changed it.
     pub(crate) server_voxels: RefCell<Option<playlibre_instance::voxels::Voxels>>,
+    pub(crate) server_poses: RefCell<foldhash::HashMap<InstanceId, CFrame>>,
     /// Parallel Luau (see [`crate::lanes`]): what this VM shares with the
     /// others, its own queues, and (in the main VM) the lanes.
     pub(crate) lanes: crate::lanes::HostLanes,
@@ -1715,22 +1716,70 @@ pub(crate) fn has_cframe(class: ClassKind) -> bool {
 pub(crate) fn part_cframe(lua: &Lua, id: InstanceId) -> mlua::Result<CFrame> {
     let host = host(lua);
     let tree = host.tree.borrow();
+    if let Some(cf) = server_pose(host, &tree, id) {
+        return Ok(cf);
+    }
     let pos = tree.get_vec3(id, Property::Position).ok_or_else(|| tree_err(TreeError::Dead(id)))?;
     let orientation = tree.get_vec3(id, Property::Orientation).unwrap_or_default();
     Ok(CFrame::new(pos, Rotation::from_orientation(orientation)))
 }
 
-pub(crate) fn note_move(host: &Host, id: InstanceId) {
+pub(crate) fn note_move(host: &Host, tree: &playlibre_instance::InstanceTree, id: InstanceId) {
     if let (Some(watched), false) = host.watched.get()
         && watched == id
     {
         host.watched.set((Some(watched), true));
     }
+    if host.net.borrow().role == crate::net::NetRole::Client {
+        return;
+    }
+    match side_of(host, tree) {
+        Some(Side::Client) if tree.get_bool(id, Property::Anchored) == Some(true) => {
+            if let Some(cf) = tree.part_cframe(id) {
+                host.server_poses.borrow_mut().entry(id).or_insert(cf);
+            }
+        }
+        Some(Side::Server) if !host.server_poses.borrow().is_empty() => {
+            host.server_poses.borrow_mut().remove(&id);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn server_pose(
+    host: &Host,
+    tree: &playlibre_instance::InstanceTree,
+    id: InstanceId,
+) -> Option<CFrame> {
+    let mut poses = host.server_poses.try_borrow_mut().ok()?;
+    let cf = *poses.get(&id)?;
+    if tree.get_bool(id, Property::Anchored) != Some(true) {
+        poses.remove(&id);
+        return None;
+    }
+    (side_of(host, tree) == Some(Side::Server)).then_some(cf)
+}
+
+pub(crate) fn server_value(
+    host: &Host,
+    tree: &playlibre_instance::InstanceTree,
+    id: InstanceId,
+    property: Property,
+) -> Option<PropertyValue> {
+    if host.server_poses.try_borrow().ok()?.is_empty() {
+        return None;
+    }
+    let cf = server_pose(host, tree, id)?;
+    match property {
+        Property::Position => Some(PropertyValue::Vec3(cf.pos)),
+        Property::Orientation => Some(PropertyValue::Vec3(cf.rot.to_orientation())),
+        _ => None,
+    }
 }
 
 pub(crate) fn set_part_cframe(lua: &Lua, id: InstanceId, cf: CFrame) -> mlua::Result<()> {
     let host = host(lua);
-    note_move(host, id);
+    note_move(host, &host.tree.borrow(), id);
     let mut tree = host.tree.borrow_mut();
     if tree.class(id) == Ok(ClassKind::Camera) && tree.parent(id).ok().flatten() == Some(tree.workspace()) {
         host.camera_set.set(true);
@@ -2101,7 +2150,7 @@ impl UserData for LuaInstance {
             for part in parts {
                 let (pos, turn) = tree.pose(part).ok_or_else(|| tree_err(TreeError::Dead(part)))?;
                 let cf = delta * CFrame::new(pos, Rotation::from_orientation(turn));
-                note_move(host, part);
+                note_move(host, &tree, part);
                 tree.set_pose(part, cf.pos, cf.rot.to_orientation()).map_err(tree_err)?;
             }
             Ok(())
@@ -2192,7 +2241,13 @@ impl UserData for LuaInstance {
                         names::property_name(property)
                     )));
                 }
-                let value = host(lua).tree.borrow().get(id, property);
+                let value = {
+                    let tree = host(lua).tree.borrow();
+                    match server_value(host(lua), &tree, id, property) {
+                        Some(value) => Ok(value),
+                        None => tree.get(id, property),
+                    }
+                };
                 match value {
                     Ok(value) => {
                         if class != ClassKind::Other
@@ -2721,7 +2776,7 @@ fn set_heard_now(
     let heard_now = is_value_object(class) && names::property_name(property) == "Value";
     let before = heard_now.then(|| host(lua).tree.borrow().get(id, property).ok()).flatten();
     if matches!(property, Property::Position | Property::Orientation) {
-        note_move(host(lua), id);
+        note_move(host(lua), &host(lua).tree.borrow(), id);
     }
     host(lua).tree.borrow_mut().set(id, property, value).map_err(tree_err)?;
     if !heard_now || host(lua).tree.borrow().get(id, property).ok() == before {
@@ -3571,6 +3626,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         destroys_seen: Cell::new(None),
         part_index: shares.part_index,
         server_voxels: RefCell::new(None),
+        server_poses: RefCell::default(),
         tweens: RefCell::default(),
         playback_states: RefCell::default(),
         memory_limit: Cell::new(crate::device_memory_limit()),
@@ -4526,6 +4582,10 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
         let host = host(lua);
         let tree = host.tree.borrow();
         drop(part_index(host, &tree));
+        let mut poses = host.server_poses.borrow_mut();
+        if !poses.is_empty() {
+            poses.retain(|id, _| tree.is_destroyed(*id) == Ok(false));
+        }
     }
     let now = {
         let host = host(lua);

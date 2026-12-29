@@ -733,7 +733,9 @@ fn read(host: &Host, id: InstanceId, key: &[u8]) -> Option<Read> {
         if !crate::bindings::has_cframe(class) {
             return None;
         }
-        return cframe_of(&tree, id).map(Read::CFrame);
+        return crate::bindings::server_pose(host, &tree, id)
+            .or_else(|| cframe_of(&tree, id))
+            .map(Read::CFrame);
     }
     let ask = match key {
         b"AbsoluteSize" => Some(Ask::Size),
@@ -762,6 +764,9 @@ fn read(host: &Host, id: InstanceId, key: &[u8]) -> Option<Read> {
     };
     if property == Property::Padding && names::differs(property, tree.extras(id).ok()?.get(names::STAND_IN)) {
         return None;
+    }
+    if let Some(PropertyValue::Vec3(v)) = crate::bindings::server_value(host, &tree, id, property) {
+        return Some(Read::Vector(v));
     }
     Some(match tree.get(id, property).ok()? {
         PropertyValue::Bool(b) => Read::Bool(b),
@@ -810,7 +815,9 @@ fn read_known(host: &Host, id: InstanceId, atom: usize) -> Option<Read> {
         known::PARENT => return tree.parent(id).ok()?.map(Read::Instance),
         known::CLASS_NAME => return Some(Read::Static(kind_name(kind))),
         known::CFRAME if crate::bindings::has_cframe(class) => {
-            return cframe_of(&tree, id).map(Read::CFrame);
+            return crate::bindings::server_pose(host, &tree, id)
+                .or_else(|| cframe_of(&tree, id))
+                .map(Read::CFrame);
         }
         known::C0 => return joint_half(&tree, id, class, names::joint::C0).map(Read::CFrame),
         known::C1 => return joint_half(&tree, id, class, names::joint::C1).map(Read::CFrame),
@@ -824,6 +831,9 @@ fn read_known(host: &Host, id: InstanceId, atom: usize) -> Option<Read> {
         _ => {}
     }
     let property = Members::known(&host.fast.known, class as usize, atom)?;
+    if let Some(PropertyValue::Vec3(v)) = crate::bindings::server_value(host, &tree, id, property) {
+        return Some(Read::Vector(v));
+    }
     Some(match tree.value(id, property)? {
         PropertyValue::Bool(b) => Read::Bool(*b),
         PropertyValue::Number(n) => Read::Number(*n),
@@ -1484,13 +1494,10 @@ fn write(host: &Host, id: InstanceId, atom: Option<usize>, key: &[u8], given: Gi
         }
     }
     let Some(value) = incoming(property, class.starting_value(property), given) else { return false };
-    if tree.set(id, property, value).is_err() {
-        return false;
-    }
     if matches!(property, Property::Position | Property::Orientation) {
-        crate::bindings::note_move(host, id);
+        crate::bindings::note_move(host, &tree, id);
     }
-    true
+    tree.set(id, property, value).is_ok()
 }
 
 /// `thing.key = given`, if it can be done without calling anything.
@@ -1542,12 +1549,11 @@ unsafe fn cframe_at(state: *mut ffi::lua_State, at: c_int, meta: c_int) -> Optio
 }
 
 fn pose(host: &Host, tree: &mut InstanceTree, id: InstanceId, cf: CFrame) -> bool {
-    let done = tree.class(id).is_ok_and(ClassKind::is_physical)
-        && tree.set_pose(id, cf.pos, cf.rot.to_orientation()).is_ok();
-    if done {
-        crate::bindings::note_move(host, id);
+    if !tree.class(id).is_ok_and(ClassKind::is_physical) {
+        return false;
     }
-    done
+    crate::bindings::note_move(host, tree, id);
+    tree.set_pose(id, cf.pos, cf.rot.to_orientation()).is_ok()
 }
 
 /// Whether `id` already is in `parent`, so that putting it there does nothing.
