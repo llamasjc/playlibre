@@ -130,6 +130,8 @@ pub mod thin;
 #[cfg(feature = "view")]
 mod tint;
 #[cfg(feature = "view")]
+mod vertex_order;
+#[cfg(feature = "view")]
 pub mod video;
 #[cfg(feature = "view")]
 pub mod view;

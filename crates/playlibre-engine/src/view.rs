@@ -1570,9 +1570,11 @@ impl PartMeshes {
 /// they span so far that a step would show (a wobbling texture), and with
 /// WebGL 2, where each mesh with packed ones needs a bind group of its own.
 /// On a phone (see [`SMALL_PLACES`]) places are 16-bit fractions of the
-/// mesh's bounds too: 8 bytes a corner instead of 12.
+/// mesh's bounds too: 8 bytes a corner instead of 12. Triangles and corners
+/// are put in the order the graphics chip reads best (see [`crate::vertex_order`]).
 pub(crate) fn pack_mesh(mesh: &mut Mesh) {
     use bevy::mesh::{AttributeQuantization, VertexAttributeValues};
+    crate::vertex_order::order(mesh);
     let uv_span = match mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
         Some(VertexAttributeValues::Float32x2(v)) => {
             let (lo, hi) = v
@@ -1583,6 +1585,7 @@ pub(crate) fn pack_mesh(mesh: &mut Mesh) {
         _ => f32::INFINITY,
     };
     let _ = mesh.compress_normals();
+    let _ = mesh.compress_tangents();
     if uv_span <= 64.0 && !WEBGL {
         let _ = mesh.compress_uv0();
     }
