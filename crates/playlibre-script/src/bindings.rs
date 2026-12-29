@@ -1766,14 +1766,15 @@ pub(crate) fn server_value(
     id: InstanceId,
     property: Property,
 ) -> Option<PropertyValue> {
-    if host.server_poses.try_borrow().ok()?.is_empty() {
+    if !matches!(property, Property::Position | Property::Orientation)
+        || host.server_poses.try_borrow().ok()?.is_empty()
+    {
         return None;
     }
     let cf = server_pose(host, tree, id)?;
     match property {
         Property::Position => Some(PropertyValue::Vec3(cf.pos)),
-        Property::Orientation => Some(PropertyValue::Vec3(cf.rot.to_orientation())),
-        _ => None,
+        _ => Some(PropertyValue::Vec3(cf.rot.to_orientation())),
     }
 }
 
@@ -2197,6 +2198,7 @@ impl UserData for LuaInstance {
                 let parent = host(lua).tree.borrow().parent(id).map_err(tree_err)?;
                 return match parent {
                     Some(p) => Ok(Value::UserData(push_instance(lua, p)?)),
+                    None if !host(lua).fast.stand_in_parents.get() => Ok(Value::Nil),
                     None => stand_in_parents(lua)?.raw_get(id.to_bits().to_string()),
                 };
             }
@@ -2308,7 +2310,9 @@ impl UserData for LuaInstance {
                             .ok_or_else(|| mlua::Error::runtime("Parent must be an Instance or nil"))?,
                     ),
                 };
-                stand_in_parents(lua)?.raw_set(id.to_bits().to_string(), Value::Nil)?;
+                if host(lua).fast.stand_in_parents.get() {
+                    stand_in_parents(lua)?.raw_set(id.to_bits().to_string(), Value::Nil)?;
+                }
                 note_first_part(lua, id, parent)?;
                 return set_parent(lua, id, parent);
             }

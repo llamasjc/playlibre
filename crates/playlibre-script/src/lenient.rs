@@ -1052,9 +1052,16 @@ pub(crate) fn new_index(
     value: Value,
 ) -> mlua::Result<bool> {
     let api_name = api_class(lua, id, class);
+    let host = crate::bindings::host(lua);
+    if host.fast.plain_settable(&api_name, key)
+        && let Some(plain) = crate::reflection::extra_from_lua(&api_name, key, &value)
+    {
+        let _ = host.tree.borrow_mut().set_extra(id, key, plain);
+        fire_changed(lua, id, key)?;
+        return Ok(true);
+    }
     let other = (api_name != names::class_name(class)).then_some(&*api_name);
     let groups = groups(lua, class, other)?;
-    let host = crate::bindings::host(lua);
     let kept = host.tree.borrow().get_extra(id, key).ok().flatten().is_some();
     let in_database = crate::reflection::has_property(&api_name, key);
     if kept || in_database {

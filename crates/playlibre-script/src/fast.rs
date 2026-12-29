@@ -336,6 +336,13 @@ impl Members {
         }
     }
 
+    pub(crate) fn plain_settable(&self, class: &str, key: &str) -> bool {
+        self.plain
+            .borrow()
+            .get(key.as_bytes())
+            .is_some_and(|of| of.iter().any(|m| m.settable && &*m.class == class))
+    }
+
     /// A script set such a member, which did nothing but keep the value.
     pub(crate) fn note_plain_set(&self, class: &str, key: &str) {
         let mut plain = self.plain.borrow_mut();

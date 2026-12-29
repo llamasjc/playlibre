@@ -59,7 +59,25 @@ pub(crate) fn lineage(name: &str) -> Vec<&'static str> {
     out
 }
 
-fn find(class: &str, key: &str) -> Option<&'static ClassDescriptor<'static>> {
+type Found = Option<&'static ClassDescriptor<'static>>;
+type Known = foldhash::HashMap<Box<str>, foldhash::HashMap<Box<str>, &'static ClassDescriptor<'static>>>;
+
+thread_local! {
+    static FOUND: std::cell::RefCell<Known> = Default::default();
+}
+
+fn find(class: &str, key: &str) -> Found {
+    FOUND.with_borrow_mut(|found| {
+        if let Some(&known) = found.get(class).and_then(|keys| keys.get(key)) {
+            return Some(known);
+        }
+        let answer = look_up(class, key)?;
+        found.entry(class.into()).or_default().insert(key.into(), answer);
+        Some(answer)
+    })
+}
+
+fn look_up(class: &str, key: &str) -> Found {
     let mut current = db().classes.get(class);
     while let Some(c) = current {
         if let Some(p) = c.properties.get(key) {
@@ -249,20 +267,22 @@ pub(crate) fn extra_from_lua(
     let Some(descriptor) = find(class, key) else { return newer_from_lua(newer(class, key)?, value) };
     let data_type = &descriptor.properties[key].data_type;
     if let rbx_reflection::DataType::Enum(name) = data_type {
-        let item = match value {
-            Value::Nil => return Some(None),
-            Value::String(s) => s.to_str().ok()?.to_owned(),
-            Value::Integer(n) => return Some(Some(P::Number(*n as f64))),
-            Value::Number(n) => return Some(Some(P::Number(*n))),
-            Value::Table(t) => t.raw_get::<String>("Name").ok()?,
-            Value::UserData(u) => match u.borrow::<crate::bindings::LuaEnumItem>() {
-                Ok(e) => crate::names::enum_item_name(e.0).to_owned(),
-                Err(_) => u.borrow::<crate::lenient::LooseItem>().ok()?.name.clone(),
+        let number =
+            |item: &str| db().enums.get(name)?.items.get(item).map(|n| Some(P::Number(f64::from(*n))));
+        return match value {
+            Value::Nil => Some(None),
+            Value::String(s) => number(&s.to_str().ok()?),
+            Value::Integer(n) => Some(Some(P::Number(*n as f64))),
+            Value::Number(n) => Some(Some(P::Number(*n))),
+            Value::Table(t) => number(&t.raw_get::<String>("Name").ok()?),
+            Value::UserData(u) => match u.borrow::<crate::lenient::LooseItem>() {
+                Ok(item) => number(&item.name),
+                Err(_) => {
+                    number(crate::names::enum_item_name(u.borrow::<crate::bindings::LuaEnumItem>().ok()?.0))
+                }
             },
-            _ => return None,
+            _ => None,
         };
-        let number = db().enums.get(name)?.items.get(item.as_str())?;
-        return Some(Some(P::Number(f64::from(*number))));
     }
     // Links to other instances (a constraint's attachments) are kept as
     // links, so the engine can follow them and saving keeps them.

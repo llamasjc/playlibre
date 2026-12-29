@@ -8,6 +8,8 @@ use mlua::{Lua, ffi};
 use crate::world::LuaRandom;
 
 const META_POINTER: c_int = ffi::lua_upvalueindex(1);
+const META: c_int = ffi::lua_upvalueindex(1);
+const SLOW_NEW: c_int = ffi::lua_upvalueindex(2);
 
 type State = *mut ffi::lua_State;
 
@@ -56,6 +58,21 @@ unsafe extern "C-unwind" fn namecall(state: State) -> c_int {
     }
 }
 
+unsafe extern "C-unwind" fn new(state: State) -> c_int {
+    unsafe {
+        if ffi::lua_gettop(state) == 1 && ffi::lua_type(state, 1) == ffi::LUA_TNUMBER {
+            let seed = ffi::lua_tonumber(state, 1).to_bits();
+            mlua::userdata::push_owned_userdata(state, LuaRandom::new(seed), META);
+            return 1;
+        }
+        ffi::luaL_checkstack(state, 1, std::ptr::null());
+        ffi::lua_pushvalue(state, SLOW_NEW);
+        ffi::lua_insert(state, 1);
+        ffi::lua_call(state, ffi::lua_gettop(state) - 1, ffi::LUA_MULTRET);
+        ffi::lua_gettop(state)
+    }
+}
+
 pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     let probe = lua.create_userdata(LuaRandom::new(0))?;
     unsafe {
@@ -67,6 +84,11 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
             ffi::lua_pushcclosurek(state, namecall, c"__namecall".as_ptr(), 1, None);
             ffi::lua_setfield(state, 2, c"__namecall".as_ptr());
             ffi::lua_setreadonly(state, 2, readonly);
+            ffi::lua_getglobal(state, c"Random".as_ptr());
+            ffi::lua_pushvalue(state, 2);
+            ffi::lua_getfield(state, 3, c"new".as_ptr());
+            ffi::lua_pushcclosurek(state, new, c"new".as_ptr(), 2, None);
+            ffi::lua_setfield(state, 3, c"new".as_ptr());
             ffi::lua_settop(state, 0);
         })
     }

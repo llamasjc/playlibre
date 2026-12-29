@@ -1259,3 +1259,19 @@ fn math_noise_called_directly_matches_a_plain_call() {
     assert_eq!(out.len(), 1);
     assert!(out[0].starts_with("true false"), "{out:?}");
 }
+
+#[test]
+fn random_made_quickly_matches_the_long_way() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local a, b = Random.new(42), Random.new("42")
+        print(typeof(a), a:NextNumber() == b:NextNumber(), a:NextInteger(1, 9) == b:NextInteger(1, 9))
+        print(typeof(Random.new()), typeof(Random.new(nil)), pcall(Random.new, {}))
+        "#,
+    );
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0], "Random true true");
+    assert!(out[1].starts_with("Random Random false"), "{out:?}");
+}
