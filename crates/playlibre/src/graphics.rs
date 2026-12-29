@@ -33,11 +33,28 @@ fn creation() -> RenderCreation {
 /// behind and can wait forever for a new device, so the window froze on
 /// its last picture (often the loading screen) with no way out.
 pub fn error_handler() -> RenderErrorHandler {
+    STARTED.get_or_init(std::time::Instant::now);
     RenderErrorHandler(on_render_error)
 }
 
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn restart_after_loss() -> bool {
+    LOST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn can_restart(kind: &ErrorType, restarted: bool, uptime: std::time::Duration) -> bool {
+    !crate::MOBILE && matches!(kind, ErrorType::DeviceLost) && (!restarted || uptime.as_secs() >= 60)
+}
+
 fn on_render_error(error: &RenderError, main_world: &mut World, _: &mut World) -> RenderErrorPolicy {
-    crate::report::save_crash(&crash_text(&error.ty, &error.description));
+    let uptime = STARTED.get().map(|t| t.elapsed()).unwrap_or_default();
+    if can_restart(&error.ty, std::env::var_os("PLAYLIBRE_RESTARTED").is_some(), uptime) {
+        LOST.store(true, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        crate::report::save_crash(&crash_text(&error.ty, &error.description));
+    }
     main_world.write_message(bevy::app::AppExit::error());
     RenderErrorPolicy::StopRendering
 }
@@ -193,6 +210,16 @@ mod tests {
         assert_eq!(phone_budget(3.6), 96 << 20);
         assert_eq!(phone_budget(5.5), 128 << 20);
         assert_eq!(phone_budget(11.2), 192 << 20);
+    }
+
+    #[test]
+    fn a_lost_card_restarts_once() {
+        let minute = std::time::Duration::from_secs(60);
+        let restarts = !crate::MOBILE;
+        assert_eq!(can_restart(&ErrorType::DeviceLost, false, std::time::Duration::ZERO), restarts);
+        assert_eq!(can_restart(&ErrorType::DeviceLost, true, minute), restarts);
+        assert!(!can_restart(&ErrorType::DeviceLost, true, minute / 2));
+        assert!(!can_restart(&ErrorType::OutOfMemory, false, minute));
     }
 
     #[test]

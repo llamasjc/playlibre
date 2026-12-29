@@ -185,6 +185,16 @@ pub fn run(app: &mut bevy::app::App) {
             }
         }
     }
+    if ran.as_ref().is_ok_and(|exit| exit.is_error())
+        && crate::graphics::restart_after_loss()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let _ = std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .env("PLAYLIBRE_RESTARTED", "1")
+            .spawn();
+        std::process::exit(0);
+    }
     // Quitting with an error that left a reason (the graphics card gave
     // out) is a crash too: start over and show why.
     let failed = ran.as_ref().is_ok_and(|exit| exit.is_error()) && crash_path().exists();
