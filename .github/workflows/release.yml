@@ -273,8 +273,7 @@ jobs:
     needs: check
     if: needs.check.outputs.skip != 'true'
     # macos-15, not macos-latest: the newest image has few Macs, and jobs
-    # waiting for one were cancelled after 15 minutes. iOS stays on the
-    # newest, as App Store uploads need the latest SDK.
+    # waiting for one were cancelled after 15 minutes.
     runs-on: macos-15
     permissions:
       actions: read
@@ -654,7 +653,7 @@ jobs:
     name: Build (iOS)
     needs: check
     if: needs.check.outputs.skip != 'true'
-    runs-on: macos-latest
+    runs-on: macos-15
     env:
       SIGN: ${{ secrets.IOS_CERTIFICATE != '' && secrets.IOS_PROFILE != '' }}
       UPLOAD: ${{ needs.check.outputs.release == 'true' && secrets.IOS_CERTIFICATE != '' && secrets.IOS_PROFILE != '' && secrets.APP_STORE_CONNECT_KEY != '' }}
@@ -662,6 +661,8 @@ jobs:
       PLAYLIBRE_VERSION: ${{ needs.check.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - name: Use Xcode 26
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)"
       - uses: ./.github/actions/rust
         with:
           cache: dist-ios
