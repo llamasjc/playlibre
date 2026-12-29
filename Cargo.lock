@@ -7413,6 +7413,7 @@ dependencies = [
  "getrandom 0.3.4",
  "indexmap 2.14.2",
  "libc",
+ "ndk",
  "nonmax",
  "playlibre-avatar",
  "playlibre-instance",

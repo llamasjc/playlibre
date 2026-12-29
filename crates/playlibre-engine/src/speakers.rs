@@ -151,6 +151,17 @@ fn tend(shared: &Arc<Shared>) {
     while !shared.stop.load(Relaxed) {
         shared.broken.store(false, Relaxed);
         shared.late.store(0, Relaxed);
+        #[cfg(target_os = "android")]
+        if let Some(stream) = fast::start(shared) {
+            shared.state.store(OPEN, Relaxed);
+            let mut runs = 0;
+            while !shared.stop.load(Relaxed) && !shared.broken.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(250));
+                fast::keep_up(&stream, &mut runs);
+            }
+            let _ = stream.request_stop();
+            continue;
+        }
         let device = host.default_output_device();
         let Some((device, stream)) = device.and_then(|d| start(&d, buffer, shared).map(|s| (d, s))) else {
             if shared.state.swap(NONE, Relaxed) == OPENING {
@@ -180,6 +191,77 @@ fn tend(shared: &Arc<Shared>) {
             }
         }
         drop(stream);
+    }
+}
+
+/// AAudio's low latency path, at the phone's own rate.
+#[cfg(target_os = "android")]
+mod fast {
+    #![allow(unsafe_code)]
+
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use ndk::audio::{
+        AudioCallbackResult, AudioDirection, AudioFormat, AudioPerformanceMode, AudioSharingMode,
+        AudioStream, AudioStreamBuilder,
+    };
+
+    use super::Shared;
+
+    pub fn start(shared: &Arc<Shared>) -> Option<AudioStream> {
+        let (to, errors) = (shared.clone(), shared.clone());
+        let stream = AudioStreamBuilder::new()
+            .ok()?
+            .direction(AudioDirection::Output)
+            .performance_mode(AudioPerformanceMode::LowLatency)
+            .sharing_mode(AudioSharingMode::Shared)
+            .format(AudioFormat::PCM_Float)
+            .channel_count(2)
+            .data_callback(Box::new(move |stream, data, frames| {
+                let channels = usize::try_from(stream.channel_count()).unwrap_or(0).max(1);
+                let len = usize::try_from(frames).unwrap_or(0) * channels;
+                let out = unsafe { std::slice::from_raw_parts_mut(data.cast::<f32>(), len) };
+                let mut mixer = to.mixer.lock().unwrap_or_else(|e| e.into_inner());
+                mixer.set_rate(u32::try_from(stream.sample_rate()).unwrap_or(48_000));
+                for frame in out.chunks_exact_mut(channels) {
+                    let [left, right] = mixer.frame();
+                    match frame {
+                        [one] => *one = (left + right) * 0.5,
+                        [l, r, rest @ ..] => {
+                            *l = left;
+                            *r = right;
+                            rest.fill(0.0);
+                        }
+                        [] => {}
+                    }
+                }
+                AudioCallbackResult::Continue
+            }))
+            .error_callback(Box::new(move |_, _| errors.broken.store(true, Relaxed)))
+            .open_stream()
+            .ok()?;
+        if stream.format() != AudioFormat::PCM_Float || stream.sample_rate() <= 0 {
+            return None;
+        }
+        let burst = stream.frames_per_burst();
+        if burst > 0 {
+            let _ = stream.set_buffer_size_in_frames(burst * 2);
+        }
+        stream.request_start().ok()?;
+        Some(stream)
+    }
+
+    /// Gives the stream another burst of room each time it runs dry.
+    pub fn keep_up(stream: &AudioStream, runs: &mut i32) {
+        let now = stream.x_run_count();
+        if now > *runs {
+            *runs = now;
+            let size = stream.buffer_size_in_frames() + stream.frames_per_burst().max(1);
+            if size <= stream.buffer_capacity_in_frames() {
+                let _ = stream.set_buffer_size_in_frames(size);
+            }
+        }
     }
 }
 

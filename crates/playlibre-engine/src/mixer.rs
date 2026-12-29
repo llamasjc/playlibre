@@ -27,6 +27,14 @@ const UNPACKED: f64 = 10.0;
 /// Seconds a voice takes to go quiet or come back.
 const FADE: f32 = 0.005;
 
+const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
+/// Voices mixed at once; the quietest others keep time without being heard.
+const MOST: usize = if PHONE { 24 } else { usize::MAX };
+
+/// Voices quieter than this keep time without being heard.
+const QUIET: f32 = 0.0005;
+
 /// A loaded sound file.
 pub struct Clip {
     pub bytes: Arc<[u8]>,
@@ -281,6 +289,7 @@ pub struct Voice {
     fade: f32,
     leaving: bool,
     ended: bool,
+    muted: bool,
     /// Seconds left of its effects ringing on.
     ringing: f32,
     peak: f32,
@@ -303,6 +312,7 @@ impl Voice {
             fade: if from == 0 && how.playing { 1.0 } else { 0.0 },
             leaving: false,
             ended: false,
+            muted: false,
             ringing: 0.0,
             peak: 0.0,
             told: Arc::default(),
@@ -346,10 +356,14 @@ impl Voice {
         }
     }
 
-    fn sample(&self) -> Frame {
+    fn sample(&self, cheap: bool) -> Frame {
         let t = self.between as f32;
         if t == 0.0 {
             return self.ahead[1].frame;
+        }
+        if cheap {
+            let [a, b] = [self.ahead[1].frame, self.ahead[2].frame];
+            return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
         }
         std::array::from_fn(|c| {
             let [a, b, d, e] = self.ahead.map(|h| h.frame[c]);
@@ -380,11 +394,16 @@ impl Voice {
         self.how = how;
     }
 
+    fn going(&self) -> bool {
+        self.how.playing && !self.leaving && self.how.speed > 0.0
+    }
+
     /// Plays a block into `out`; false once it has nothing more to say.
-    fn play(&mut self, out: &mut [Frame], rate: f32, side: &dyn Fn(u64) -> f32) -> bool {
+    fn play(&mut self, out: &mut [Frame], rate: f32, cheap: bool, side: &dyn Fn(u64) -> f32) -> bool {
         out.fill([0.0; 2]);
         self.peak = 0.0;
-        let going = self.how.playing && !self.leaving && self.how.speed > 0.0;
+        let going = self.going();
+        let heard = going && !self.muted;
         let wanted = self.wanted();
         if self.fade <= 0.0 && !going {
             self.gain = wanted;
@@ -398,16 +417,21 @@ impl Voice {
         }
         if !self.ended {
             let by = f64::from(self.track.clip.rate) * f64::from(self.how.speed) / f64::from(rate);
-            let toward = if going { 1.0 } else { -1.0 } / (FADE * rate);
+            let toward = if heard { 1.0 } else { -1.0 } / (FADE * rate);
             let mut power = 0.0;
+            let mut sounded = false;
             for frame in out.iter_mut() {
-                if self.fade <= 0.0 && !going {
+                let hidden = self.fade <= 0.0 && !heard;
+                if hidden && !going {
                     break;
                 }
-                let s = self.sample();
+                let s = if hidden { self.ahead[1].frame } else { self.sample(cheap) };
                 power += s[0] * s[0] + s[1] * s[1];
-                *frame = s.map(|x| x * self.fade);
-                self.fade = (self.fade + toward).clamp(0.0, 1.0);
+                if !hidden {
+                    *frame = s.map(|x| x * self.fade);
+                    self.fade = (self.fade + toward).clamp(0.0, 1.0);
+                    sounded = true;
+                }
                 self.step(by);
                 if self.ahead[1].over {
                     self.ended = true;
@@ -419,11 +443,17 @@ impl Voice {
             let loud = (power / (out.len() as f32 * 2.0)).sqrt() * 1414.0;
             let before = self.told.loudness();
             self.tell(if loud > before { loud } else { before + (loud - before) * 0.15 }.min(1000.0));
+            if !sounded {
+                return true;
+            }
         } else if self.ringing <= 0.0 {
             self.told.loudness.store(0, Relaxed);
             return false;
         } else {
             self.ringing -= out.len() as f32 / rate;
+            if self.muted {
+                return true;
+            }
         }
         self.chain.run(out, side);
         let each = 1.0 / out.len() as f32;
@@ -458,6 +488,8 @@ struct Bus {
     group: Group,
     chain: Chain,
     gain: f32,
+    /// Its volume after the groups it is in.
+    heard: f32,
     buffer: Vec<Frame>,
     ringing: f32,
     peak: f32,
@@ -547,6 +579,9 @@ pub struct Mixer {
     place: Vec<Frame>,
     out: Vec<Frame>,
     taken: usize,
+    most: usize,
+    cheap: bool,
+    ranks: Vec<(f32, usize)>,
 }
 
 pub fn mixer(rate: u32) -> (Control, Mixer) {
@@ -567,6 +602,9 @@ pub fn mixer(rate: u32) -> (Control, Mixer) {
         place: empty(),
         out: empty(),
         taken: BLOCK,
+        most: MOST,
+        cheap: PHONE,
+        ranks: Vec::with_capacity(64),
     };
     (Control { orders, done: done_out, rate }, mixer)
 }
@@ -648,6 +686,7 @@ impl Mixer {
                             }
                             None => Bus {
                                 gain: group.volume,
+                                heard: group.volume,
                                 group,
                                 chain,
                                 buffer: vec![[0.0; 2]; BLOCK],
@@ -666,12 +705,46 @@ impl Mixer {
         }
     }
 
+    /// Mutes the voices too quiet to hear, and past the most, the quietest.
+    fn choose(&mut self) {
+        for i in 0..self.buses.len() {
+            let into = self.buses[i].group.into;
+            let up = self.buses[..i].iter().find(|b| b.group.id == into).map_or(1.0, |b| b.heard);
+            self.buses[i].heard = self.buses[i].group.volume * up;
+        }
+        let volume = crate::sounds::volume();
+        self.ranks.clear();
+        for (i, (_, v)) in self.voices.iter_mut().enumerate() {
+            let going = v.going();
+            if !going && v.fade <= 0.0 && !(v.ended && v.ringing > 0.0) {
+                continue;
+            }
+            let into = v.how.group;
+            let bus = self.buses.iter().find(|b| into != 0 && b.group.id == into).map_or(1.0, |b| b.heard);
+            let [l, r] = v.wanted();
+            let loud = l.abs().max(r.abs()) * bus * volume;
+            let was = !v.muted;
+            v.muted = loud < QUIET;
+            if !v.muted {
+                self.ranks.push((if was { loud * 1.25 } else { loud }, i));
+            }
+        }
+        if self.ranks.len() > self.most {
+            let most = self.most;
+            self.ranks.select_nth_unstable_by(most, |a, b| b.0.total_cmp(&a.0));
+            for &(_, i) in &self.ranks[most..] {
+                self.voices[i].1.muted = true;
+            }
+        }
+    }
+
     fn mix(&mut self) {
         self.follow();
         self.out.fill([0.0; 2]);
         if self.is_quiet() {
             return;
         }
+        self.choose();
         let rate = self.rate.load(Relaxed) as f32;
         let peaks: Vec<(u64, f32)> = if self.voices.iter().any(|(_, v)| v.chain.listens())
             || self.buses.iter().any(|b| b.chain.listens())
@@ -696,7 +769,7 @@ impl Mixer {
         let mut i = 0;
         while i < self.voices.len() {
             let voice = &mut self.voices[i].1;
-            if !voice.play(&mut self.block, rate, &peak) {
+            if !voice.play(&mut self.block, rate, self.cheap, &peak) {
                 let (_, voice) = self.voices.swap_remove(i);
                 let _ = self.done.send(voice);
                 continue;
@@ -917,6 +990,44 @@ mod tests {
         assert!(heard.windows(2).all(|w| (w[1][0] - w[0][0]).abs() < 0.01), "a click");
         assert!((heard[1279][0] - 0.5).abs() < 0.01);
         assert!(told.position() > held);
+    }
+
+    #[test]
+    fn only_the_loudest_are_mixed() {
+        let (control, mut mixer) = mixer(RATE);
+        mixer.most = 2;
+        let told: Vec<_> = [0.2, 0.05, 0.1]
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| start(&control, i as u64 + 1, steady(20_000, 0.5), How { volume: v, ..how() }))
+            .collect();
+        let heard = run(&mut mixer, 1280);
+        assert!((heard[1279][0] - 0.15).abs() < 1e-3, "{:?}", heard[1279]);
+        assert!(told.iter().all(|t| (t.position() * 48_000.0 - 1280.0).abs() < 1.0));
+        assert!(told.iter().all(|t| t.loudness() > 300.0));
+        control.set(2, How { volume: 0.3, ..how() });
+        let heard = run(&mut mixer, 1280);
+        assert!((heard[1279][0] - 0.25).abs() < 3e-3, "{:?}", heard[1279]);
+        assert!(heard.windows(2).all(|w| (w[1][0] - w[0][0]).abs() < 0.01), "a click");
+    }
+
+    #[test]
+    fn cheap_bends_in_straight_lines() {
+        let (control, mut mixer) = mixer(RATE);
+        mixer.cheap = true;
+        start(&control, 1, ramp(30_000), How { speed: 1.5, ..how() });
+        let heard: Vec<i32> = run(&mut mixer, 1280).into_iter().map(number).collect();
+        assert!(heard[300..].windows(3).all(|w| w[2] - w[0] == 3), "{:?}", &heard[300..310]);
+    }
+
+    #[test]
+    fn too_quiet_keeps_time() {
+        let (control, mut mixer) = mixer(RATE);
+        let told = start(&control, 1, ramp(3000), How { volume: 0.0001, ..how() });
+        assert!(run(&mut mixer, 1280).iter().skip(256).all(|f| *f == [0.0; 2]));
+        assert!((told.position() * 48_000.0 - 1280.0).abs() < 1.0);
+        run(&mut mixer, 1920);
+        assert!(told.ended());
     }
 
     #[test]
