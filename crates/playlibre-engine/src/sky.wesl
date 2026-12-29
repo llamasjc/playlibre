@@ -2,6 +2,9 @@ import bevy_pbr::render::forward_io::VertexOutput;
 import bevy_pbr::render::mesh_view_bindings::view;
 @if(TONEMAP_IN_SHADER) import bevy_core_pipeline::tonemapping::{tone_mapping, screen_space_dither};
 
+alias half = f32;
+alias half3 = vec3<f32>;
+
 struct SkyLook {
     zenith: vec4<f32>,
     horizon: vec4<f32>,
@@ -15,12 +18,12 @@ struct SkyLook {
 
 @group(3) @binding(0) var<uniform> look: SkyLook;
 
-fn to_srgb(c: vec3<f32>) -> vec3<f32> {
-    return select(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3(0.0031308));
+fn to_srgb(c: half3) -> half3 {
+    return select(1.055 * pow(c, half3(1.0 / 2.4)) - 0.055, c * 12.92, c <= half3(0.0031308));
 }
 
-fn to_linear(c: vec3<f32>) -> vec3<f32> {
-    return select(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, c <= vec3(0.04045));
+fn to_linear(c: half3) -> half3 {
+    return select(pow((c + 0.055) / 1.055, half3(2.4)), c / 12.92, c <= half3(0.04045));
 }
 
 fn sky(dir: vec3<f32>) -> vec3<f32> {
@@ -31,21 +34,20 @@ fn sky(dir: vec3<f32>) -> vec3<f32> {
         let towards = (dot(flat_dir, flat_sun) + 1.0) * 0.5;
         g = look.sun.w * towards * towards * towards;
     }
-    var horizon = mix(look.horizon.rgb, look.glow.rgb, g * 0.8);
+    var horizon = mix(half3(look.horizon.rgb), half3(look.glow.rgb), half(g * 0.8));
     if look.air.w > 0.0 {
-        let air = mix(look.air.rgb, look.decay.rgb, 0.5 - 0.5 * dot(dir, look.sun.xyz));
-        horizon = to_linear(mix(to_srgb(horizon), air, look.air.w));
+        let air = mix(half3(look.air.rgb), half3(look.decay.rgb), half(0.5 - 0.5 * dot(dir, look.sun.xyz)));
+        horizon = to_linear(mix(to_srgb(horizon), air, half(look.air.w)));
     }
-    var c: vec3<f32>;
+    var c: half3;
     if dir.y >= 0.0 {
         let t = 1.0 - pow(1.0 - dir.y, (5.0 + g * 6.0) / look.decay.w);
-        c = mix(horizon, look.zenith.rgb, t);
+        c = mix(horizon, half3(look.zenith.rgb), half(t));
     } else {
-        c = mix(horizon, horizon * 0.55, min(-dir.y * 3.0, 1.0));
+        c = mix(horizon, horizon * 0.55, half(min(-dir.y * 3.0, 1.0)));
     }
     let s = max(dot(dir, look.light.xyz), 0.0);
-    c += look.light_colour.rgb * pow(s, look.light.w);
-    return c;
+    return vec3<f32>(c) + look.light_colour.rgb * pow(s, look.light.w);
 }
 
 @fragment

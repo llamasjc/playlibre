@@ -1,6 +1,8 @@
 //! Bevy's own shaders swapped for ones that do the same with less work for each pixel.
 
 use bevy::prelude::*;
+use bevy::render::renderer::RenderDevice;
+use bevy::render::settings::WgpuFeatures;
 use bevy::shader::{Shader, Source};
 
 const SURFACE: &str = include_str!("surface.wesl");
@@ -8,6 +10,9 @@ const SURFACE_PATH: &str = "bevy_pbr/render/pbr.wesl";
 const SURFACE_MARK: &str = "let out = deferred_output(in, pbr_input);";
 
 const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+
+const FULL: &str = "alias half = f32;\nalias half3 = vec3<f32>;\n";
+const HALF: &str = "enable f16;\nalias half = f16;\nalias half3 = vec3<f16>;\n";
 
 const PHONE_SURFACE: [(&str, &str); 4] = [
     (
@@ -92,12 +97,43 @@ pub(crate) fn build(app: &mut App) {
     app.add_systems(Update, swap);
 }
 
-fn swap(mut added: MessageReader<AssetEvent<Shader>>, mut shaders: ResMut<Assets<Shader>>) {
-    for event in added.read() {
-        let (AssetEvent::Added { id } | AssetEvent::Modified { id }) = event else { continue };
-        let Some(shader) = shaders.get(*id) else { continue };
+fn half(device: Option<&RenderDevice>) -> bool {
+    PHONE && device.is_some_and(|d| d.features().contains(WgpuFeatures::SHADER_F16))
+}
+
+fn halved(text: &str) -> Option<String> {
+    let text = text.replace("\r\n", "\n");
+    text.contains(FULL).then(|| text.replacen(FULL, HALF, 1))
+}
+
+fn swap(
+    mut added: MessageReader<AssetEvent<Shader>>,
+    mut shaders: ResMut<Assets<Shader>>,
+    device: Option<Res<RenderDevice>>,
+    mut ready: Local<bool>,
+) {
+    let half = half(device.as_deref());
+    let ids: Vec<AssetId<Shader>> = if half && !*ready {
+        *ready = true;
+        added.clear();
+        shaders.ids().collect()
+    } else {
+        added
+            .read()
+            .filter_map(|e| match e {
+                AssetEvent::Added { id } | AssetEvent::Modified { id } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    };
+    for id in ids {
+        let Some(shader) = shaders.get(id) else { continue };
         let (Source::Wesl(text) | Source::Wgsl(text)) = &shader.source else { continue };
-        let new = if text.contains(SURFACE_MARK) {
+        let new = if half && let Some(changed) = halved(text) {
+            let mut new = shader.clone();
+            new.source = Source::Wesl(changed.into());
+            new
+        } else if text.contains(SURFACE_MARK) {
             Shader::from_wesl(surface(PHONE), shader.path.clone())
         } else if let Some(patch) = PATCHES.iter().find(|p| text.contains(p.mark)) {
             let changed = patched(text, patch);
@@ -110,7 +146,7 @@ fn swap(mut added: MessageReader<AssetEvent<Shader>>, mut shaders: ResMut<Assets
         } else {
             continue;
         };
-        let _ = shaders.insert(*id, new);
+        let _ = shaders.insert(id, new);
     }
 }
 
@@ -129,6 +165,20 @@ mod tests {
             assert_eq!(super::SURFACE.matches(from).count(), 1, "{from}");
             assert!(super::surface(true).contains(to));
         }
+    }
+
+    #[test]
+    fn half_shaders_say_so_first() {
+        for text in [
+            include_str!("finish.wesl"),
+            include_str!("sky.wesl"),
+            include_str!("../../playlibre/src/temporal.wesl"),
+        ] {
+            let half = super::halved(text).unwrap();
+            assert_eq!(half.matches("enable f16;").count(), 1);
+            assert!(!half.contains("= f32;"));
+        }
+        assert!(super::halved(super::SURFACE).is_none());
     }
 
     /// Bevy's shaders still hold the text that is replaced.

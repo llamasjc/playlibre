@@ -1,5 +1,8 @@
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 
+alias half = f32;
+alias half3 = vec3<f32>;
+
 struct Params {
     reproject: mat4x4<f32>,
     area: vec4<f32>,
@@ -20,16 +23,17 @@ struct Out {
     @location(1) past: vec4<f32>,
 }
 
-fn ycocg(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(
+fn ycocg(rgb: vec3<f32>) -> half3 {
+    let c = half3(rgb);
+    return half3(
         0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
         0.5 * c.r - 0.5 * c.b,
         -0.25 * c.r + 0.5 * c.g - 0.25 * c.b,
     );
 }
 
-fn rgb(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+fn rgb(c: half3) -> vec3<f32> {
+    return vec3<f32>(half3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z));
 }
 
 fn history(uv: vec2<f32>) -> vec3<f32> {
@@ -76,7 +80,7 @@ fn fragment(in: FullscreenVertexOutput) -> Out {
         m2 += c * c;
     }
     let mean = m1 / 5.0;
-    let spread = sqrt(max(m2 / 5.0 - mean * mean, vec3<f32>(0.0))) * 1.25;
+    let spread = sqrt(max(m2 / 5.0 - mean * mean, half3(0.0))) * 1.25;
     lo = max(lo, mean - spread);
     hi = min(hi, mean + spread);
 
@@ -89,15 +93,14 @@ fn fragment(in: FullscreenVertexOutput) -> Out {
     let prev = p.area.xy + vec2<f32>(back.x * 0.5 + 0.5, 0.5 - back.y * 0.5) * p.area.zw;
     let inside = all(prev >= p.area.xy) && all(prev <= p.area.xy + p.area.zw);
 
-    var c: vec3<f32>;
+    var c: half3;
     if p.reset.x < 0.5 && was.w > 0.0 && inside {
         let h = clamp(ycocg(history(prev)), lo, hi);
         let gap = off * p.jitter.zw;
         let w = exp(-2.0 * dot(gap, gap));
-        c = mix(h, centre, 0.06 + 0.14 * w);
+        c = mix(h, centre, half(0.06 + 0.14 * w));
     } else {
-        c = textureSampleLevel(picture, lin, at * p.low.zw, 0.0).rgb;
-        c = ycocg(c);
+        c = ycocg(textureSampleLevel(picture, lin, at * p.low.zw, 0.0).rgb);
     }
     let result = vec4<f32>(rgb(c), 1.0);
     return Out(result, result);

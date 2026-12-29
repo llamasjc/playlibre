@@ -4,6 +4,9 @@
 
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 
+alias half = f32;
+alias half3 = vec3<f32>;
+
 @group(0) @binding(0) var screenTexture: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
 
@@ -223,15 +226,15 @@ fn smoothed(
 }
 const LOBE_LIMIT = 0.1875;
 
-fn sharpened(colour: vec3<f32>, b: vec3<f32>, d: vec3<f32>, f: vec3<f32>, h: vec3<f32>) -> vec3<f32> {
+fn sharpened(colour: half3, b: half3, d: half3, f: half3, h: half3) -> half3 {
     let mn4 = min(min(b, d), min(f, h));
     let mx4 = max(max(b, d), max(f, h));
     let hitMin = mn4 / (4.0 * mx4);
     let hitMax = (10.0 - mx4) / (-40.0 + 4.0 * mn4);
     let lobeRGB = max(-hitMin, hitMax);
-    var lobe = max(-LOBE_LIMIT, min(0.0, max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)))) * SHARPNESS;
+    var lobe = max(-LOBE_LIMIT, min(0.0, max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)))) * half(SHARPNESS);
 @if(DENOISE) {
-    let twice = vec3<f32>(0.5, 1.0, 0.5);
+    let twice = half3(0.5, 1.0, 0.5);
     let bL = dot(b, twice);
     let dL = dot(d, twice);
     let eL = dot(colour, twice);
@@ -258,9 +261,9 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     colour = smoothed(colour, down, left, right, up, at, pixel);
     @if(SHARPEN && SMOOTH && !DENOISE)
     if all(colour == centre.rgb) {
-        colour = sharpened(colour, down, left, right, up);
+        colour = vec3<f32>(sharpened(half3(colour), half3(down), half3(left), half3(right), half3(up)));
     }
     @if(SHARPEN && !(SMOOTH && !DENOISE))
-    colour = sharpened(colour, down, left, right, up);
+    colour = vec3<f32>(sharpened(half3(colour), half3(down), half3(left), half3(right), half3(up)));
     return vec4<f32>(colour, centre.a);
 }

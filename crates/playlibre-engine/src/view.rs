@@ -3554,7 +3554,8 @@ fn update_lighting(
     if (ambient.brightness - ambient_brightness).abs() > 0.5 {
         ambient.brightness = ambient_brightness;
     }
-    if quality.as_ref().is_some_and(|q| !q.sky_reflections()) {
+    let dull = quality.as_ref().is_some_and(|q| !q.sky_reflections());
+    if dull && !quality.as_ref().is_some_and(|q| q.is_phone()) {
         *reflected = Reflection::default();
         for (rig, map) in &cameras {
             if map.is_some() {
@@ -3563,7 +3564,7 @@ fn update_lighting(
         }
         return;
     }
-    let shine = ambient_total * 1.5 * specular;
+    let shine = if dull { 0.0 } else { ambient_total * 1.5 * specular };
     reflected.update(&mut images, &mut commands, &mut cameras, &look, shine);
 }
 
