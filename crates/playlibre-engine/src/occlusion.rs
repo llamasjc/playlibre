@@ -1,5 +1,5 @@
-//! Skips drawing parts, clusters and terrain wholly hidden behind big blocks
-//! or hills.
+//! Skips drawing parts, clusters and terrain wholly hidden behind big blocks,
+//! wedges or hills.
 //!
 //! What is hidden stays so while the camera is in the [`Room`] it was looked
 //! from, as the blocks are drawn a little smaller than they are: whatever is
@@ -61,13 +61,13 @@ pub struct Occlusion {
     /// The score of the last one that was picked.
     cut: f32,
     /// The view and the blocks `levels` was drawn from.
-    drawn: (Eye, Vec<Affine3A>),
+    drawn: (Eye, Vec<Shape>),
     /// The blocks to draw this frame.
-    blocks: Vec<Affine3A>,
+    blocks: Vec<Shape>,
     /// What was hidden last frame, sorted.
     hidden: Vec<Entity>,
     /// The blocks `drawn` has, to see whether they are still there.
-    walls: Vec<(Entity, Affine3A)>,
+    walls: Vec<(Entity, Shape)>,
     /// What the hidden things were looked at from.
     from: From,
     frame: u32,
@@ -76,6 +76,24 @@ pub struct Occlusion {
     gather_at: u32,
     cull_at: u32,
     look_at: u32,
+}
+
+/// A block, cut by a plane for a wedge: what is past `d` along `n` is left out.
+#[derive(Clone, Copy, PartialEq)]
+struct Shape {
+    block: Affine3A,
+    cut: Option<(Vec3A, f32)>,
+}
+
+impl Shape {
+    fn block(block: Affine3A) -> Self {
+        Self { block, cut: None }
+    }
+
+    fn wedge(block: Affine3A) -> Self {
+        let n = (block.matrix3.inverse().transpose() * Vec3A::new(0.0, 1.0, -1.0)).normalize_or_zero();
+        Self { block, cut: Some((n, n.dot(block.translation))) }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -150,7 +168,7 @@ fn opaque_block(
     surface: Option<&PartSurface>,
     look: &PartAppearance,
 ) -> bool {
-    geometry.0 == PartShape::Block
+    matches!(geometry.0, PartShape::Block | PartShape::Wedge)
         && file.0.is_empty()
         && surface.is_none_or(|s| s.0.is_none())
         && look.transparency < 0.01
@@ -225,7 +243,7 @@ impl Occlusion {
         }
     }
 
-    fn draw(&mut self, eye: &Eye, world: &Affine3A) {
+    fn draw(&mut self, eye: &Eye, world: &Affine3A, cut: Option<(Vec3A, f32)>) {
         let m = eye.view * *world;
         let c = m.translation;
         let mut units = [Vec3A::ZERO; 3];
@@ -269,7 +287,7 @@ impl Occlusion {
         // depth: that is a slope over the cells, so no divisions below. The
         // ray enters the block at the farthest face turned to the eye and
         // leaves it at the nearest of the others.
-        let (mut fronts, mut backs) = ([[0.0f32; 3]; 3], [[0.0f32; 3]; 6]);
+        let (mut fronts, mut backs) = ([[0.0f32; 3]; 4], [[0.0f32; 3]; 7]);
         let (mut front_count, mut back_count) = (0, 0);
         for k in 0..3 {
             for side in [-half[k], half[k]] {
@@ -283,6 +301,26 @@ impl Occlusion {
                     backs[back_count] = slope;
                     back_count += 1;
                 }
+            }
+        }
+        if let Some((n, d)) = cut {
+            let on = eye.view.transform_point3a(n * d);
+            let n = (eye.view.matrix3.inverse().transpose() * n).normalize_or_zero();
+            let d = n.dot(on);
+            if d.abs() < 1e-6 {
+                return;
+            }
+            let slope = [
+                (-n.x / eye.sx + n.y / eye.sy - n.z) / d,
+                2.0 * n.x / (eye.sx * w as f32) / d,
+                -2.0 * n.y / (eye.sy * h as f32) / d,
+            ];
+            if d < 0.0 {
+                fronts[front_count] = slope;
+                front_count += 1;
+            } else {
+                backs[back_count] = slope;
+                back_count += 1;
             }
         }
         let closest = 1.0 / eye.near;
@@ -387,12 +425,32 @@ impl Occlusion {
     }
 }
 
-/// `block` as something that hides, from wherever the eye is within `slack`
+/// `shape` as something that hides, from wherever the eye is within `slack`
 /// of `from`, whatever it hides from there.
-fn inset(block: &Affine3A, from: Vec3A, slack: f32) -> Option<Affine3A> {
+fn inset(shape: &Shape, from: Vec3A, slack: f32) -> Option<Shape> {
     if slack <= 0.0 {
-        return Some(*block);
+        return Some(*shape);
     }
+    let Some((n, d)) = shape.cut else { return inset_block(&shape.block, from, slack).map(Shape::block) };
+    let block = &shape.block;
+    let axes = [block.matrix3.x_axis, block.matrix3.y_axis, block.matrix3.z_axis];
+    let half = axes.map(|axis| axis.length() * 0.5);
+    if half.iter().any(|h| *h <= slack * 2.0) {
+        return None;
+    }
+    let units: [Vec3A; 3] = std::array::from_fn(|k| axes[k] / (half[k] * 2.0));
+    let away = from - block.translation;
+    if !(0..3).any(|k| units[k].dot(away).abs() - half[k] > slack * 1.01) && n.dot(from) - d <= slack * 1.01 {
+        return None;
+    }
+    // Every line through it from near `from` goes through the wedge within
+    // `slack` of where it does from `from`.
+    let axes: [Vec3A; 3] = std::array::from_fn(|k| units[k] * (half[k] - slack) * 2.0);
+    let matrix3 = bevy::math::Mat3A::from_cols(axes[0], axes[1], axes[2]);
+    Some(Shape { block: Affine3A { matrix3, translation: block.translation }, cut: Some((n, d - slack)) })
+}
+
+fn inset_block(block: &Affine3A, from: Vec3A, slack: f32) -> Option<Affine3A> {
     let axes = [block.matrix3.x_axis, block.matrix3.y_axis, block.matrix3.z_axis];
     let half = axes.map(|axis| axis.length() * 0.5);
     if half.iter().any(|h| *h < 1e-4) {
@@ -451,11 +509,14 @@ pub(crate) struct Blockers<'w, 's> {
 
 impl Blockers<'_, '_> {
     /// Where the block is, if it still hides what is behind it.
-    fn at(&self, entity: Entity) -> Option<Affine3A> {
+    fn at(&self, entity: Entity) -> Option<Shape> {
         let (transform, look, inherited, geometry, file, surface) = self.parts.get(entity).ok()?;
         let hides =
             opaque_block(geometry, file, surface, look) && (inherited.get() || self.clusters.merged(entity));
-        hides.then(|| transform.affine())
+        hides.then(|| match geometry.0 {
+            PartShape::Wedge => Shape::wedge(transform.affine()),
+            _ => Shape::block(transform.affine()),
+        })
     }
 }
 
@@ -546,7 +607,8 @@ pub(crate) fn cull(
         state.gather_at = state.frame + GATHER_EVERY;
         state.candidates.clear();
         for (entity, geometry, file, transform) in &parts {
-            if geometry.0 != PartShape::Block || !file.0.is_empty() {
+            let wedge = geometry.0 == PartShape::Wedge;
+            if !(wedge || geometry.0 == PartShape::Block) || !file.0.is_empty() {
                 continue;
             }
             let m = transform.affine().matrix3;
@@ -557,7 +619,7 @@ pub(crate) fn cull(
                     entity,
                     center: transform.translation_vec3a(),
                     radius: transform.radius_vec3a(Vec3A::splat(0.5)),
-                    area: sides[1] * sides[2],
+                    area: sides[1] * sides[2] * if wedge { 0.5 } else { 1.0 },
                 });
             }
         }
@@ -610,8 +672,8 @@ pub(crate) fn cull(
         }
         let Some(block) = blockers.at(entity) else { continue };
         let Some(shape) = inset(&block, middle.translation, slack) else { continue };
-        let radius = shape.matrix3.mul_vec3a(Vec3A::splat(0.5)).length();
-        if -eye.view.transform_point3a(shape.translation).z + radius <= eye.near {
+        let radius = shape.block.matrix3.mul_vec3a(Vec3A::splat(0.5)).length();
+        if -eye.view.transform_point3a(shape.block.translation).z + radius <= eye.near {
             continue;
         }
         state.blocks.push(shape);
@@ -633,7 +695,7 @@ pub(crate) fn cull(
         state.levels[0].2.fill(0.0);
         let blocks = std::mem::take(&mut state.blocks);
         for block in &blocks {
-            state.draw(&eye, block);
+            state.draw(&eye, &block.block, block.cut);
         }
         state.shrink();
         state.blocks = std::mem::replace(&mut state.drawn.1, blocks);
@@ -740,8 +802,10 @@ mod tests {
                     5.0 - (n % 17) as f32 * 6.0,
                 ),
             );
+            let wedge = n % 2 == 1;
+            let shape = if wedge { Shape::wedge(world) } else { Shape::block(world) };
             o.levels[0].2.fill(0.0);
-            o.draw(&e, &world);
+            o.draw(&e, &world, shape.cut);
             if world.inverse().transform_point3a(Vec3A::ZERO).abs().max_element() < 0.5 {
                 assert!(o.levels[0].2.iter().all(|w| *w == 0.0), "the eye is in block {n}");
                 continue;
@@ -754,7 +818,18 @@ mod tests {
                 let (x, y) = (i as f32 / 128.0 * 2.0 - 1.0, 1.0 - j as f32 / 72.0 * 2.0);
                 let step = back.transform_vector3a(Vec3A::new(x / e.sx, y / e.sy, -1.0));
                 let (a, b) = ((Vec3A::splat(-side) - start) / step, (Vec3A::splat(side) - start) / step);
-                let (enter, exit) = (a.min(b).max_element(), a.max(b).min_element());
+                let (mut enter, mut exit) = (a.min(b).max_element(), a.max(b).min_element());
+                if wedge {
+                    let (at, by) = (start.y - start.z, step.y - step.z);
+                    let edge = (side - 0.5) * 2.0;
+                    if by > 0.0 {
+                        exit = exit.min((edge - at) / by);
+                    } else if by < 0.0 {
+                        enter = enter.max((edge - at) / by);
+                    } else if at > edge {
+                        return f32::INFINITY;
+                    }
+                }
                 if enter <= exit && enter >= e.near { enter } else { f32::INFINITY }
             };
             for j in 0..72 {
@@ -780,7 +855,7 @@ mod tests {
     #[test]
     fn a_wall_hides_what_is_behind_it() {
         let (e, mut o) = (eye(), occlusion());
-        o.draw(&e, &wall(-20.0, Vec3::new(60.0, 40.0, 2.0)));
+        o.draw(&e, &wall(-20.0, Vec3::new(60.0, 40.0, 2.0)), None);
         o.shrink();
         assert!(hides(&o, &e, wall(-60.0, Vec3::splat(4.0))));
         assert!(hides(&o, &e, wall(-200.0, Vec3::splat(30.0))));
@@ -791,7 +866,7 @@ mod tests {
     #[test]
     fn what_shows_past_the_edge_is_kept() {
         let (e, mut o) = (eye(), occlusion());
-        o.draw(&e, &wall(-20.0, Vec3::new(10.0, 10.0, 2.0)));
+        o.draw(&e, &wall(-20.0, Vec3::new(10.0, 10.0, 2.0)), None);
         o.shrink();
         let peeking = Affine3A::from_scale_rotation_translation(
             Vec3::splat(4.0),
@@ -811,7 +886,7 @@ mod tests {
             Quat::from_rotation_y(0.7),
             Vec3::new(0.0, 0.0, -30.0),
         );
-        o.draw(&e, &turned);
+        o.draw(&e, &turned, None);
         o.shrink();
         assert!(hides(&o, &e, wall(-90.0, Vec3::splat(2.0))));
         assert!(!hides(
@@ -826,9 +901,30 @@ mod tests {
     }
 
     #[test]
+    fn a_wedge_hides_only_below_its_slope() {
+        let (e, mut o) = (eye(), occlusion());
+        let ramp = Affine3A::from_scale_rotation_translation(
+            Vec3::new(60.0, 40.0, 40.0),
+            Quat::from_rotation_y(std::f32::consts::PI),
+            Vec3::new(0.0, 0.0, -60.0),
+        );
+        o.draw(&e, &ramp, Shape::wedge(ramp).cut);
+        o.shrink();
+        let at = |y: f32| {
+            Affine3A::from_scale_rotation_translation(
+                Vec3::splat(2.0),
+                Quat::IDENTITY,
+                Vec3::new(0.0, y, -150.0),
+            )
+        };
+        assert!(hides(&o, &e, at(-30.0)));
+        assert!(!hides(&o, &e, at(60.0)));
+    }
+
+    #[test]
     fn standing_in_a_block_hides_nothing() {
         let (e, mut o) = (eye(), occlusion());
-        o.draw(&e, &wall(0.0, Vec3::splat(20.0)));
+        o.draw(&e, &wall(0.0, Vec3::splat(20.0)), None);
         o.shrink();
         assert!(!hides(&o, &e, wall(-60.0, Vec3::splat(4.0))));
     }
@@ -841,7 +937,7 @@ mod tests {
             Quat::IDENTITY,
             Vec3::new(-6.0, 0.0, 0.0),
         );
-        o.draw(&e, &side);
+        o.draw(&e, &side, None);
         o.shrink();
         let behind_it = Affine3A::from_scale_rotation_translation(
             Vec3::splat(3.0),
@@ -875,6 +971,10 @@ mod tests {
     }
 
     fn block(app: &mut App, at: Transform) -> Entity {
+        part(app, at, PartShape::Block)
+    }
+
+    fn part(app: &mut App, at: Transform, shape: PartShape) -> Entity {
         let link = PartLink(playlibre_instance::InstanceTree::new().workspace());
         let look = PartAppearance {
             color: Color::WHITE,
@@ -888,7 +988,7 @@ mod tests {
             .spawn((
                 link,
                 look,
-                PartGeometry(PartShape::Block),
+                PartGeometry(shape),
                 PartMeshFile::default(),
                 GlobalTransform::from(at),
                 InheritedVisibility::VISIBLE,
@@ -991,7 +1091,8 @@ mod tests {
             let place = Transform::from_translation(at)
                 .with_rotation(Quat::from_rotation_y(random() * 6.0))
                 .with_scale(size);
-            all.push(block(&mut app, place));
+            let shape = if n < 60 && n % 2 == 1 { PartShape::Wedge } else { PartShape::Block };
+            all.push(part(&mut app, place, shape));
             places.push(place);
         }
         let (mut left_out, mut rested) = (0, 0);
@@ -1044,7 +1145,17 @@ mod tests {
                         let back = place.to_matrix().inverse();
                         let (from, to) = (back.transform_point3(eye), back.transform_point3(spot));
                         let (a, b) = ((-0.5 - from) / (to - from), (0.5 - from) / (to - from));
-                        let (enter, exit) = (a.min(b).max_element(), a.max(b).min_element());
+                        let (mut enter, mut exit) = (a.min(b).max_element(), a.max(b).min_element());
+                        if other < 60 && other % 2 == 1 {
+                            let (at, by) = (from.y - from.z, (to - from).y - (to - from).z);
+                            if by > 0.0 {
+                                exit = exit.min(-at / by);
+                            } else if by < 0.0 {
+                                enter = enter.max(-at / by);
+                            } else if at > 0.0 {
+                                return false;
+                            }
+                        }
                         enter <= exit && enter > 0.0 && enter < 1.0
                     });
                     assert!(covered, "frame {f}: part {n} was left out in plain view");
