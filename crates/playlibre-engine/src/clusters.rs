@@ -261,7 +261,7 @@ pub(crate) fn cluster_parts(
                 state.swaps.push(swap);
                 continue;
             }
-            let Some((mesh, aabb, pieces)) = block_on(poll_once(task)).flatten() else {
+            let Some((mesh, aabb, pieces, far)) = block_on(poll_once(task)).flatten() else {
                 // Nothing of it to draw: its parts stay as they are.
                 let cluster = swap.cluster;
                 state.swaps.push(swap);
@@ -272,6 +272,9 @@ pub(crate) fn cluster_parts(
             let id = mesh.id();
             ready.ask(id);
             commands.entity(swap.cluster).insert((Mesh3d(mesh), MeshMaterial3d(material.clone()), aabb));
+            if let Some(far) = far {
+                commands.entity(swap.cluster).insert(far);
+            }
             if pieces.len() > 1 {
                 let plain =
                     state.plain.get_or_insert_with(|| materials.add(StandardMaterial::default())).clone();
@@ -484,8 +487,9 @@ pub(crate) fn cluster_parts(
             .clone();
         let split =
             key.1 && surface.2 && materials.get(&material).is_some_and(|m| m.alpha_mode == AlphaMode::Opaque);
+        let far = (key.1 && surface.3 == 0 && surface.0 != Material::Neon).then_some(key.0);
         let task = AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default)
-            .spawn(async move { merge(&pieces, split) });
+            .spawn(async move { merge(&pieces, split, far) });
         let mut cluster = commands.spawn((Transform::IDENTITY, Visibility::Hidden));
         if !surface.2 {
             cluster.insert(bevy::light::NotShadowCaster);
@@ -705,7 +709,7 @@ struct Piece {
 /// another block's side (a wall built of bricks, a floor of tiles) are
 /// left out: nothing can see them, and they were often most of a wall's
 /// triangles.
-fn merge(pieces: &[Piece], split: bool) -> Option<Merged> {
+fn merge(pieces: &[Piece], split: bool, far: Option<IVec3>) -> Option<Merged> {
     let mut positions = Vec::<[f32; 3]>::new();
     let mut normals = Vec::<[f32; 3]>::new();
     let mut uvs = Vec::<[f32; 2]>::new();
@@ -782,6 +786,22 @@ fn merge(pieces: &[Piece], split: bool) -> Option<Merged> {
         return None;
     }
     let shadow = if split { shadow.pieces() } else { Vec::new() };
+    let far = far.map(|cell| {
+        let tones: Vec<[u8; 4]> = colours
+            .iter()
+            .map(|c| Color::LinearRgba(LinearRgba::from_f32_array(*c)).to_srgba().to_u8_array())
+            .collect();
+        let triangles = indices.as_chunks::<3>().0;
+        let rough = crate::far::simplify(
+            &positions.iter().copied().map(Vec3::from_array).collect::<Vec<_>>(),
+            &tones,
+            triangles,
+            crate::far::NEAR_GRID,
+            true,
+            crate::far::NEAR_AREA,
+        );
+        crate::far::FarShape { cell, rough: Arc::new(rough), lo, hi }
+    });
     let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
@@ -789,10 +809,10 @@ fn merge(pieces: &[Piece], split: bool) -> Option<Merged> {
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colours);
     mesh.insert_indices(Indices::U32(indices));
     crate::view::pack_mesh(&mut mesh);
-    Some((mesh, Aabb::from_min_max(lo, hi), shadow))
+    Some((mesh, Aabb::from_min_max(lo, hi), shadow, far))
 }
 
-type Merged = (Mesh, Aabb, Vec<(Mesh, Aabb)>);
+type Merged = (Mesh, Aabb, Vec<(Mesh, Aabb)>, Option<crate::far::FarShape>);
 
 #[derive(Default)]
 struct Shadow {

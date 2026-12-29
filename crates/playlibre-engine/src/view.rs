@@ -1442,6 +1442,7 @@ impl Plugin for RenderPlugin {
             .init_resource::<SharedMaterials>()
             .init_resource::<crate::surfaces::SurfacePictures>()
             .init_resource::<crate::clusters::Clusters>()
+            .init_resource::<crate::far::FarAreas>()
             .init_resource::<PartChanges>()
             .init_resource::<crate::skins::Skins>()
             .add_systems(
@@ -1461,6 +1462,7 @@ impl Plugin for RenderPlugin {
                     crate::picture_stream::stream_pictures,
                     crate::skins::draw_skins,
                     crate::clusters::cluster_parts,
+                    crate::far::far_detail,
                     forget_unused_materials,
                 )
                     .chain(),
@@ -2313,6 +2315,8 @@ impl GraphicsQuality {
     pub const MAX: u8 = 10;
     const VIEW_DISTANCE: [f32; 10] =
         [400.0, 500.0, 650.0, 800.0, 1000.0, 1250.0, 1500.0, 2000.0, 2500.0, 4000.0];
+    const PHONE_VIEW_DISTANCE: [f32; 10] =
+        [300.0, 350.0, 450.0, 550.0, 650.0, 800.0, 1000.0, 1250.0, 1500.0, 2000.0];
     const LIGHTS: [usize; 10] = [0, 0, 4, 8, 16, 32, usize::MAX, usize::MAX, usize::MAX, usize::MAX];
     const PARTICLES: [f32; 10] = [0.2, 0.3, 0.4, 0.5, 0.6, 0.75, 0.9, 1.0, 1.0, 1.0];
 
@@ -2890,7 +2894,17 @@ impl GraphicsQuality {
 
     /// How far away parts are still drawn, in studs.
     pub fn view_distance(&self) -> f32 {
-        Self::VIEW_DISTANCE[self.index()]
+        if self.phone { Self::PHONE_VIEW_DISTANCE[self.index()] } else { Self::VIEW_DISTANCE[self.index()] }
+    }
+
+    pub fn far_detail(&self) -> (f32, f32) {
+        match (self.phone, self.look()) {
+            (true, 0..=4) => (150.0, 350.0),
+            (true, _) => (220.0, 500.0),
+            (false, 0..=3) => (300.0, 700.0),
+            (false, 4..=7) => (450.0, 1100.0),
+            _ => (700.0, 1800.0),
+        }
     }
 
     pub fn render_share(&self) -> f32 {
