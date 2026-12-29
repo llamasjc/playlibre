@@ -182,17 +182,21 @@ function rejoining() {
   }
 }
 
-async function webgpu() {
-  try {
-    if (sessionStorage.getItem(NO_GPU)) return false;
-  } catch {}
-  try {
-    const adapter = await Promise.race([navigator.gpu?.requestAdapter(), sleep(3000)]);
-    window.playlibreCard = adapter?.info?.vendor;
-    return !!adapter;
-  } catch {
-    return false;
-  }
+let adapter;
+function webgpu() {
+  adapter ||= (async () => {
+    try {
+      if (sessionStorage.getItem(NO_GPU)) return false;
+    } catch {}
+    try {
+      const found = await Promise.race([navigator.gpu?.requestAdapter(), sleep(3000)]);
+      window.playlibreCard = found?.info?.vendor;
+      return !!found;
+    } catch {
+      return false;
+    }
+  })();
+  return adapter;
 }
 
 function playRequest(gameId, me) {
