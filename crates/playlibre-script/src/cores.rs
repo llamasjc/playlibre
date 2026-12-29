@@ -130,8 +130,8 @@ pub fn busy() {
 }
 
 #[cfg(target_os = "android")]
-pub fn busy_tids() -> Vec<i32> {
-    BUSY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+pub fn busy_tids(out: &mut Vec<i32>) {
+    out.extend_from_slice(&BUSY.lock().unwrap_or_else(|e| e.into_inner()));
 }
 
 /// Lets the threads that draw and step the game go before this one.
