@@ -25,7 +25,11 @@ fn creation() -> RenderCreation {
     if cfg!(target_os = "android") {
         let _ = std::fs::remove_file(crate::server::data_dir().join("opengl"));
     }
-    RenderCreation::Automatic(Box::new(settings(cfg!(target_os = "android") && !has_vulkan())))
+    let mut settings = settings(cfg!(target_os = "android") && !has_vulkan());
+    if cfg!(target_os = "android") && settings.backends.is_none() {
+        settings.backends = Some(Backends::VULKAN);
+    }
+    RenderCreation::Automatic(Box::new(settings))
 }
 
 /// What to do when the graphics card stops answering or runs out of
@@ -98,15 +102,17 @@ pub fn note_crash(text: &str) {
     }
 }
 
-/// Whether the device has a Vulkan driver. Android keeps them as
-/// `hw/vulkan.<name>.so` beside the system's or the vendor's libraries.
-/// Without one, wgpu falls back to OpenGL ES.
+/// Whether the device has a Vulkan graphics card. Android's Vulkan library
+/// is there even without a driver, so this asks it for a real card.
 fn has_vulkan() -> bool {
-    ["/vendor/lib64/hw", "/vendor/lib/hw", "/system/lib64/hw", "/system/lib/hw"].iter().any(|dir| {
-        std::fs::read_dir(dir).is_ok_and(|entries| {
-            entries.flatten().any(|e| e.file_name().to_string_lossy().starts_with("vulkan."))
-        })
-    })
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        flags: wgpu::InstanceFlags::empty(),
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    bevy::tasks::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+        .iter()
+        .any(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
 }
 
 /// Fits the picture budget to the graphics card's own memory, so a card
