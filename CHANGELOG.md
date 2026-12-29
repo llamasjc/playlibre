@@ -5,6 +5,7 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
 ## Unreleased
 
+- **Physics:** characters meet cylinders as their real round shape.
 - **Android:** the app installs over older copies again. Phones with a copy
   from before 0.1.39 said the package appears to be invalid, because newer
   releases had a lower version code.

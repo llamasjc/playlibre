@@ -886,8 +886,7 @@ broken script can't freeze or fill up the computer running it.
 Characters walk up and down smooth terrain's slopes as they are drawn,
 not as 4-stud steps.
 
-**Not yet:** Cylinders that aren't wheels collide as their shape, but characters
-treat them as boxes. Characters climb steps up to 0.6 studs.
+**Not yet:** Characters climb steps up to 0.6 studs.
 
 ## Contributing
 
