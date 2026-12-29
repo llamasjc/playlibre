@@ -117,10 +117,10 @@ unsafe fn bytes<'a>(data: *const c_char, len: usize) -> &'a [u8] {
     unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) }
 }
 
-unsafe fn made<T: 'static>(out: &mut Value, kind: c_int, value: T) -> c_int {
+unsafe fn made<T: mlua::userdata::Spared>(out: &mut Value, kind: c_int, value: T) -> c_int {
     unsafe {
         let place = (&raw mut out.payload).cast::<c_void>();
-        let (size, drop) = mlua::userdata::write_owned_userdata(place, ROOM, value);
+        let (size, drop) = mlua::userdata::write_spared_userdata(place, ROOM, value);
         (out.size, out.drop, out.kind) = (size, Some(drop), kind);
         NEW
     }

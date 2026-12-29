@@ -870,7 +870,7 @@ pub(crate) fn read_quick(host: &Host, id: InstanceId, atom: Option<usize>, key: 
 
 #[cold]
 #[inline(never)]
-unsafe fn push_typed<T: 'static>(
+unsafe fn push_typed<T: mlua::userdata::Spared>(
     state: *mut ffi::lua_State,
     types: c_int,
     which: ffi::lua_Integer,
@@ -879,7 +879,7 @@ unsafe fn push_typed<T: 'static>(
     unsafe {
         ffi::lua_rawgeti(state, types, which);
         let meta = ffi::lua_gettop(state);
-        mlua::userdata::push_owned_userdata(state, value, meta);
+        mlua::userdata::push_spared_userdata(state, value, meta);
         ffi::lua_remove(state, meta);
     }
 }
@@ -1820,7 +1820,7 @@ unsafe fn number_at(state: *mut ffi::lua_State, at: c_int) -> Option<f32> {
 
 unsafe fn push_cframe(state: *mut ffi::lua_State, cf: CFrame) -> c_int {
     unsafe {
-        mlua::userdata::push_owned_userdata(state, LuaCFrame(cf), CF_META);
+        mlua::userdata::push_spared_userdata(state, LuaCFrame(cf), CF_META);
         1
     }
 }

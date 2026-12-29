@@ -1311,6 +1311,105 @@ pub unsafe fn push_owned_userdata<T: 'static>(
     crate::ffi::lua_setmetatable(state, -2);
 }
 
+/// The boxes of collected userdata of one type, kept to be filled again.
+#[doc(hidden)]
+pub struct Spares<T>(Vec<crate::types::XRc<lock::RwLock<T>>>);
+
+impl<T> Spares<T> {
+    pub const fn new() -> Self {
+        Spares(Vec::new())
+    }
+
+    /// Lets the boxes go.
+    pub fn clear(&mut self) {
+        self.0 = Vec::new();
+    }
+}
+
+impl<T> Default for Spares<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A userdata type whose boxes are kept for reuse when Luau collects it.
+#[doc(hidden)]
+pub trait Spared: Copy + 'static {
+    /// Calls `f` with this thread's spares, unless they are gone.
+    fn with_spares<R>(f: impl FnOnce(&mut Spares<Self>) -> R) -> Option<R>;
+}
+
+const MOST_SPARES: usize = 1 << 16;
+
+/// [`write_owned_userdata`] that fills a spare box when there is one.
+#[doc(hidden)]
+#[inline]
+pub unsafe fn write_spared_userdata<T: Spared>(
+    place: *mut std::os::raw::c_void,
+    room: usize,
+    value: T,
+) -> (usize, crate::ffi::lua_Destructor) {
+    const { assert!(std::mem::align_of::<UserDataStorage<T>>() <= 8) };
+    let size = std::mem::size_of::<UserDataStorage<T>>();
+    assert!(size <= room);
+    std::ptr::write(place as *mut UserDataStorage<T>, spared_storage(value));
+    (size, collect_spared::<T>)
+}
+
+unsafe fn spared_storage<T: Spared>(value: T) -> UserDataStorage<T> {
+    match T::with_spares(|s| s.0.pop()).flatten() {
+        Some(rc) => {
+            *rc.data_ptr() = value;
+            UserDataStorage::Owned(cell::UserDataVariant::Default(rc))
+        }
+        None => UserDataStorage::new(value),
+    }
+}
+
+/// [`push_owned_userdata`] that fills a spare box when there is one.
+#[doc(hidden)]
+pub unsafe fn push_spared_userdata<T: Spared>(
+    state: *mut crate::ffi::lua_State,
+    value: T,
+    metatable: std::os::raw::c_int,
+) {
+    let ud = crate::ffi::lua_newuserdatadtor(
+        state,
+        std::mem::size_of::<UserDataStorage<T>>(),
+        collect_spared::<T>,
+    ) as *mut UserDataStorage<T>;
+    std::ptr::write(ud, spared_storage(value));
+    crate::ffi::lua_pushvalue(state, metatable);
+    crate::ffi::lua_setmetatable(state, -2);
+}
+
+unsafe extern "C" fn collect_spared<T: Spared>(state: *mut crate::ffi::lua_State, ud: *mut c_void) {
+    use lock::UserDataLock;
+    let extra = (*crate::ffi::lua_callbacks(state)).userdata as *mut crate::state::ExtraData;
+    if !extra.is_null() {
+        (*extra).running_gc = true;
+    }
+    match std::ptr::read(ud as *mut UserDataStorage<T>) {
+        UserDataStorage::Owned(cell::UserDataVariant::Default(rc))
+            if crate::types::XRc::strong_count(&rc) == 1
+                && crate::types::XRc::weak_count(&rc) == 0
+                && !rc.raw().is_locked() =>
+        {
+            let mut rc = Some(rc);
+            T::with_spares(|s| {
+                if s.0.len() < MOST_SPARES {
+                    s.0.push(rc.take().unwrap());
+                }
+            });
+            drop(rc);
+        }
+        other => drop(other),
+    }
+    if !extra.is_null() {
+        (*extra).running_gc = false;
+    }
+}
+
 unsafe extern "C-unwind" {
     /// Pushes the userdata whose data is at `data`; see `Lua::found_userdata`
     /// (it is only in our copy of Luau).

@@ -34,11 +34,11 @@ unsafe fn numbers<const N: usize>(state: State) -> Option<[f32; N]> {
     }
 }
 
-unsafe fn give<T: 'static>(state: State, value: Option<T>) -> c_int {
+unsafe fn give<T: mlua::userdata::Spared>(state: State, value: Option<T>) -> c_int {
     unsafe {
         match value {
             Some(value) => {
-                mlua::userdata::push_owned_userdata(state, value, META);
+                mlua::userdata::push_spared_userdata(state, value, META);
                 1
             }
             None => {

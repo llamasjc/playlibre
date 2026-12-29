@@ -1593,7 +1593,17 @@ impl InstanceTree {
         }
         let data = self.data_mut(id)?;
         let changed = match value {
-            Some(v) => data.rare.make().extras.insert(name.to_owned(), v.clone()).as_ref() != Some(&v),
+            Some(v) if data.rare().extras.get(name) == Some(&v) => false,
+            Some(v) => match data.rare.make().extras.get_mut(name) {
+                Some(kept) => {
+                    *kept = v;
+                    true
+                }
+                None => {
+                    data.rare.make().extras.insert(name.to_owned(), v);
+                    true
+                }
+            },
             None if data.rare().extras.contains_key(name) => data.rare.make().extras.remove(name).is_some(),
             None => false,
         };
@@ -2060,6 +2070,26 @@ impl InstanceTree {
     /// index instead of a walk, in the order they came in, which is tree
     /// order unless something was moved within. Under a service the walk is
     /// kept until one of the class comes, goes or moves in the game.
+    /// [`descendants_of_class`](Self::descendants_of_class) into `out`, which
+    /// keeps its room from call to call.
+    pub fn descendants_of_class_into(
+        &self,
+        ancestor: InstanceId,
+        class: ClassKind,
+        out: &mut Vec<InstanceId>,
+    ) {
+        out.clear();
+        if ancestor == self.workspace || ancestor == self.root || self.services.contains(&ancestor) {
+            out.extend_from_slice(&self.descendants_of_class(ancestor, class));
+            return;
+        }
+        let _ = self.visit_descendants(ancestor, |id| {
+            if self.class(id).is_ok_and(|c| c.is_a(class)) {
+                out.push(id);
+            }
+        });
+    }
+
     pub fn descendants_of_class(&self, ancestor: InstanceId, class: ClassKind) -> Vec<InstanceId> {
         let indexed = if ancestor == self.workspace {
             Some((&self.class_cache, false))

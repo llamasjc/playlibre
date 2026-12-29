@@ -1797,9 +1797,26 @@ pub(crate) fn model_pivot_part(lua: &Lua, model: InstanceId) -> mlua::Result<Opt
     {
         return Ok(Some(primary));
     }
-    let parts = tree.descendants_of_class(model, ClassKind::Part);
+    let parts = parts_in(&tree, model);
     let root = parts.iter().copied().find(|p| tree.name(*p) == Ok(names::character::ROOT_PART));
-    Ok(root.or_else(|| parts.first().copied()))
+    let part = root.or_else(|| parts.first().copied());
+    done_with_parts(parts);
+    Ok(part)
+}
+
+thread_local! {
+    static PARTS: std::cell::Cell<Vec<InstanceId>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// The parts in `model`, in a list kept between calls: hand it back with [`done_with_parts`].
+fn parts_in(tree: &playlibre_instance::InstanceTree, model: InstanceId) -> Vec<InstanceId> {
+    let mut parts = PARTS.take();
+    tree.descendants_of_class_into(model, ClassKind::Part, &mut parts);
+    parts
+}
+
+fn done_with_parts(parts: Vec<InstanceId>) {
+    PARTS.set(parts);
 }
 
 /// A model's own pivot, once set or once its first part went in.
@@ -2145,16 +2162,17 @@ impl UserData for LuaInstance {
             let Some(pivot) = pivot else { return Ok(()) };
             // Move every part by the same rigid motion that takes the pivot to the target.
             let delta = target * pivot.inverse();
-            let parts = host(lua).tree.borrow().descendants_of_class(this.0, ClassKind::Part);
             let host = host(lua);
+            let parts = parts_in(&host.tree.borrow(), this.0);
             let mut tree = host.tree.borrow_mut();
-            for part in parts {
+            let moved = parts.iter().try_for_each(|&part| {
                 let (pos, turn) = tree.pose(part).ok_or_else(|| tree_err(TreeError::Dead(part)))?;
                 let cf = delta * CFrame::new(pos, Rotation::from_orientation(turn));
                 note_move(host, &tree, part);
-                tree.set_pose(part, cf.pos, cf.rot.to_orientation()).map_err(tree_err)?;
-            }
-            Ok(())
+                tree.set_pose(part, cf.pos, cf.rot.to_orientation()).map_err(tree_err)
+            });
+            done_with_parts(parts);
+            moved
         });
         crate::services::add_instance_methods(methods);
         crate::items::add_instance_methods(methods);
@@ -4482,6 +4500,7 @@ fn keep_in_limit(lua: &Lua) {
     }
     if used > all {
         let _ = lua.gc_collect();
+        crate::types::drop_spares();
     } else {
         let started = Instant::now();
         let near = (used - early) as f32 / (all - early) as f32;

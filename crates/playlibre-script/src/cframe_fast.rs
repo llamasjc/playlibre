@@ -83,7 +83,7 @@ impl From<Rotation> for Answer {
 unsafe fn give(state: State, answer: Option<Answer>) -> c_int {
     unsafe {
         match answer {
-            Some(Answer::CFrame(cf)) => mlua::userdata::push_owned_userdata(state, LuaCFrame(cf), META),
+            Some(Answer::CFrame(cf)) => mlua::userdata::push_spared_userdata(state, LuaCFrame(cf), META),
             Some(Answer::Vector(v)) => ffi::lua_pushvector(state, v.x, v.y, v.z),
             Some(Answer::Number(n)) => ffi::lua_pushnumber(state, f64::from(n)),
             Some(Answer::Bool(b)) => ffi::lua_pushboolean(state, b.into()),
@@ -295,7 +295,7 @@ unsafe fn stand_in(state: State, meta: c_int, (name, function): Function) {
 }
 
 /// Pushes a value made of a few numbers, those left out being 0.
-unsafe fn made_of<T: 'static>(state: State, make: impl FnOnce([f32; 4]) -> T) -> c_int {
+unsafe fn made_of<T: mlua::userdata::Spared>(state: State, make: impl FnOnce([f32; 4]) -> T) -> c_int {
     unsafe {
         let numbers = (|| {
             let mut out = [0.0; 4];
@@ -308,7 +308,7 @@ unsafe fn made_of<T: 'static>(state: State, make: impl FnOnce([f32; 4]) -> T) ->
         })();
         match numbers {
             Some(numbers) => {
-                mlua::userdata::push_owned_userdata(state, make(numbers), META);
+                mlua::userdata::push_spared_userdata(state, make(numbers), META);
                 1
             }
             None => give(state, None),
@@ -352,7 +352,7 @@ unsafe fn sum(state: State, of: impl Fn(f32, f32) -> f32) -> c_int {
         match (operand(1), operand(2)) {
             (Some(a), Some(b)) => {
                 let made = LuaVector2(Vec2::new(of(a.x, b.x), of(a.y, b.y)));
-                mlua::userdata::push_owned_userdata(state, made, META);
+                mlua::userdata::push_spared_userdata(state, made, META);
                 1
             }
             _ => give(state, None),

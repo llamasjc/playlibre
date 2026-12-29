@@ -235,6 +235,15 @@ fn boxes_overlap(ca: Vec3, ra: Rotation, ha: Vec3, cb: Vec3, rb: Rotation, hb: V
 
 /// Every part in the workspace that `keep` accepts and that overlaps
 /// `region`, judged by its box (or ball), at most `limit` of them.
+
+/// What [`PartIndex::near_boxes_of`] works in, kept between calls.
+#[derive(Default)]
+struct NearScratch {
+    spans: Vec<((i32, i32, i32), (i32, i32, i32))>,
+    cells: Vec<(i32, i32, i32)>,
+    marked: Vec<bool>,
+}
+
 #[cfg(test)]
 fn parts_in(
     tree: &InstanceTree,
@@ -947,7 +956,24 @@ impl PartIndex {
     /// crowd) look each cell up only once. Leaves out anchored parts too big
     /// for the grid that are out of reach of every one of `reach`.
     pub fn near_boxes_of(&self, boxes: &[(Vec3, Vec3)], reach: Option<&[(Vec3, Vec3)]>) -> Vec<InstanceId> {
-        let mut spans = Vec::with_capacity(boxes.len());
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<NearScratch> = std::cell::RefCell::default();
+        }
+        SCRATCH.with(|s| match s.try_borrow_mut() {
+            Ok(mut s) => self.near_boxes_in(&mut s, boxes, reach),
+            Err(_) => self.near_boxes_in(&mut NearScratch::default(), boxes, reach),
+        })
+    }
+
+    fn near_boxes_in(
+        &self,
+        scratch: &mut NearScratch,
+        boxes: &[(Vec3, Vec3)],
+        reach: Option<&[(Vec3, Vec3)]>,
+    ) -> Vec<InstanceId> {
+        let NearScratch { spans, cells, marked } = scratch;
+        spans.clear();
+        cells.clear();
         let (mut lo_all, mut hi_all) = ((i32::MAX, i32::MAX, i32::MAX), (i32::MIN, i32::MIN, i32::MIN));
         for (lo, hi) in boxes {
             let (a, b) = (index_cell(*lo), index_cell(*hi));
@@ -969,13 +995,13 @@ impl PartIndex {
         // the world, so the cells they cover are marked in a grid over just
         // that part (far cheaper than a set when thousands of loose parts
         // move); boxes spread too far apart use a set.
-        let mut cells: Vec<(i32, i32, i32)> = Vec::new();
         let size = |a: i32, b: i32| (i64::from(b) - i64::from(a) + 1).max(0);
         let (sx, sy, sz) = (size(lo_all.0, hi_all.0), size(lo_all.1, hi_all.1), size(lo_all.2, hi_all.2));
         if sx.saturating_mul(sy).saturating_mul(sz) <= 1 << 22 {
             let (sx, sy) = (sx as usize, sy as usize);
-            let mut marked = vec![false; sx * sy * sz as usize];
-            for (a, b) in &spans {
+            marked.clear();
+            marked.resize(sx * sy * sz as usize, false);
+            for (a, b) in spans.iter() {
                 for x in a.0..=b.0 {
                     for y in a.1..=b.1 {
                         for z in a.2..=b.2 {
@@ -989,9 +1015,12 @@ impl PartIndex {
                     }
                 }
             }
+            if marked.len() > 1 << 16 {
+                *marked = Vec::new();
+            }
         } else {
             let mut seen = foldhash::HashSet::default();
-            for (a, b) in &spans {
+            for (a, b) in spans.iter() {
                 for x in a.0..=b.0 {
                     for y in a.1..=b.1 {
                         for z in a.2..=b.2 {
@@ -1017,7 +1046,7 @@ impl PartIndex {
                 .collect(),
             None => self.huge.iter().copied().collect(),
         };
-        for cell in &cells {
+        for cell in cells.iter() {
             if let Some(list) = self.cells.get(cell) {
                 out.extend_from_slice(list);
             }

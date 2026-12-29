@@ -17,6 +17,35 @@ fn err(message: impl Into<String>) -> mlua::Error {
 
 type Entry = fn(&Rotation) -> f32;
 
+macro_rules! spared {
+    ($($t:ty),*) => {$(
+        impl mlua::userdata::Spared for $t {
+            fn with_spares<R>(f: impl FnOnce(&mut mlua::userdata::Spares<Self>) -> R) -> Option<R> {
+                thread_local! {
+                    static SPARES: std::cell::RefCell<mlua::userdata::Spares<$t>> =
+                        const { std::cell::RefCell::new(mlua::userdata::Spares::new()) };
+                }
+                SPARES.try_with(|s| s.try_borrow_mut().ok().map(|mut s| f(&mut s))).ok().flatten()
+            }
+        }
+    )*};
+}
+
+spared!(LuaCFrame, LuaVector2, LuaUDim, LuaUDim2, crate::bindings::LuaColor3);
+
+/// Lets this thread's spare value boxes go.
+pub(crate) fn drop_spares() {
+    use mlua::userdata::Spared;
+    fn clear<T: Spared>() {
+        T::with_spares(mlua::userdata::Spares::clear);
+    }
+    clear::<LuaCFrame>();
+    clear::<LuaVector2>();
+    clear::<LuaUDim>();
+    clear::<LuaUDim2>();
+    clear::<crate::bindings::LuaColor3>();
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LuaCFrame(pub CFrame);
 

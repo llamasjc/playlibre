@@ -697,6 +697,19 @@ fn is_water(tree: &InstanceTree, part: InstanceId) -> bool {
         )
 }
 
+/// The lists a broadphase fills, kept from step to step.
+#[derive(Debug, Default)]
+struct Broad {
+    near: Vec<Vec<usize>>,
+    grown: Vec<(Vec3, Vec3)>,
+    movers: Vec<usize>,
+    listened: Vec<usize>,
+    sides: [Vec<f32>; 6],
+    hits: Vec<u8>,
+    seen: Vec<usize>,
+    found: Vec<usize>,
+}
+
 /// Physics state that isn't stored in the tree, such as velocities.
 #[derive(Debug, Default)]
 pub struct Physics {
@@ -718,6 +731,7 @@ pub struct Physics {
     climbing: HashSet<InstanceId>,
     contacts: HashSet<(InstanceId, InstanceId)>,
     spare_contacts: HashSet<(InstanceId, InstanceId)>,
+    broad: Broad,
     ids: HashSet<InstanceId>,
     /// Parts moved by something else (a weld) that stand still in a step.
     carried: HashSet<InstanceId>,
@@ -2427,11 +2441,13 @@ impl Physics {
         // Characters first, against the world as it stands.
         lap();
         // (Only walking characters use this: loose parts go to the solver.)
-        let near = self.broadphase(&bodies, dt, gravity, true, None);
+        let mut broad = std::mem::take(&mut self.broad);
+        self.broadphase(&mut broad, &bodies, dt, gravity, true, None);
         let mut broadphase = lap();
         let ground =
             tree.terrain().and_then(|t| Some((t, tree.voxels(t).ok()?))).filter(|(_, v)| !v.is_empty());
-        self.integrate(&mut bodies, &near, dt, slowing, gravity, ground, &was_grounded);
+        self.integrate(&mut bodies, &broad.near, dt, slowing, gravity, ground, &was_grounded);
+        self.broad = broad;
 
         // Then everything loose, shoved by where the characters went.
         let characters = lap();
@@ -2532,7 +2548,9 @@ impl Physics {
         let mut current = std::mem::take(&mut self.spare_contacts);
         current.clear();
         if self.heard.as_ref().is_none_or(|h| !h.is_empty()) {
-            let near = self.broadphase(&bodies, dt, gravity, false, self.heard.as_ref());
+            let mut broad = std::mem::take(&mut self.broad);
+            self.broadphase(&mut broad, &bodies, dt, gravity, false, self.heard.as_ref());
+            let near = &broad.near;
             broadphase += lap();
             for (i, a) in bodies.iter().enumerate() {
                 if a.anchored {
@@ -2554,6 +2572,7 @@ impl Physics {
                     }
                 }
             }
+            self.broad = broad;
         }
         let touch_time = lap();
         let t = &mut self.timing;
@@ -2610,36 +2629,42 @@ impl Physics {
     /// characters get theirs; other movers' lists are left empty.
     fn broadphase(
         &self,
+        broad: &mut Broad,
         bodies: &[Body],
         dt: f32,
         gravity: f32,
         walkers_only: bool,
         heard: Option<&HashSet<InstanceId>>,
-    ) -> Vec<Vec<usize>> {
+    ) {
         let n = bodies.len();
+        let Broad { near, grown, movers, listened, sides, hits, seen, found } = broad;
+        near.truncate(n);
+        near.iter_mut().for_each(Vec::clear);
+        near.resize_with(n, Vec::new);
         if n <= BROADPHASE_MIN {
-            return (0..n)
-                .map(|i| if bodies[i].anchored { Vec::new() } else { (0..n).filter(|j| *j != i).collect() })
-                .collect();
+            for (i, list) in near.iter_mut().enumerate() {
+                if !bodies[i].anchored {
+                    list.extend((0..n).filter(|j| *j != i));
+                }
+            }
+            return;
         }
         // Each box grown by the most it could move this step.
-        let grown: Vec<(Vec3, Vec3)> = bodies
-            .iter()
-            .map(|b| {
-                // Walkers go through what doesn't collide.
-                if walkers_only && !b.can_collide && b.anchored {
-                    return NOWHERE;
-                }
-                let reach = if b.anchored || !walkers_only {
-                    TOUCH_MARGIN + EPS
-                } else {
-                    let v = self.velocity(b.id);
-                    (v.length() + gravity.abs() * dt) * dt + STEP_HEIGHT + TOUCH_MARGIN + 1.0
-                };
-                let r = Vec3::new(reach, reach, reach);
-                (b.min() - r, b.max() + r)
-            })
-            .collect();
+        grown.clear();
+        grown.extend(bodies.iter().map(|b| {
+            // Walkers go through what doesn't collide.
+            if walkers_only && !b.can_collide && b.anchored {
+                return NOWHERE;
+            }
+            let reach = if b.anchored || !walkers_only {
+                TOUCH_MARGIN + EPS
+            } else {
+                let v = self.velocity(b.id);
+                (v.length() + gravity.abs() * dt) * dt + STEP_HEIGHT + TOUCH_MARGIN + 1.0
+            };
+            let r = Vec3::new(reach, reach, reach);
+            (b.min() - r, b.max() + r)
+        }));
         // Two grids: small boxes in fine cells, big ones (floors, walls) in
         // coarse cells, and only the giant ones (a baseplate) are checked
         // against everything. A map with hundreds of big floor parts would
@@ -2649,11 +2674,12 @@ impl Physics {
         // up the movers in its own cells. Most boxes are anchored and never
         // need a cell of their own, and a map with hundreds of big floor
         // parts doesn't compare every mover with every one of them.
-        let movers: Vec<usize> = (0..n)
-            .filter(|i| !bodies[*i].anchored && !(walkers_only && (bodies[*i].sim || bodies[*i].held)))
-            .collect();
+        movers.clear();
+        movers.extend(
+            (0..n).filter(|i| !bodies[*i].anchored && !(walkers_only && (bodies[*i].sim || bodies[*i].held))),
+        );
         if movers.is_empty() {
-            return vec![Vec::new(); n];
+            return;
         }
         let is_heard = |i: usize| heard.is_none_or(|h| h.contains(&bodies[i].id));
         let meet = |a: &(Vec3, Vec3), b: &(Vec3, Vec3)| {
@@ -2664,26 +2690,25 @@ impl Physics {
                 && a.0.z <= b.1.z
                 && b.0.z <= a.1.z
         };
-        let listened: Vec<usize> = (0..n).filter(|&j| heard.is_some() && is_heard(j)).collect();
+        listened.clear();
+        listened.extend((0..n).filter(|&j| heard.is_some() && is_heard(j)));
         let hearing = movers.iter().filter(|m| is_heard(**m)).count();
         if hearing * n + (movers.len() - hearing) * listened.len() <= FEW_PAIRS {
-            let mut near = vec![Vec::new(); n];
-            let sides: [Vec<f32>; 6] = [
-                grown.iter().map(|b| b.0.x).collect(),
-                grown.iter().map(|b| b.0.y).collect(),
-                grown.iter().map(|b| b.0.z).collect(),
-                grown.iter().map(|b| b.1.x).collect(),
-                grown.iter().map(|b| b.1.y).collect(),
-                grown.iter().map(|b| b.1.z).collect(),
-            ];
-            let mut hits = vec![0u8; n];
-            for &m in &movers {
+            let side: [fn(&(Vec3, Vec3)) -> f32; 6] =
+                [|b| b.0.x, |b| b.0.y, |b| b.0.z, |b| b.1.x, |b| b.1.y, |b| b.1.z];
+            for (list, side) in sides.iter_mut().zip(side) {
+                list.clear();
+                list.extend(grown.iter().map(side));
+            }
+            hits.clear();
+            hits.resize(n, 0);
+            for &m in movers.iter() {
                 let a = grown[m];
                 if !is_heard(m) {
-                    near[m] = listened.iter().copied().filter(|&j| meet(&a, &grown[j])).collect();
+                    near[m].extend(listened.iter().copied().filter(|&j| meet(&a, &grown[j])));
                     continue;
                 }
-                meeting(&a, &sides, &mut hits);
+                meeting(&a, sides, hits);
                 hits[m] = 0;
                 // (Eight at a time: nearly all are misses.)
                 for (k, eight) in hits.chunks(8).enumerate() {
@@ -2692,16 +2717,15 @@ impl Physics {
                     }
                 }
             }
-            return near;
+            return;
         }
-        let all = Grid::of(&grown, movers.iter().copied());
+        let all = Grid::of(grown, movers.iter().copied());
         // A box nothing hears only needs the movers that are heard.
-        let some = heard.map(|_| Grid::of(&grown, movers.iter().copied().filter(|&m| is_heard(m))));
-        let mut near = vec![Vec::new(); n];
-        let mut found: Vec<usize> = Vec::new();
+        let some = heard.map(|_| Grid::of(grown, movers.iter().copied().filter(|&m| is_heard(m))));
         // The last box each mover was found for, so one spanning several
         // cells is looked at once (cheaper than sorting the finds).
-        let mut seen = vec![usize::MAX; n];
+        seen.clear();
+        seen.resize(n, usize::MAX);
         for j in 0..n {
             let grid = match &some {
                 Some(some) if !is_heard(j) => some,
@@ -2748,7 +2772,7 @@ impl Physics {
                     }
                 }
             }
-            for &m in &found {
+            for &m in found.iter() {
                 if m != j && seen[m] != j && meet(&grown[m], &grown[j]) {
                     near[m].push(j);
                 }
@@ -2757,7 +2781,6 @@ impl Physics {
         }
         // Each list is in order with no repeats: boxes were taken in order,
         // each at most once for every mover.
-        near
     }
 
     /// Whether `body` (standing in for `bodies[i]`) would be inside
