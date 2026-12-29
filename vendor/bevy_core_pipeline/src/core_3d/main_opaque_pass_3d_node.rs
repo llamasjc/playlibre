@@ -104,7 +104,7 @@ pub fn main_opaque_pass_3d(
     if !opaque_phase.is_empty() {
         #[cfg(feature = "trace")]
         let _opaque_main_pass_3d_span = info_span!("opaque_main_pass_3d").entered();
-        if let Err(err) = opaque_phase.render(&mut render_pass, world, view_entity) {
+        if let Err(err) = opaque_phase.render_spread(&mut render_pass, world, view_entity) {
             error!("Error encountered while rendering the opaque phase {err:?}");
         }
     }
@@ -112,7 +112,7 @@ pub fn main_opaque_pass_3d(
     if !alpha_mask_phase.is_empty() {
         #[cfg(feature = "trace")]
         let _alpha_mask_main_pass_3d_span = info_span!("alpha_mask_main_pass_3d").entered();
-        if let Err(err) = alpha_mask_phase.render(&mut render_pass, world, view_entity) {
+        if let Err(err) = alpha_mask_phase.render_spread(&mut render_pass, world, view_entity) {
             error!("Error encountered while rendering the alpha mask phase {err:?}");
         }
     }

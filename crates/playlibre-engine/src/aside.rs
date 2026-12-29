@@ -124,7 +124,7 @@ fn cores() -> usize {
 
 /// Whether this is a computer with a core to spare for another busy thread.
 pub(crate) fn spare_core() -> bool {
-    !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios")) && cores() >= 4
+    !cfg!(any(target_arch = "wasm32", target_os = "ios")) && cores() >= 4
 }
 
 /// Whether drawing takes time from a step on the other thread.

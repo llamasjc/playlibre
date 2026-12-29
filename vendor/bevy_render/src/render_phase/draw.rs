@@ -57,7 +57,10 @@ pub enum DrawError {
 pub struct DrawFunctionsInternal<P: PhaseItem> {
     pub draw_functions: Vec<Box<dyn Draw<P>>>,
     pub indices: TypeIdHashMap<DrawFunctionId>,
+    pub spares: Vec<Vec<Option<Box<dyn Draw<P>>>>>,
 }
+
+pub const SPARE_DRAWERS: usize = 4;
 
 impl<P: PhaseItem> DrawFunctionsInternal<P> {
     /// Prepares all draw function. This is called once and only once before the phase begins.
@@ -77,7 +80,18 @@ impl<P: PhaseItem> DrawFunctionsInternal<P> {
         let id = DrawFunctionId(self.draw_functions.len().try_into().unwrap());
         self.draw_functions.push(Box::new(draw_function));
         self.indices.insert(TypeId::of::<T>(), id);
+        for spare in &mut self.spares {
+            spare.resize_with(self.draw_functions.len(), || None);
+        }
         id
+    }
+
+    pub fn add_spares(&mut self, id: DrawFunctionId, mut make: impl FnMut() -> Box<dyn Draw<P>>) {
+        self.spares.resize_with(SPARE_DRAWERS, Vec::new);
+        for spare in &mut self.spares {
+            spare.resize_with(self.draw_functions.len(), || None);
+            spare[id.0 as usize] = Some(make());
+        }
     }
 
     /// Retrieves the [`Draw`] function corresponding to the `id` mutably.
@@ -121,6 +135,7 @@ impl<P: PhaseItem> Default for DrawFunctions<P> {
             internal: RwLock::new(DrawFunctionsInternal {
                 draw_functions: Vec::new(),
                 indices: Default::default(),
+                spares: Vec::new(),
             }),
         }
     }
@@ -375,7 +390,15 @@ impl AddRenderCommand for SubApp {
                     core::any::type_name::<P>(),
                 );
             });
-        draw_functions.write().add_with::<C, _>(draw_function);
+        let id = draw_functions.write().add_with::<C, _>(draw_function);
+        let spares: Vec<_> = (0..SPARE_DRAWERS)
+            .map(|_| RenderCommandState::<P, C>::new(self.world_mut()))
+            .collect();
+        let mut spares = spares.into_iter();
+        self.world()
+            .resource::<DrawFunctions<P>>()
+            .write()
+            .add_spares(id, || Box::new(spares.next().unwrap()));
         self
     }
 }

@@ -9,7 +9,8 @@ use bevy_camera::Viewport;
 use bevy_color::LinearRgba;
 use bevy_utils::default;
 use core::ops::Range;
-use wgpu::{IndexFormat, QuerySet, RenderPass};
+use super::record::Recorder;
+use wgpu::{IndexFormat, QuerySet, RenderBundle, RenderBundleEncoder, RenderPass};
 
 #[cfg(feature = "detailed_trace")]
 use bevy_log::trace;
@@ -130,13 +131,27 @@ impl DrawState {
 /// It is used to set the current [`RenderPipeline`], [`BindGroup`]s and [`Buffer`]s.
 /// After all requirements are specified, draw calls can be issued.
 pub struct TrackedRenderPass<'a> {
-    pass: RenderPass<'a>,
+    pass: Recorder<'a>,
     state: DrawState,
 }
 
 impl<'a> TrackedRenderPass<'a> {
     /// Tracks the supplied render pass.
     pub fn new(device: &RenderDevice, pass: RenderPass<'a>) -> Self {
+        Self::with(device, Recorder::Pass(pass))
+    }
+
+    pub fn bundle(device: &RenderDevice, encoder: RenderBundleEncoder<'a>) -> Self {
+        Self::with(
+            device,
+            Recorder::Bundle {
+                encoder,
+                missed: false,
+            },
+        )
+    }
+
+    fn with(device: &RenderDevice, pass: Recorder<'a>) -> Self {
         let limits = device.limits();
         let max_bind_groups = limits.max_bind_groups as usize;
         let max_vertex_buffers = limits.max_vertex_buffers as usize;
@@ -156,7 +171,30 @@ impl<'a> TrackedRenderPass<'a> {
     /// some redundant pipeline operations may not be skipped.
     pub fn wgpu_pass(&mut self) -> &mut RenderPass<'a> {
         self.state.reset_tracking();
-        &mut self.pass
+        self.pass.pass().expect("a render pass, not a bundle")
+    }
+
+    pub fn is_bundle(&self) -> bool {
+        matches!(self.pass, Recorder::Bundle { .. })
+    }
+
+    pub fn finish_bundle(self) -> Option<RenderBundle> {
+        if self.pass.missed() {
+            return None;
+        }
+        match self.pass {
+            Recorder::Bundle { encoder, .. } => {
+                Some(encoder.finish(&wgpu::RenderBundleDescriptor { label: None }))
+            }
+            Recorder::Pass(_) => None,
+        }
+    }
+
+    pub fn execute_bundles<'b>(&mut self, bundles: impl IntoIterator<Item = &'b RenderBundle>) {
+        self.state.reset_tracking();
+        if let Some(pass) = self.pass.pass() {
+            pass.execute_bundles(bundles);
+        }
     }
 
     /// Sets the active [`RenderPipeline`].

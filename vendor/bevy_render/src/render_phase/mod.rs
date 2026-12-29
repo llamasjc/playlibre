@@ -26,6 +26,8 @@
 
 mod draw;
 mod draw_state;
+mod record;
+mod spread;
 mod rangefinder;
 
 use bevy_app::{App, Plugin};
@@ -41,6 +43,7 @@ use encase::{internal::WriteInto, ShaderSize};
 use indexmap::IndexMap;
 use nonmax::NonMaxU32;
 pub use rangefinder::*;
+use spread::draw_item;
 use wgpu::{BufferUsages, Features};
 
 use crate::batching::gpu_preprocessing::{
@@ -1167,31 +1170,30 @@ where
         world: &'w World,
         view: Entity,
     ) -> Result<(), DrawError> {
-        {
-            let draw_functions = world.resource::<DrawFunctions<BPI>>();
-            let mut draw_functions = draw_functions.write();
-            draw_functions.prepare(world);
-            // Make sure to drop the reader-writer lock here to avoid recursive
-            // locks.
-        }
+        let draw_functions = world.resource::<DrawFunctions<BPI>>();
+        let mut draw_functions = draw_functions.write();
+        draw_functions.prepare(world);
+        self.each_item(world, &mut |item| {
+            draw_item(&mut draw_functions.draw_functions, world, render_pass, view, &item)
+        })
+    }
 
-        self.render_batchable_meshes(render_pass, world, view)?;
-        self.render_unbatchable_meshes(render_pass, world, view)?;
-        self.render_non_meshes(render_pass, world, view)?;
-
-        Ok(())
+    fn each_item(
+        &self,
+        world: &World,
+        emit: &mut impl FnMut(BPI) -> Result<(), DrawError>,
+    ) -> Result<(), DrawError> {
+        self.batchable_meshes(world, emit)?;
+        self.unbatchable_meshes(emit)?;
+        self.non_meshes(emit)
     }
 
     /// Renders all batchable meshes queued in this phase.
-    fn render_batchable_meshes<'w>(
+    fn batchable_meshes(
         &self,
-        render_pass: &mut TrackedRenderPass<'w>,
-        world: &'w World,
-        view: Entity,
+        world: &World,
+        emit: &mut impl FnMut(BPI) -> Result<(), DrawError>,
     ) -> Result<(), DrawError> {
-        let draw_functions = world.resource::<DrawFunctions<BPI>>();
-        let mut draw_functions = draw_functions.write();
-
         let render_device = world.resource::<RenderDevice>();
         let render_adapter_info = world.resource::<RenderAdapterInfo>();
         let multi_draw_indirect_count_supported = render_device
@@ -1216,14 +1218,7 @@ where
                             batch.extra_index.clone(),
                         );
 
-                        // Fetch the draw function.
-                        let Some(draw_function) =
-                            draw_functions.get_mut(binned_phase_item.draw_function())
-                        else {
-                            continue;
-                        };
-
-                        draw_function.draw(world, render_pass, view, &binned_phase_item)?;
+                        emit(binned_phase_item)?;
                     }
                 }
             }
@@ -1240,14 +1235,7 @@ where
                         batch.extra_index.clone(),
                     );
 
-                    // Fetch the draw function.
-                    let Some(draw_function) =
-                        draw_functions.get_mut(binned_phase_item.draw_function())
-                    else {
-                        continue;
-                    };
-
-                    draw_function.draw(world, render_pass, view, &binned_phase_item)?;
+                    emit(binned_phase_item)?;
                 }
             }
 
@@ -1289,14 +1277,7 @@ where
                         },
                     );
 
-                    // Fetch the draw function.
-                    let Some(draw_function) =
-                        draw_functions.get_mut(binned_phase_item.draw_function())
-                    else {
-                        continue;
-                    };
-
-                    draw_function.draw(world, render_pass, view, &binned_phase_item)?;
+                    emit(binned_phase_item)?;
                 }
             }
         }
@@ -1305,15 +1286,10 @@ where
     }
 
     /// Renders all unbatchable meshes queued in this phase.
-    fn render_unbatchable_meshes<'w>(
+    fn unbatchable_meshes(
         &self,
-        render_pass: &mut TrackedRenderPass<'w>,
-        world: &'w World,
-        view: Entity,
+        emit: &mut impl FnMut(BPI) -> Result<(), DrawError>,
     ) -> Result<(), DrawError> {
-        let draw_functions = world.resource::<DrawFunctions<BPI>>();
-        let mut draw_functions = draw_functions.write();
-
         for (batch_set_key, bin_key) in self.unbatchable_meshes.keys() {
             let unbatchable_entities =
                 &self.unbatchable_meshes[&(batch_set_key.clone(), bin_key.clone())];
@@ -1356,13 +1332,7 @@ where
                     unbatchable_dynamic_offset.extra_index,
                 );
 
-                // Fetch the draw function.
-                let Some(draw_function) = draw_functions.get_mut(binned_phase_item.draw_function())
-                else {
-                    continue;
-                };
-
-                draw_function.draw(world, render_pass, view, &binned_phase_item)?;
+                emit(binned_phase_item)?;
             }
         }
         Ok(())
@@ -1371,15 +1341,10 @@ where
     /// Renders all objects of type [`BinnedRenderPhaseType::NonMesh`].
     ///
     /// These will have been added by plugins or the application.
-    fn render_non_meshes<'w>(
+    fn non_meshes(
         &self,
-        render_pass: &mut TrackedRenderPass<'w>,
-        world: &'w World,
-        view: Entity,
+        emit: &mut impl FnMut(BPI) -> Result<(), DrawError>,
     ) -> Result<(), DrawError> {
-        let draw_functions = world.resource::<DrawFunctions<BPI>>();
-        let mut draw_functions = draw_functions.write();
-
         for ((batch_set_key, bin_key), non_mesh_entities) in &self.non_mesh_items {
             for (main_entity, entity) in non_mesh_entities.entities.iter() {
                 // Come up with a fake batch range and extra index. The draw
@@ -1392,12 +1357,7 @@ where
                     PhaseItemExtraIndex::None,
                 );
 
-                let Some(draw_function) = draw_functions.get_mut(binned_phase_item.draw_function())
-                else {
-                    continue;
-                };
-
-                draw_function.draw(world, render_pass, view, &binned_phase_item)?;
+                emit(binned_phase_item)?;
             }
         }
 

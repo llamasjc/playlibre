@@ -3341,7 +3341,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
         multiview_mask: None,
     });
 
-    if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
+    if let Err(err) = shadow_phase.render_spread(&mut render_pass, world, view_light_entity) {
         error!("Error encountered while rendering the shadow phase {err:?}");
     }
 }
