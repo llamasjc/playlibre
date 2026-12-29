@@ -547,6 +547,10 @@ impl ApplicationHandler<WinitUserEvent> for WinitAppRunnerState {
         self.lifecycle = AppLifecycle::WillSuspend;
     }
 
+    fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
+        crate::MEMORY_WARNINGS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         // Drop windows while event loop is still active, before TLS destruction.
         // Prevents panic on macOS when exiting from exclusive fullscreen.

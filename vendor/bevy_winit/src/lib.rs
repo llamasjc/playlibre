@@ -50,6 +50,9 @@ mod winit_config;
 mod winit_monitors;
 mod winit_windows;
 
+/// Low memory warnings so far.
+pub static MEMORY_WARNINGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 thread_local! {
     /// Temporary storage of WinitWindows data to replace usage of `!Send` resources. This will be replaced with proper
     /// storage of `!Send` data after issue #17667 is complete.

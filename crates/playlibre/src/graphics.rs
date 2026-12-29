@@ -102,9 +102,21 @@ pub fn fit_pictures(
     adapter: Option<bevy::prelude::Res<bevy::render::renderer::RenderAdapter>>,
     mut stream: bevy::prelude::ResMut<playlibre_engine::picture_stream::PictureStream>,
     mut done: bevy::prelude::Local<bool>,
+    mut warnings: bevy::prelude::Local<u32>,
 ) {
+    let now = bevy::winit::MEMORY_WARNINGS.load(std::sync::atomic::Ordering::Relaxed);
+    if now != *warnings {
+        *warnings = now;
+        stream.budget = (stream.budget / 2).max(LEAST);
+    }
     let Some(adapter) = adapter.filter(|_| !*done) else { return };
     *done = true;
+    if crate::MOBILE {
+        if let Some((total, _)) = crate::debugging::memory() {
+            stream.budget = phone_budget(total);
+        }
+        return;
+    }
     if adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu {
         return;
     }
@@ -115,6 +127,17 @@ pub fn fit_pictures(
 
 fn picture_budget(memory: u64) -> u64 {
     (memory / 4).max(64 << 20)
+}
+
+const LEAST: u64 = 32 << 20;
+
+fn phone_budget(gb: f64) -> u64 {
+    match gb {
+        ..3.2 => 64 << 20,
+        ..5.0 => 96 << 20,
+        ..7.0 => 128 << 20,
+        _ => 192 << 20,
+    }
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_vendor = "apple")))]
@@ -162,6 +185,14 @@ mod tests {
         assert_eq!(picture_budget(2 * gb), 512 << 20);
         assert_eq!(picture_budget(gb), 256 << 20);
         assert_eq!(picture_budget(0), 64 << 20);
+    }
+
+    #[test]
+    fn phones_with_less_memory_keep_fewer_pictures() {
+        assert_eq!(phone_budget(1.8), 64 << 20);
+        assert_eq!(phone_budget(3.6), 96 << 20);
+        assert_eq!(phone_budget(5.5), 128 << 20);
+        assert_eq!(phone_budget(11.2), 192 << 20);
     }
 
     #[test]
