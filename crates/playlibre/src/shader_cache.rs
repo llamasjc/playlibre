@@ -69,7 +69,9 @@ fn follow_look(
         *seen = changes;
         *sync = SYNC_FRAMES;
     }
-    let one_thread = adapter.is_some_and(|info| info.backend == wgpu::Backend::Gl || info.vendor == 0x5143);
+    let one_thread = adapter.is_some_and(|info| {
+        info.backend == wgpu::Backend::Gl || (info.vendor == 0x5143 && !cfg!(target_os = "android"))
+    });
     pipelines.bypass_change_detection().set_synchronous(one_thread || *sync > 0);
     *sync = sync.saturating_sub(1);
 }
@@ -88,16 +90,11 @@ fn save(pipelines: Res<PipelineCache>, mut disk: ResMut<DiskCache>) {
     // The driver packs up every shader it has for this, which can take longer
     // than a frame.
     let (cache, file) = (disk.cache.clone(), disk.file.clone());
-    let pack = move || {
+    let _ = std::thread::Builder::new().name("shader cache".into()).spawn(move || {
         if let Some(data) = cache.get_data() {
             write(&file, &data);
         }
-    };
-    if cfg!(target_os = "android") {
-        pack();
-    } else {
-        let _ = std::thread::Builder::new().name("shader cache".into()).spawn(pack);
-    }
+    });
 }
 
 fn write(file: &Path, data: &[u8]) {

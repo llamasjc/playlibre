@@ -31,7 +31,7 @@ fn count(pipelines: Res<PipelineCache>, queue: Res<RenderQueue>, mut seen: Local
 }
 
 pub fn building() -> bool {
-    BUILT.load(Ordering::Relaxed) == BUILDING
+    BUILT.load(Ordering::Relaxed) == BUILDING || crate::rehearse::looking_around()
 }
 
 pub fn built() -> Option<usize> {

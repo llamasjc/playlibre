@@ -678,6 +678,8 @@ impl super::Device {
 
         let raw = unsafe {
             profiling::scope!("vkCreateShaderModule");
+            #[cfg(target_os = "android")]
+            let _compiling = COMPILING.lock();
             self.shared
                 .raw
                 .create_shader_module(&vk_info, None)
@@ -2505,6 +2507,8 @@ impl crate::Device for super::Device {
             info = info.initial_data(data)
         }
         profiling::scope!("vkCreatePipelineCache");
+        #[cfg(target_os = "android")]
+        let _compiling = COMPILING.lock();
         let raw = unsafe { self.shared.raw.create_pipeline_cache(&info, None) }
             .map_err(super::map_host_device_oom_err)?;
 
@@ -2667,6 +2671,8 @@ impl crate::Device for super::Device {
     }
 
     unsafe fn pipeline_cache_get_data(&self, cache: &super::PipelineCache) -> Option<Vec<u8>> {
+        #[cfg(target_os = "android")]
+        let _compiling = COMPILING.lock();
         let data = unsafe { self.raw_device().get_pipeline_cache_data(cache.raw) };
         data.ok()
     }

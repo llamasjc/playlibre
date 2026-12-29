@@ -3023,7 +3023,10 @@ fn auto_quality(
     mut shadow_map: ResMut<bevy::light::DirectionalLightShadowMap>,
     mut point_map: ResMut<bevy::light::PointLightShadowMap>,
     mut cameras: Query<(Entity, &mut Projection, &mut Msaa, &mut Camera3d), With<CameraRig>>,
-    mut understudies: Query<(Entity, &mut Camera), With<crate::rehearse::Understudy>>,
+    mut understudies: Query<
+        (Entity, &mut Camera),
+        (With<crate::rehearse::Understudy>, Without<crate::rehearse::LookingAround>),
+    >,
     mut images: ResMut<Assets<Image>>,
     mut coming: ResMut<crate::rehearse::Rehearsing>,
     gpu: Option<(Res<bevy::render::renderer::RenderAdapter>, Res<bevy::render::renderer::RenderDevice>)>,

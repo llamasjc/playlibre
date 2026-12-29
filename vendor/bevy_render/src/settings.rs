@@ -210,7 +210,7 @@ impl RenderResources {
             device.clone(),
             synchronous_pipeline_compilation
                 || adapter_info.backend == wgpu::Backend::Gl
-                || adapter_info.vendor == 0x5143,
+                || (adapter_info.vendor == 0x5143 && !cfg!(target_os = "android")),
         ));
         render_world.insert_resource(DeviceErrorHandler::new(&device));
         render_world.insert_resource(device);

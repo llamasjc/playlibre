@@ -9,7 +9,7 @@
 //! which are made on other threads while the game goes on as it was, and the
 //! 3D view changes over once they are there.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use bevy::camera::visibility::VisibleEntities;
@@ -19,10 +19,11 @@ use bevy::render::render_resource::{PipelineCache, TextureFormat};
 use bevy::render::view::ExtractedWindow;
 use bevy::render::{Render, RenderApp, RenderSystems};
 
-use crate::view::{CameraRig, GraphicsQuality};
+use crate::view::{CameraRig, GraphicsQuality, LOADING_SCREEN};
 
 /// Pipelines asked for and not made yet, as of the last frame drawn.
 static COMING: AtomicUsize = AtomicUsize::new(0);
+static LOOKING: AtomicBool = AtomicBool::new(false);
 /// The format the window is drawn into. Looks without a glow draw straight
 /// into it, so their pipelines are made for it.
 static WINDOW: Mutex<Option<TextureFormat>> = Mutex::new(None);
@@ -38,10 +39,22 @@ const LONGEST: f32 = 10.0;
 /// The picture's size. Passes that halve their picture several times need
 /// some pixels to halve.
 const SIZE: UVec2 = UVec2::new(128, 72);
+const FACE_FRAMES: u32 = 3;
+const AROUND: [(Vec3, Vec3); 6] = [
+    (Vec3::NEG_Z, Vec3::Y),
+    (Vec3::X, Vec3::Y),
+    (Vec3::Z, Vec3::Y),
+    (Vec3::NEG_X, Vec3::Y),
+    (Vec3::Y, Vec3::Z),
+    (Vec3::NEG_Y, Vec3::Z),
+];
 
 /// The second camera.
 #[derive(Component)]
 pub(crate) struct Understudy;
+
+#[derive(Component)]
+pub(crate) struct LookingAround(u32);
 
 /// The graphics being got ready, if any.
 #[derive(Resource, Default)]
@@ -88,6 +101,10 @@ pub(crate) fn coming() -> usize {
 
 /// A copy of the camera `of`, which sees what it sees and doesn't draw yet.
 pub(crate) fn understudy(commands: &mut Commands, of: Entity, images: &mut Assets<Image>) -> Entity {
+    copy(commands, of, images, SIZE)
+}
+
+fn copy(commands: &mut Commands, of: Entity, images: &mut Assets<Image>, size: UVec2) -> Entity {
     let copy = commands
         .entity(of)
         .clone_and_spawn_with_opt_out(|from| {
@@ -98,16 +115,70 @@ pub(crate) fn understudy(commands: &mut Commands, of: Entity, images: &mut Asset
         })
         .id();
     let camera = Camera { order: -1, is_active: false, ..default() };
-    commands.entity(copy).insert((Understudy, target(images), camera));
+    commands.entity(copy).insert((Understudy, target(images, size), camera));
     copy
 }
 
 /// The picture the second camera draws into.
-fn target(images: &mut Assets<Image>) -> RenderTarget {
+fn target(images: &mut Assets<Image>, size: UVec2) -> RenderTarget {
     let window = *WINDOW.lock().unwrap_or_else(PoisonError::into_inner);
     let format = window.unwrap_or(TextureFormat::Bgra8UnormSrgb);
-    let image = Image::new_target_texture(SIZE.x, SIZE.y, format, None);
+    let image = Image::new_target_texture(size.x, size.y, format, None);
     RenderTarget::Image(ImageRenderTarget { handle: images.add(image), scale_factor: 1.0 })
+}
+
+pub(crate) fn looking_around() -> bool {
+    LOOKING.load(Ordering::Relaxed)
+}
+
+fn look_around(
+    mut commands: Commands,
+    main: Query<(Entity, &GlobalTransform, &Projection), With<CameraRig>>,
+    mut around: Query<(Entity, &mut LookingAround, &mut Transform)>,
+    mut images: ResMut<Assets<Image>>,
+    mut was_loading: Local<bool>,
+) {
+    let loading = LOADING_SCREEN.load(Ordering::Relaxed);
+    let came = *was_loading && !loading;
+    *was_loading = loading;
+    let mut looking = false;
+    for (id, mut frames, mut transform) in &mut around {
+        frames.0 += 1;
+        if loading || frames.0 >= AROUND.len() as u32 * FACE_FRAMES + BEHIND {
+            commands.entity(id).despawn();
+            continue;
+        }
+        if let Some(&(to, up)) = AROUND.get((frames.0 / FACE_FRAMES) as usize) {
+            transform.look_to(to, up);
+        }
+        looking = true;
+    }
+    if came
+        && !cfg!(target_arch = "wasm32")
+        && !crate::view::view_hidden()
+        && around.is_empty()
+        && let Ok((id, eye, projection)) = main.single()
+    {
+        let far = match projection {
+            Projection::Perspective(p) => p.far,
+            _ => PerspectiveProjection::default().far,
+        };
+        let size = UVec2::splat(SIZE.y);
+        let copy = copy(&mut commands, id, &mut images, size);
+        let (to, up) = AROUND[0];
+        commands.entity(copy).remove::<ChildOf>().insert((
+            LookingAround(0),
+            Camera { order: -1, ..default() },
+            Projection::Perspective(PerspectiveProjection {
+                fov: std::f32::consts::FRAC_PI_2,
+                far,
+                ..default()
+            }),
+            Transform::from_translation(eye.translation()).looking_to(to, up),
+        ));
+        looking = true;
+    }
+    LOOKING.store(looking, Ordering::Relaxed);
 }
 
 fn count(pipelines: Res<PipelineCache>, windows: Query<&ExtractedWindow>) {
@@ -119,6 +190,7 @@ fn count(pipelines: Res<PipelineCache>, windows: Query<&ExtractedWindow>) {
 
 pub(crate) fn build(app: &mut App) {
     app.init_resource::<Rehearsing>();
+    app.add_systems(Update, look_around);
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.add_systems(Render, count.in_set(RenderSystems::Cleanup));
     }

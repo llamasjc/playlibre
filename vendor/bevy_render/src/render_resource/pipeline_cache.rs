@@ -1090,7 +1090,11 @@ fn create_pipeline_task(
     task: impl Future<Output = Result<Pipeline, ShaderCacheError>> + Send + 'static,
     sync: bool,
 ) -> CachedPipelineState {
-    if !sync && !cfg!(target_os = "android") {
+    #[cfg(target_os = "android")]
+    if !sync {
+        return CachedPipelineState::Creating(on_pipeline_thread(task));
+    }
+    if !sync {
         return CachedPipelineState::Creating(bevy_tasks::AsyncComputeTaskPool::get().spawn(task));
     }
 
@@ -1098,6 +1102,44 @@ fn create_pipeline_task(
         Ok(pipeline) => CachedPipelineState::Ok(pipeline),
         Err(err) => CachedPipelineState::Err(err),
     }
+}
+
+#[cfg(all(target_os = "android", feature = "multi_threaded"))]
+type Job = Box<dyn FnOnce() + Send>;
+
+#[cfg(all(target_os = "android", feature = "multi_threaded"))]
+fn on_pipeline_thread(
+    task: impl Future<Output = Result<Pipeline, ShaderCacheError>> + Send + 'static,
+) -> Task<Result<Pipeline, ShaderCacheError>> {
+    static JOBS: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Job>>> =
+        std::sync::OnceLock::new();
+    let jobs = JOBS.get_or_init(|| {
+        let (send, jobs) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("pipelines".into())
+            .stack_size(16 << 20)
+            .spawn(move || jobs.into_iter().for_each(|job| job()))
+            .ok()
+            .map(|_| send)
+    });
+    let (done, result) = async_channel::bounded(1);
+    let job: Job = Box::new(move || {
+        let _ = done.send_blocking(bevy_tasks::block_on(task));
+    });
+    match jobs {
+        Some(jobs) => {
+            if let Err(std::sync::mpsc::SendError(job)) = jobs.send(job) {
+                job();
+            }
+        }
+        None => job(),
+    }
+    bevy_tasks::AsyncComputeTaskPool::get().spawn(async move {
+        result
+            .recv()
+            .await
+            .unwrap_or(Err(ShaderCacheError::ShaderImportNotYetAvailable))
+    })
 }
 
 #[cfg(any(
