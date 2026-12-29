@@ -47,6 +47,7 @@ pub mod devices;
 pub mod effects;
 #[cfg(feature = "view")]
 mod etc;
+#[cfg(feature = "view")]
 mod far;
 #[cfg(feature = "view")]
 mod finish;
