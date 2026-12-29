@@ -142,6 +142,8 @@ mod stats;
 mod teleport;
 mod templates;
 #[cfg(feature = "app")]
+mod temporal;
+#[cfg(feature = "app")]
 mod terrain_tools;
 #[cfg(feature = "app")]
 mod test_loop;
@@ -906,6 +908,7 @@ fn open(args: Vec<String>) {
     perf_hint::add(&mut app);
     ui_pass::build(&mut app);
     ui_screen::build(&mut app);
+    temporal::build(&mut app);
     profiler::add(&mut app);
     wine::add(&mut app);
     smoke::add(&mut app);

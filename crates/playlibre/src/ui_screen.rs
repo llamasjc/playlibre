@@ -10,9 +10,10 @@ use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::binding_types::{sampler, texture_2d};
 use bevy::render::render_resource::{
     BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId,
-    ColorTargetState, ColorWrites, FragmentState, PipelineCache, RenderPassDescriptor,
-    RenderPipelineDescriptor, SamplerBindingType, ShaderStages, SpecializedRenderPipeline,
-    SpecializedRenderPipelines, TextureFormat, TextureSampleType, TextureViewId,
+    ColorTargetState, ColorWrites, FragmentState, LoadOp, Operations, PipelineCache,
+    RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, SamplerBindingType,
+    ShaderStages, SpecializedRenderPipeline, SpecializedRenderPipelines, StoreOp, TextureFormat,
+    TextureSampleType, TextureViewId,
 };
 use bevy::render::renderer::{RenderContext, ViewQuery};
 use bevy::render::sync_world::MainEntity;
@@ -104,7 +105,7 @@ fn straight(
     }
 }
 #[derive(Resource, Clone)]
-struct WorldPicture(Option<AssetId<Image>>);
+pub(crate) struct WorldPicture(pub(crate) Option<AssetId<Image>>);
 
 impl ExtractResource<RenderApp> for WorldPicture {
     type Source = RenderScale;
@@ -217,15 +218,43 @@ fn whole_view(job: &EguiPaintJob, texture: egui::TextureId, scale: f32, screen: 
     (area.min.cmplt(area.max).all()).then_some(area)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stretch(
-    view: ViewQuery<(&ViewTarget, &Stretched)>,
+    view: ViewQuery<(&ViewTarget, &Stretched, &ExtractedCamera)>,
     pipeline: Res<StretchPipeline>,
     cache: Res<PipelineCache>,
     images: Res<RenderAssets<GpuImage>>,
+    temporal: Res<crate::temporal::Temporal>,
     mut kept: Local<Option<(TextureViewId, BindGroup)>>,
     mut ctx: RenderContext,
 ) {
-    let (target, stretched) = view.into_inner();
+    let (target, stretched, camera) = view.into_inner();
+    if let Some(ready) = &temporal.ready
+        && camera.physical_target_size == Some(ready.screen)
+        && let Some(render_pipeline) = cache.get_render_pipeline(ready.pipeline)
+    {
+        let past = RenderPassColorAttachment {
+            view: &ready.into,
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations { load: LoadOp::Clear(Default::default()), store: StoreOp::Store },
+        };
+        let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+            label: Some("temporal"),
+            color_attachments: &[Some(target.get_unsampled_color_attachment()), Some(past)],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let (at, size) = (stretched.area.min, stretched.area.size());
+        pass.set_scissor_rect(at.x, at.y, size.x, size.y);
+        pass.set_pipeline(render_pipeline);
+        pass.set_bind_group(0, &ready.bind_group, &[]);
+        pass.draw(0..3, 0..1);
+        temporal.drawn.store(ready.frame, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
     let Some(render_pipeline) = cache.get_render_pipeline(stretched.pipeline) else { return };
     let Some(image) = images.get(stretched.picture) else { return };
     if kept.as_ref().is_none_or(|(id, _)| *id != image.texture_view.id()) {

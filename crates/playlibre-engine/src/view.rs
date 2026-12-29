@@ -2820,6 +2820,10 @@ impl GraphicsQuality {
         self.upscaled && !WEBGL
     }
 
+    pub fn temporal(&self) -> bool {
+        self.phone && self.upscaled && !self.low_end && !self.msaa() && !WEB
+    }
+
     /// Whether creases and corners are shaded (SSAO), which needs MSAA off.
     pub fn ambient_occlusion(&self) -> bool {
         cfg!(not(target_arch = "wasm32")) && !self.phone && self.look() >= 9
@@ -3076,14 +3080,16 @@ fn auto_quality(
         });
     let msaa = if quality.msaa() && !oit { Msaa::Sample4 } else { Msaa::Off };
     let smaa = quality.smaa() || (oit && quality.msaa());
+    let temporal = quality.temporal();
     let finish = crate::finish::Finish {
-        smooth: quality.smoothing() && !quality.msaa() && !smaa,
+        smooth: quality.smoothing() && !quality.msaa() && !smaa && !temporal,
         sharpness: match quality.sharpen() {
+            _ if temporal => 0,
             false if quality.msaa() || !quality.smoothing() || WEBGL => 0,
             false => 25,
             true => 40,
         },
-        denoise: quality.sharpen(),
+        denoise: quality.sharpen() && !temporal,
     };
     for (id, mut projection, mut samples, mut camera) in &mut cameras {
         let mut entity = if rehearse {
@@ -3114,15 +3120,22 @@ fn auto_quality(
         if !quality.ambient_occlusion() {
             entity.remove::<bevy::core_pipeline::prepass::DepthPrepass>();
         }
-        if oit {
+        let read = bevy::render::render_resource::TextureUsages::TEXTURE_BINDING.bits();
+        if (oit || temporal) && camera.depth_texture_usages.0 & read == 0 {
             let mut lens = camera.clone();
-            lens.depth_texture_usages.0 |=
-                bevy::render::render_resource::TextureUsages::TEXTURE_BINDING.bits();
+            lens.depth_texture_usages.0 |= read;
             if rehearse {
                 entity.insert(lens);
             } else {
                 *camera = lens;
             }
+        }
+        if temporal {
+            entity.insert(bevy::render::camera::TemporalJitter::default());
+        } else {
+            entity.remove::<bevy::render::camera::TemporalJitter>();
+        }
+        if oit {
             entity.insert(bevy::core_pipeline::oit::OrderIndependentTransparencySettings {
                 fragments_per_pixel_average: 3.0,
                 ..default()
@@ -7381,6 +7394,19 @@ mod tests {
         let mut low = GraphicsQuality::new(false, 2);
         low.set_upscaled(true);
         assert!(low.sharpen());
+    }
+
+    #[test]
+    fn phones_build_the_view_up_over_frames() {
+        let mut phone = GraphicsQuality::new(false, 5).phone();
+        assert!(!phone.temporal());
+        phone.set_upscaled(true);
+        assert!(phone.temporal());
+        phone.low_end();
+        assert!(!phone.temporal());
+        let mut computer = GraphicsQuality::new(false, 2);
+        computer.set_upscaled(true);
+        assert!(!computer.temporal());
     }
 
     #[test]
