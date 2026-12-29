@@ -227,6 +227,11 @@ impl Plugin for ViewPlugin {
     }
 }
 
+/// Not for cameras with transmission or an atmosphere.
+#[derive(Component, Clone, Copy, Default, ExtractComponent)]
+#[extract_app(RenderApp)]
+pub struct OneMainPass;
+
 /// Component for configuring the number of samples for [Multi-Sample Anti-Aliasing](https://en.wikipedia.org/wiki/Multisample_anti-aliasing)
 /// for a [`Camera`].
 ///
@@ -1470,14 +1475,22 @@ pub fn prepare_view_targets(
         &CameraMainTextureUsages,
         &Msaa,
         Option<&ResolvedCompositingSpace>,
+        Has<OneMainPass>,
     )>,
     view_target_attachments: Res<ViewTargetAttachments>,
     mut main_texture_atomics: Local<HashMap<MainTextureKey, Weak<AtomicUsize>>>,
 ) {
     main_texture_atomics.retain(|_, weak| weak.strong_count() > 0);
 
+    let mut sharing = <HashMap<_, usize>>::default();
+    for (_, camera, view, texture_usage, msaa, ..) in cameras.iter() {
+        *sharing
+            .entry(main_texture_key(camera, view, texture_usage, *msaa))
+            .or_default() += 1;
+    }
+
     let mut textures = <HashMap<_, _>>::default();
-    for (entity, camera, view, texture_usage, msaa, resolved_space) in cameras.iter() {
+    for (entity, camera, view, texture_usage, msaa, resolved_space, one_pass) in cameras.iter() {
         let Some(target_size) = camera.physical_target_size else {
             // If we don't have a target size, we can't create the main texture and have to bail
             commands.entity(entity).try_remove::<ViewTarget>();
@@ -1515,6 +1528,11 @@ pub fn prepare_view_targets(
             });
 
         let key = main_texture_key(camera, view, texture_usage, *msaa);
+        let transient = cfg!(not(target_arch = "wasm32"))
+            && one_pass
+            && clear_color.is_some()
+            && camera.sorted_camera_index_for_target == 0
+            && sharing.get(&key) == Some(&1);
         let (a, b, sampled, main_texture) = textures.entry(key.clone()).or_insert_with(|| {
             let descriptor = TextureDescriptor {
                 label: None,
@@ -1554,8 +1572,12 @@ pub fn prepare_view_targets(
                         sample_count: msaa.samples(),
                         dimension: TextureDimension::D2,
                         format: main_texture_format,
-                        usage: TextureUsages::RENDER_ATTACHMENT,
-                        view_formats: descriptor.view_formats,
+                        usage: if transient {
+                            TextureUsages::RENDER_ATTACHMENT | TextureUsages::TRANSIENT_ATTACHMENT
+                        } else {
+                            TextureUsages::RENDER_ATTACHMENT
+                        },
+                        view_formats: if transient { &[] } else { descriptor.view_formats },
                     },
                 );
                 Some(sampled)

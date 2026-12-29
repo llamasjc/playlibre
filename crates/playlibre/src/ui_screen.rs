@@ -11,11 +11,11 @@ use bevy::render::render_resource::binding_types::{sampler, texture_2d};
 use bevy::render::render_resource::{
     BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId,
     ColorTargetState, ColorWrites, FragmentState, LoadOp, Operations, PipelineCache,
-    RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, SamplerBindingType,
-    ShaderStages, SpecializedRenderPipeline, SpecializedRenderPipelines, StoreOp, TextureFormat,
-    TextureSampleType, TextureViewId,
+    RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor,
+    SamplerBindingType, ShaderStages, SpecializedRenderPipeline, SpecializedRenderPipelines, StoreOp,
+    TextureFormat, TextureSampleType, TextureViewId,
 };
-use bevy::render::renderer::{RenderContext, ViewQuery};
+use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
 use bevy::render::sync_world::MainEntity;
 use bevy::render::texture::GpuImage;
 use bevy::render::view::ViewTarget;
@@ -24,7 +24,8 @@ use bevy::shader::Shader;
 use bevy_egui::input::EguiContextImeState;
 use bevy_egui::render::systems::{EguiPipelines, prepare_egui_render_target_data_system};
 use bevy_egui::render::{
-    EguiCameraView, EguiPipeline, EguiPipelineKey, EguiViewTarget, egui_pass, extract_egui_camera_view_system,
+    EguiCameraView, EguiPipeline, EguiPipelineKey, EguiViewTarget, Underlay, egui_pass,
+    extract_egui_camera_view_system,
 };
 use bevy_egui::{
     EguiContext, EguiFullOutput, EguiInput, EguiOutput, EguiPaintJob, EguiPixelsPerPoint, EguiPrimitive,
@@ -68,6 +69,10 @@ pub fn build(app: &mut App) {
                 .in_set(RenderSystems::Prepare)
                 .before(prepare_egui_render_target_data_system)
                 .ambiguous_with_all(),
+        )
+        .add_systems(
+            Render,
+            underlay.in_set(RenderSystems::PrepareBindGroups).after(lift).after(crate::temporal::prepare),
         );
 }
 
@@ -177,7 +182,7 @@ fn lift(
 ) {
     let picture = picture.and_then(|p| p.0).filter(|&id| images.get(id).is_some());
     for (entity, ui, target, camera) in &views {
-        commands.entity(entity).remove::<Stretched>();
+        commands.entity(entity).remove::<(Stretched, Underlay)>();
         let Some(picture) = picture else { continue };
         let Some(texture) = textures.image_id(picture) else { continue };
         let Some(screen) = camera.physical_target_size else { continue };
@@ -218,57 +223,65 @@ fn whole_view(job: &EguiPaintJob, texture: egui::TextureId, scale: f32, screen: 
     (area.min.cmplt(area.max).all()).then_some(area)
 }
 
+fn temporal_ready<'a>(
+    temporal: &'a crate::temporal::Temporal,
+    camera: &ExtractedCamera,
+    cache: &'a PipelineCache,
+) -> Option<(&'a crate::temporal::Ready, &'a RenderPipeline)> {
+    let ready = temporal.ready.as_ref().filter(|r| camera.physical_target_size == Some(r.screen))?;
+    Some((ready, cache.get_render_pipeline(ready.pipeline)?))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn stretch(
-    view: ViewQuery<(&ViewTarget, &Stretched, &ExtractedCamera)>,
+fn underlay(
+    mut commands: Commands,
     pipeline: Res<StretchPipeline>,
     cache: Res<PipelineCache>,
     images: Res<RenderAssets<GpuImage>>,
     temporal: Res<crate::temporal::Temporal>,
+    device: Res<RenderDevice>,
+    views: Query<(Entity, &Stretched, &ExtractedCamera)>,
     mut kept: Local<Option<(TextureViewId, BindGroup)>>,
+) {
+    for (entity, stretched, camera) in &views {
+        if temporal_ready(&temporal, camera, &cache).is_some() {
+            continue;
+        }
+        let Some(image) = images.get(stretched.picture) else { continue };
+        if kept.as_ref().is_none_or(|(id, _)| *id != image.texture_view.id()) {
+            let group = device.create_bind_group(
+                Some("stretch"),
+                &cache.get_bind_group_layout(&pipeline.layout),
+                &BindGroupEntries::sequential((&image.texture_view, &image.sampler)),
+            );
+            *kept = Some((image.texture_view.id(), group));
+        }
+        let Some((_, bind_group)) = &*kept else { continue };
+        commands.entity(entity).insert(Underlay {
+            pipeline: stretched.pipeline,
+            bind_group: bind_group.clone(),
+            area: stretched.area,
+        });
+    }
+}
+
+fn stretch(
+    view: ViewQuery<(&ViewTarget, &Stretched, &ExtractedCamera)>,
+    cache: Res<PipelineCache>,
+    temporal: Res<crate::temporal::Temporal>,
     mut ctx: RenderContext,
 ) {
     let (target, stretched, camera) = view.into_inner();
-    if let Some(ready) = &temporal.ready
-        && camera.physical_target_size == Some(ready.screen)
-        && let Some(render_pipeline) = cache.get_render_pipeline(ready.pipeline)
-    {
-        let past = RenderPassColorAttachment {
-            view: &ready.into,
-            depth_slice: None,
-            resolve_target: None,
-            ops: Operations { load: LoadOp::Clear(Default::default()), store: StoreOp::Store },
-        };
-        let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
-            label: Some("temporal"),
-            color_attachments: &[Some(target.get_unsampled_color_attachment()), Some(past)],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        let (at, size) = (stretched.area.min, stretched.area.size());
-        pass.set_scissor_rect(at.x, at.y, size.x, size.y);
-        pass.set_pipeline(render_pipeline);
-        pass.set_bind_group(0, &ready.bind_group, &[]);
-        pass.draw(0..3, 0..1);
-        temporal.drawn.store(ready.frame, std::sync::atomic::Ordering::Relaxed);
-        return;
-    }
-    let Some(render_pipeline) = cache.get_render_pipeline(stretched.pipeline) else { return };
-    let Some(image) = images.get(stretched.picture) else { return };
-    if kept.as_ref().is_none_or(|(id, _)| *id != image.texture_view.id()) {
-        let group = ctx.render_device().create_bind_group(
-            Some("stretch"),
-            &cache.get_bind_group_layout(&pipeline.layout),
-            &BindGroupEntries::sequential((&image.texture_view, &image.sampler)),
-        );
-        *kept = Some((image.texture_view.id(), group));
-    }
-    let Some((_, bind_group)) = &*kept else { return };
+    let Some((ready, render_pipeline)) = temporal_ready(&temporal, camera, &cache) else { return };
+    let past = RenderPassColorAttachment {
+        view: &ready.into,
+        depth_slice: None,
+        resolve_target: None,
+        ops: Operations { load: LoadOp::Clear(Default::default()), store: StoreOp::Store },
+    };
     let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
-        label: Some("stretch"),
-        color_attachments: &[Some(target.get_unsampled_color_attachment())],
+        label: Some("temporal"),
+        color_attachments: &[Some(target.get_unsampled_color_attachment()), Some(past)],
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,
@@ -277,8 +290,9 @@ fn stretch(
     let (at, size) = (stretched.area.min, stretched.area.size());
     pass.set_scissor_rect(at.x, at.y, size.x, size.y);
     pass.set_pipeline(render_pipeline);
-    pass.set_bind_group(0, bind_group, &[]);
+    pass.set_bind_group(0, &ready.bind_group, &[]);
     pass.draw(0..3, 0..1);
+    temporal.drawn.store(ready.frame, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]

@@ -85,6 +85,7 @@ use crate::{
         AlphaMask3dDeferred, Opaque3dDeferred, DEFERRED_LIGHTING_PASS_ID_FORMAT,
         DEFERRED_PREPASS_FORMAT,
     },
+    oit::OrderIndependentTransparencySettings,
     prepass::{
         AlphaMask3dPrepass, DeferredPrepass, DeferredPrepassDoubleBuffer, DepthPrepass,
         DepthPrepassDoubleBuffer, MotionVectorPrepass, NormalPrepass, Opaque3dPrepass,
@@ -97,10 +98,7 @@ use crate::{
     Core3dSystems,
 };
 
-/// Not for cameras with transmission or an atmosphere.
-#[derive(Component, Clone, Copy, Default, ExtractComponent)]
-#[extract_app(RenderApp)]
-pub struct OneMainPass;
+pub use bevy_render::view::OneMainPass;
 
 #[derive(Component, Clone, Copy, Default)]
 pub struct KeepDepth;
@@ -693,10 +691,20 @@ pub fn prepare_core_3d_depth_textures(
         Option<&DepthPrepass>,
         &Camera3d,
         &Msaa,
+        (
+            Has<OneMainPass>,
+            Has<KeepDepth>,
+            Has<OrderIndependentTransparencySettings>,
+            Has<NormalPrepass>,
+            Has<MotionVectorPrepass>,
+            Has<DeferredPrepass>,
+        ),
     )>,
 ) {
-    let mut render_target_usage = <HashMap<_, _>>::default();
-    for (_, camera, depth_prepass, camera_3d, msaa) in &views_3d {
+    let mut render_target_usage = <HashMap<_, (TextureUsages, bool)>>::default();
+    for (_, camera, depth_prepass, camera_3d, msaa, (one_pass, keep, oit, normal, motion, deferred)) in
+        &views_3d
+    {
         // Default usage required to write to the depth texture
         let mut usage: TextureUsages = camera_3d.depth_texture_usages.into();
         if depth_prepass.is_some() {
@@ -707,14 +715,26 @@ pub fn prepare_core_3d_depth_textures(
                 usage |= TextureUsages::TEXTURE_BINDING;
             }
         }
+        let transient = cfg!(not(target_arch = "wasm32"))
+            && usage == TextureUsages::RENDER_ATTACHMENT
+            && one_pass
+            && !keep
+            && !oit
+            && !normal
+            && !motion
+            && !deferred
+            && matches!(camera_3d.depth_load_op, Camera3dDepthLoadOp::Clear(_));
         render_target_usage
             .entry(camera.target.clone())
-            .and_modify(|u| *u |= usage)
-            .or_insert_with(|| usage);
+            .and_modify(|(u, t)| {
+                *u |= usage;
+                *t = false;
+            })
+            .or_insert((usage, transient));
     }
 
     let mut textures = <HashMap<_, _>>::default();
-    for (entity, camera, _, camera_3d, msaa) in &views_3d {
+    for (entity, camera, _, camera_3d, msaa, _) in &views_3d {
         let Some(physical_target_size) = camera.physical_target_size else {
             continue;
         };
@@ -722,9 +742,12 @@ pub fn prepare_core_3d_depth_textures(
         let cached_texture = textures
             .entry((camera.target.clone(), msaa))
             .or_insert_with(|| {
-                let usage = *render_target_usage
+                let (mut usage, transient) = *render_target_usage
                     .get(&camera.target.clone())
                     .expect("The depth texture usage should already exist for this target");
+                if transient {
+                    usage |= TextureUsages::TRANSIENT_ATTACHMENT;
+                }
 
                 let descriptor = TextureDescriptor {
                     label: Some("view_depth_texture"),

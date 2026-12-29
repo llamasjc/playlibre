@@ -4,13 +4,16 @@ use crate::render::{
 };
 use bevy_camera::Viewport;
 use bevy_ecs::{
+    component::Component,
     prelude::Query,
     world::{Mut, World},
 };
 use bevy_math::{URect, UVec2};
 use bevy_render::{
     camera::ExtractedCamera,
-    render_resource::{IndexFormat, PipelineCache, RenderPassDescriptor},
+    render_resource::{
+        BindGroup, CachedRenderPipelineId, IndexFormat, PipelineCache, RenderPassDescriptor,
+    },
     renderer::{RenderContext, ViewQuery},
     sync_world::RenderEntity,
     view::{ExtractedView, ViewTarget},
@@ -41,15 +44,23 @@ pub fn prepare_egui_pass(world: &mut World) {
     });
 }
 
+#[allow(missing_docs)]
+#[derive(Component)]
+pub struct Underlay {
+    pub pipeline: CachedRenderPipelineId,
+    pub bind_group: BindGroup,
+    pub area: URect,
+}
+
 /// Egui render pass
 pub fn egui_pass(
     world: &World,
-    view: ViewQuery<&EguiCameraView>,
+    view: ViewQuery<(&EguiCameraView, Option<&Underlay>)>,
     ui_view_query: Query<(&ExtractedView, &EguiViewTarget)>,
     ui_view_target_query: Query<(&ViewTarget, &ExtractedCamera)>,
     mut ctx: RenderContext,
 ) {
-    let ui_camera_view = view.into_inner();
+    let (ui_camera_view, underlay) = view.into_inner();
     let ui_view_entity = ui_camera_view.0;
 
     let Ok((extracted_view, egui_view_target)) = ui_view_query.get(ui_view_entity) else {
@@ -64,14 +75,6 @@ pub fn egui_pass(
     let egui_pipelines = &egui_pipelines.0;
     let pipeline_cache = world.resource::<PipelineCache>();
     let render_data = world.resource::<EguiRenderData>();
-
-    let Some(data) = render_data
-        .0
-        .get(&extracted_view.retained_view_entity.main_entity)
-    else {
-        bevy_log::warn!("Failed to retrieve render data for egui node rendering!");
-        return;
-    };
 
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("egui_pass"),
@@ -95,6 +98,24 @@ pub fn egui_pass(
         physical_size: camera.physical_target_size.unwrap(),
         ..Default::default()
     });
+
+    if let Some(underlay) = underlay
+        && let Some(pipeline) = pipeline_cache.get_render_pipeline(underlay.pipeline)
+    {
+        let size = underlay.area.size();
+        render_pass.set_scissor_rect(underlay.area.min.x, underlay.area.min.y, size.x, size.y);
+        render_pass.set_render_pipeline(pipeline);
+        render_pass.set_bind_group(0, &underlay.bind_group, &[]);
+        render_pass.draw(0..3, 0..1);
+    }
+
+    let Some(data) = render_data
+        .0
+        .get(&extracted_view.retained_view_entity.main_entity)
+    else {
+        bevy_log::warn!("Failed to retrieve render data for egui node rendering!");
+        return;
+    };
 
     let mut requires_reset = true;
     let mut last_scissor_rect = None;

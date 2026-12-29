@@ -8,10 +8,10 @@ use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, uniform_buffer};
 use bevy::render::render_resource::{
     BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId,
-    ColorTargetState, ColorWrites, FilterMode, FragmentState, Operations, PipelineCache,
+    ColorTargetState, ColorWrites, FilterMode, FragmentState, LoadOp, Operations, PipelineCache,
     RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler, SamplerBindingType,
     SamplerDescriptor, ShaderStages, ShaderType, SpecializedRenderPipeline, SpecializedRenderPipelines,
-    TextureFormat, TextureSampleType,
+    StoreOp, TextureFormat, TextureSampleType,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
 use bevy::render::uniform::{ComponentUniforms, DynamicUniformIndex, UniformComponentPlugin};
@@ -221,7 +221,7 @@ fn rays(
             view: post.destination,
             depth_slice: None,
             resolve_target: None,
-            ops: Operations::default(),
+            ops: Operations { load: LoadOp::Clear(default()), store: StoreOp::Store },
         })],
         depth_stencil_attachment: None,
         timestamp_writes: None,

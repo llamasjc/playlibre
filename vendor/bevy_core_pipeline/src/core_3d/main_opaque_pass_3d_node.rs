@@ -76,10 +76,9 @@ pub fn main_opaque_pass_3d(
         color.ops.store = StoreOp::Discard;
     }
     let color_attachments = [Some(color)];
-    let depth_used_later = !together
-        || keep_depth
-        || prepass
-        || depth.texture().usage() != TextureUsages::RENDER_ATTACHMENT;
+    let usage = depth.texture().usage() - TextureUsages::TRANSIENT_ATTACHMENT;
+    let depth_used_later =
+        !together || keep_depth || prepass || usage != TextureUsages::RENDER_ATTACHMENT;
     let depth_stencil_attachment = Some(depth.get_attachment(if depth_used_later {
         StoreOp::Store
     } else {

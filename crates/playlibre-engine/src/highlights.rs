@@ -8,7 +8,9 @@ use bevy::camera::Viewport;
 use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::VisibilityClass;
 use bevy::core_pipeline::FullscreenShader;
-use bevy::core_pipeline::core_3d::{CORE_3D_DEPTH_FORMAT, KeepDepth, main_transparent_pass_3d};
+use bevy::core_pipeline::core_3d::{
+    CORE_3D_DEPTH_FORMAT, KeepDepth, main_transparent_pass_3d, prepare_core_3d_depth_textures,
+};
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::core_pipeline::tonemapping::{TonemappingToOutput, tonemapping};
 use bevy::ecs::entity::EntityHashSet;
@@ -150,7 +152,8 @@ pub(crate) fn build(app: &mut App) {
         )
         .add_systems(
             Render,
-            (prepare_masks, prepare_pieces.after(prepare_masks)).in_set(RenderSystems::PrepareResources),
+            (prepare_masks.before(prepare_core_3d_depth_textures), prepare_pieces.after(prepare_masks))
+                .in_set(RenderSystems::PrepareResources),
         )
         .add_systems(Core3d, draw_mask.after(main_transparent_pass_3d).in_set(Core3dSystems::MainPass))
         .add_systems(Core3d, paint.after(tonemapping).in_set(Painted).in_set(Core3dSystems::PostProcess));
@@ -862,7 +865,15 @@ fn prepare_masks(
         let mut texture = |label: &'static str, samples: u32| {
             // WebGL 2 can't make one with samples that shaders could read;
             // only the resolved one is read anyway.
-            let read = if samples > 1 { TextureUsages::empty() } else { TextureUsages::TEXTURE_BINDING };
+            let read = if samples > 1 {
+                if cfg!(target_arch = "wasm32") {
+                    TextureUsages::empty()
+                } else {
+                    TextureUsages::TRANSIENT_ATTACHMENT
+                }
+            } else {
+                TextureUsages::TEXTURE_BINDING
+            };
             textures.get(
                 &device,
                 TextureDescriptor {
@@ -980,9 +991,14 @@ fn draw_mask(
     if area.0.is_none() {
         return;
     }
-    let (target, resolve_target) = match &mask.samples {
-        Some(samples) => (&samples.default_view, Some(&*mask.resolved.default_view)),
-        None => (&mask.resolved.default_view, None),
+    let (target, resolve_target, store) = match &mask.samples {
+        Some(samples) => (&samples.default_view, Some(&*mask.resolved.default_view), StoreOp::Discard),
+        None => (&mask.resolved.default_view, None, StoreOp::Store),
+    };
+    let depth_store = if depth.texture().usage() == TextureUsages::RENDER_ATTACHMENT {
+        StoreOp::Discard
+    } else {
+        StoreOp::Store
     };
     let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("highlight mask"),
@@ -990,9 +1006,9 @@ fn draw_mask(
             view: target,
             depth_slice: None,
             resolve_target,
-            ops: Operations { load: LoadOp::Clear(default()), store: StoreOp::Store },
+            ops: Operations { load: LoadOp::Clear(default()), store },
         })],
-        depth_stencil_attachment: Some(depth.get_attachment(StoreOp::Store)),
+        depth_stencil_attachment: Some(depth.get_attachment(depth_store)),
         timestamp_writes: None,
         occlusion_query_set: None,
         multiview_mask: None,

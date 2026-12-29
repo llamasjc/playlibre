@@ -152,7 +152,7 @@ fn jitter(frame: Res<FrameCount>, mut views: Query<&mut TemporalJitter>) {
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn prepare(
+pub(crate) fn prepare(
     mut temporal: ResMut<Temporal>,
     frame: Res<FrameCount>,
     picture: Option<Res<WorldPicture>>,
