@@ -683,6 +683,9 @@ fn open(args: Vec<String>) {
     // the models, so opening it again is quick.
     playlibre_rbx::set_union_cache(Some(mesh_import::meshes_dir().join("union-shapes")));
     playlibre_script::set_script_cache(Some(server::data_dir().join("scripts")));
+    if MOBILE {
+        playlibre_engine::pictures::set_packed_dir(server::data_dir().join("pictures"));
+    }
     let mut editor = Editor {
         platform: browse::Platform::start(),
         crash: report::take_crash(),

@@ -959,12 +959,86 @@ fn view_picture_now(
     side: u32,
     pack: bool,
 ) -> Option<(Image, u32, bool)> {
+    let kept = if pack { packed_name(bytes, side) } else { None };
+    if let Some(name) = &kept
+        && let Some(done) = read_packed(name).and_then(|out| picture_done(out, sampler.clone()))
+    {
+        return Some(done);
+    }
     let image = decode(bytes, ImageSampler::Default)?;
     let (width, height) = (image.width(), image.height());
     let pixels = image.data?;
     let solid = pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
     let image = view_pixels(pixels, width, height, sampler, false, pack, side.max(1))?;
-    Some((image, full_side(width, height), solid))
+    let full = full_side(width, height);
+    if let Some(name) = kept {
+        keep_packed(&name, &picture_bytes(&image, full, solid));
+    }
+    Some((image, full, solid))
+}
+
+#[cfg(feature = "view")]
+static PACKED: Mutex<Option<(PathBuf, [u8; 32])>> = Mutex::new(None);
+
+#[cfg(feature = "view")]
+const PACKED_MOST: u64 = 256 << 20;
+
+#[cfg(feature = "view")]
+pub fn set_packed_dir(dir: PathBuf) {
+    if IN_MEMORY {
+        return;
+    }
+    let Some(key) = cache_key(&dir) else { return };
+    *PACKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((dir.clone(), key));
+    let _ = std::thread::Builder::new().name("pictures".into()).spawn(move || trim_packed(&dir, PACKED_MOST));
+}
+
+#[cfg(feature = "view")]
+fn packed_name(bytes: &[u8], side: u32) -> Option<String> {
+    use blake2::{Blake2s256, Digest};
+    PACKED.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?;
+    let hash = Blake2s256::digest(bytes);
+    let hex: String = hash[..16].iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!("{hex}-{}-1", side.max(1)))
+}
+
+#[cfg(feature = "view")]
+fn read_packed(name: &str) -> Option<Vec<u8>> {
+    let (dir, key) = PACKED.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    let path = dir.join(format!("{name}.{SEALED}"));
+    let bytes = open(&key, name, &read_file(&path)?)?;
+    let _ = std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    Some(bytes)
+}
+
+#[cfg(feature = "view")]
+fn keep_packed(name: &str, bytes: &[u8]) {
+    let Some((dir, key)) = PACKED.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+    keep_sealed(&dir, Some(&key), name, bytes);
+}
+
+#[cfg(feature = "view")]
+fn trim_packed(dir: &Path, most: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<_> = entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == SEALED))
+        .filter_map(|e| {
+            let meta = e.metadata().ok()?;
+            Some((meta.modified().ok()?, meta.len(), e.path()))
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut total = 0;
+    for (_, len, path) in files {
+        total += len;
+        if total > most {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(feature = "view")]
@@ -974,9 +1048,14 @@ pub(crate) fn picture_work(job: &[u8]) -> Vec<u8> {
     let Some((image, full, solid)) = view_picture_now(bytes, ImageSampler::Default, side, pack != 0) else {
         return vec![0];
     };
+    picture_bytes(&image, full, solid)
+}
+
+#[cfg(feature = "view")]
+fn picture_bytes(image: &Image, full: u32, solid: bool) -> Vec<u8> {
     let format = FORMATS.iter().position(|f| *f == image.texture_descriptor.format).unwrap_or(0);
     let (width, height, levels) = (image.width(), image.height(), image.texture_descriptor.mip_level_count);
-    let mut w = crate::offload::Writer(image.data.unwrap_or_default());
+    let mut w = crate::offload::Writer(image.data.clone().unwrap_or_default());
     w.0.reserve_exact(PICTURE_TAIL);
     w.u8(format as u8);
     w.u32(width);
@@ -991,7 +1070,7 @@ pub(crate) fn picture_work(job: &[u8]) -> Vec<u8> {
 #[cfg(feature = "view")]
 const PICTURE_TAIL: usize = 19;
 
-#[cfg(all(feature = "view", any(test, target_arch = "wasm32")))]
+#[cfg(feature = "view")]
 fn picture_done(mut out: Vec<u8>, sampler: ImageSampler) -> Option<(Image, u32, bool)> {
     let at = out.len().checked_sub(PICTURE_TAIL)?;
     let mut r = crate::offload::Reader(&out[at..]);
@@ -1277,6 +1356,30 @@ mod tests {
         assert_eq!(image.texture_descriptor.mip_level_count, here.texture_descriptor.mip_level_count);
         assert_eq!(image.data, here.data);
         assert!(picture_done(vec![0], ImageSampler::linear()).is_none());
+    }
+
+    #[test]
+    fn packed_pictures_are_kept_for_next_time() {
+        let dir = std::env::temp_dir().join(format!("packed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        set_packed_dir(dir.clone());
+        let bytes = bytes_for(&format!("{BUILT_IN}baize")).unwrap();
+        let (first, full, solid) = view_picture_now(&bytes, ImageSampler::linear(), 256, true).unwrap();
+        let kept = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == SEALED))
+            .count();
+        assert_eq!(kept, 1);
+        let (again, again_full, again_solid) =
+            view_picture_now(&bytes, ImageSampler::linear(), 256, true).unwrap();
+        assert_eq!((full, solid), (again_full, again_solid));
+        assert_eq!(first.texture_descriptor, again.texture_descriptor);
+        assert_eq!(first.data, again.data);
+        trim_packed(&dir, 0);
+        assert!(read_packed(&packed_name(&bytes, 256).unwrap()).is_none());
+        *PACKED.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
