@@ -133,6 +133,7 @@ pub(crate) struct HostLanes {
     index: Cell<usize>,
     /// The main VM's: the lanes.
     pool: RefCell<Vec<Slot>>,
+    spare: RefCell<Vec<Lua>>,
     /// The main VM's: which lane (from 1) each Actor's scripts run in.
     actor_lane: RefCell<foldhash::HashMap<InstanceId, usize>>,
     /// The main VM's: whether each lane is for Actors that are copies of
@@ -171,6 +172,7 @@ impl HostLanes {
         HostLanes {
             index: Cell::new(0),
             pool: RefCell::default(),
+            spare: RefCell::default(),
             actor_lane: RefCell::default(),
             twins: RefCell::default(),
             parallel: RefCell::default(),
@@ -192,6 +194,7 @@ impl HostLanes {
         HostLanes {
             index: Cell::new(usize::MAX),
             pool: RefCell::default(),
+            spare: RefCell::default(),
             actor_lane: RefCell::default(),
             twins: RefCell::default(),
             parallel: RefCell::default(),
@@ -503,7 +506,11 @@ fn lane_for(main: &Lua, actor: InstanceId) -> mlua::Result<Lua> {
         lanes.twins.borrow().iter().enumerate().filter(|t| *t.1 == twin).map(|t| t.0 + 1).collect();
     let n = if same.len() < most {
         lanes.twins.borrow_mut().push(twin);
-        let lua = crate::new_vm(crate::bindings::Shares::of(host(main)))?;
+        let spare = lanes.spare.borrow_mut().pop();
+        let lua = match spare {
+            Some(lua) => lua,
+            None => crate::new_vm(crate::bindings::Shares::of(host(main)))?,
+        };
         let lane = host(&lua);
         lane.lanes.index.set(count + 1);
         lane.clock.set(host(main).clock.get());
@@ -521,6 +528,23 @@ fn lane_for(main: &Lua, actor: InstanceId) -> mlua::Result<Lua> {
     };
     lanes.actor_lane.borrow_mut().insert(actor, n);
     Ok(lane_at(main, n))
+}
+
+/// Makes a lane for an Actor whose scripts haven't started yet, so they
+/// don't wait for one, while there are fewer than `actors` would use.
+pub(crate) fn make_spare(main: &Lua, actors: usize) -> mlua::Result<bool> {
+    let host = host(main);
+    if host.lanes.is_lane() {
+        return Ok(false);
+    }
+    let most = if cfg!(target_arch = "wasm32") { 1 } else { crate::cores::fast_count().clamp(1, MOST_LANES) };
+    let have = host.lanes.pool.borrow().len() + host.lanes.spare.borrow().len();
+    if have >= actors.min(most) {
+        return Ok(false);
+    }
+    let lua = crate::new_vm(crate::bindings::Shares::of(host))?;
+    host.lanes.spare.borrow_mut().push(lua);
+    Ok(true)
 }
 
 /// Where a script starting in the main VM runs: in its Actor's lane, when

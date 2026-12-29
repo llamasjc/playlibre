@@ -1617,6 +1617,13 @@ impl ScriptRuntime {
         self.vms().iter().map(bindings::connection_count).sum()
     }
 
+    /// Makes one VM for Actors' scripts ahead of their start, while there
+    /// are fewer than the game's `actors` would use. False when none is
+    /// wanted.
+    pub fn make_lane_ahead(&self, actors: usize) -> bool {
+        lanes::make_spare(&self.lua, actors).unwrap_or(false)
+    }
+
     /// Says which side of a networked game this runtime is. Remote events
     /// fired toward the other side become [`NetMessage`]s.
     pub fn set_net_role(&self, role: NetRole) {

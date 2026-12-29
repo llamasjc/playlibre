@@ -183,6 +183,27 @@ const LOG_RECENT: usize = 500;
 const LOG_LINE: usize = 4_000;
 
 /// The services whose contents every computer sees.
+/// How many Actors a joining computer gets, up to 16.
+fn shared_actors(tree: &InstanceTree) -> usize {
+    let roots: Vec<InstanceId> =
+        SHARED.iter().chain(&[ClassKind::StarterPlayer]).filter_map(|c| tree.service(*c)).collect();
+    tree.descendants_of_class(tree.root(), ClassKind::Model)
+        .into_iter()
+        .filter(|m| tree.extra_text(*m, playlibre_instance::STAND_IN) == Some("Actor"))
+        .filter(|m| {
+            let mut at = *m;
+            while let Ok(Some(up)) = tree.parent(at) {
+                if roots.contains(&up) {
+                    return true;
+                }
+                at = up;
+            }
+            false
+        })
+        .take(16)
+        .count()
+}
+
 pub(crate) const SHARED: [ClassKind; 8] = [
     ClassKind::Workspace,
     ClassKind::Players,
@@ -1732,6 +1753,7 @@ pub(crate) struct Joined {
     /// Sounds the host's scripts played.
     played: Vec<InstanceId>,
     total: usize,
+    actors: usize,
     got: usize,
     wrong_version: bool,
     /// How the join is going, for the Output.
@@ -4662,6 +4684,7 @@ impl PlaySession {
             unlinked: Vec::new(),
             played: Vec::new(),
             total: 0,
+            actors: 0,
             got: 0,
             wrong_version: false,
             clock: JoinClock::new(began),
@@ -5924,9 +5947,8 @@ impl PlaySession {
                     .filter_map(|c| t.service(*c))
                     .map(|s| t.descendants(s).map_or(0, |d| d.len()))
                     .sum();
-                peer.send(
-                    json!({ "t": "welcome", "services": services, "total": total, "ka": true, "s": clock }),
-                );
+                let actors = shared_actors(&t);
+                peer.send(json!({ "t": "welcome", "services": services, "total": total, "actors": actors, "ka": true, "s": clock }));
                 drop(t);
                 if let Some(world) = worlds.pop() {
                     peer.send_world(world);
@@ -6021,7 +6043,7 @@ impl PlaySession {
                     .iter()
                     .filter_map(|c| Some((c.file_name().to_owned(), bits(t.service(*c)?))))
                     .collect();
-                peer.send(json!({ "t": "welcome", "services": services, "total": ops.len(), "ka": true, "s": self.runtime.server_time_now() }));
+                peer.send(json!({ "t": "welcome", "services": services, "total": ops.len(), "actors": shared_actors(&t), "ka": true, "s": self.runtime.server_time_now() }));
                 for line in world_lines(&ops) {
                     peer.queue.push_back(Out::Encoded(line));
                 }
@@ -6189,6 +6211,7 @@ impl PlaySession {
                         self.runtime.hear_server_clock(s, None);
                     }
                     joined.total = message.get("total").and_then(Json::as_u64).unwrap_or(0) as usize;
+                    joined.actors = message.get("actors").and_then(Json::as_u64).unwrap_or(0) as usize;
                     joined.got = 0;
                     if !joined.clock.welcomed {
                         if let Some(code) = joined.conn.safety_code().filter(|_| !joined.conn.is_local()) {
@@ -6351,6 +6374,14 @@ impl PlaySession {
             }
         }
         let waiting = joined.inbox.len();
+        if joined.actors > 0
+            && waiting == 0
+            && joined.me.is_none()
+            && !joined.conn.closed
+            && began.elapsed() < budget / 2
+        {
+            self.runtime.make_lane_ahead(joined.actors);
+        }
         if !joined.clock.done {
             let c = &mut joined.clock;
             c.receive += received;

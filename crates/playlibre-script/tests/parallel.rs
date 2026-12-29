@@ -555,3 +555,25 @@ fn long_event_handlers_spread_over_frames() {
     let heard = rt.tree().borrow().get_attribute(workspace, "Heard").unwrap();
     assert_eq!(heard, Some(PropertyValue::String(all.join(","))));
 }
+
+#[test]
+fn lanes_made_ahead_run_actors() {
+    let mut tree = InstanceTree::new();
+    for n in 0..2 {
+        add_actor(
+            &mut tree,
+            &format!("Early{n}"),
+            "task.desynchronize() task.synchronize() print(script.Parent.Name)",
+        );
+    }
+    let rt = ScriptRuntime::new_with_tree(tree).unwrap();
+    assert!(rt.make_lane_ahead(2));
+    let made = (0..8).take_while(|_| rt.make_lane_ahead(2)).count();
+    assert!(made <= 1, "{made}");
+    let errors = rt.run_tree_scripts();
+    assert!(errors.is_empty(), "{errors:?}");
+    play(&rt, 2);
+    assert_eq!(printed(&rt), ["Early0", "Early1"]);
+    assert!(!rt.make_lane_ahead(2));
+    assert!(!ScriptRuntime::new_with_tree(InstanceTree::new()).unwrap().make_lane_ahead(0));
+}
