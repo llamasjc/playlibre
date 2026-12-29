@@ -1981,6 +1981,7 @@ impl crate::Queue for super::Queue {
         // This is extremely important. If we don't flush, the above fences may never
         // be signaled, particularly in headless contexts. Headed contexts will
         // often flush every so often, but headless contexts may not.
+        #[cfg(not(webgl))]
         unsafe { gl.flush() };
 
         Ok(())
