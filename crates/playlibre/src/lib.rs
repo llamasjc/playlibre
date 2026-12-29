@@ -1061,6 +1061,11 @@ fn background_threads() -> bevy::app::TaskPoolPlugin {
     for pool in [&mut options.io, &mut options.async_compute] {
         pool.on_thread_spawn = Some(std::sync::Arc::new(playlibre_script::cores::stay_back));
     }
+    #[cfg(target_os = "android")]
+    {
+        options.compute.max_threads = playlibre_script::cores::fast_count().saturating_sub(1).max(1);
+        options.compute.on_thread_spawn = Some(std::sync::Arc::new(playlibre_script::cores::busy));
+    }
     bevy::app::TaskPoolPlugin { task_pool_options: options }
 }
 

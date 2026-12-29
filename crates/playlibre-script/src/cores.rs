@@ -113,11 +113,26 @@ pub fn stay_fast() {
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
 pub fn stay_fast() {}
 
+#[cfg(target_os = "android")]
+static BUSY: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+/// For threads that every frame waits for.
+pub fn busy() {
+    stay_fast();
+    #[cfg(target_os = "android")]
+    BUSY.lock().unwrap_or_else(|e| e.into_inner()).push(tid());
+}
+
+#[cfg(target_os = "android")]
+pub fn busy_tids() -> Vec<i32> {
+    BUSY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Lets the threads that draw and step the game go before this one.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(unsafe_code)]
 pub fn stay_back() {
-    // SAFETY: on Linux this only changes the calling thread.
+    // SAFETY: on Linux and Android this only changes the calling thread.
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 10);
     }
@@ -138,7 +153,7 @@ pub fn stay_back() {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
 pub fn stay_back() {}
 
 /// Lets waits end on the millisecond.

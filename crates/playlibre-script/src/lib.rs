@@ -86,8 +86,6 @@ pub fn animation_key(id: &str) -> String {
 }
 pub use compat::assembly_root;
 pub use mlua;
-#[cfg(target_os = "android")]
-pub use parallel::worker_tids;
 pub use playlibre_bus;
 
 /// What scripts sent to the game's other servers: published messages, and

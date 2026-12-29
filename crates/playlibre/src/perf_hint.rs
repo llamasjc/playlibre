@@ -102,7 +102,7 @@ fn report(mut hint: NonSendMut<Hint>, monitors: Query<&bevy::window::Monitor>) {
         if render != 0 && render != tids[0] {
             tids.push(render);
         }
-        tids.extend(playlibre_script::worker_tids());
+        tids.extend(playlibre_script::cores::busy_tids());
         if hint.session.is_none() || tids != hint.tids {
             // SAFETY: the session was made by this api and is closed once.
             unsafe {
