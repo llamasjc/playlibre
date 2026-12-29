@@ -1439,6 +1439,28 @@ impl Rigid {
     pub(crate) fn is_grounded(&self, id: InstanceId) -> bool {
         self.grounded.contains(&id)
     }
+
+    pub(crate) fn touching(&self, id: InstanceId) -> Option<(Vec<InstanceId>, bool)> {
+        let handle = self.parts.get(&id)?.body?;
+        let body = self.world.bodies.get(handle)?;
+        let (mut parts, mut terrain) = (Vec::new(), false);
+        for &c in body.colliders() {
+            for pair in self.world.narrow_phase.contact_pairs_with(c) {
+                let PairContacts::Rigid(contacts) = &pair.contacts else { continue };
+                if !contacts.manifolds.iter().any(|m| m.points.iter().any(|p| p.dist < 0.1)) {
+                    continue;
+                }
+                let other = if pair.collider1 == c { pair.collider2 } else { pair.collider1 };
+                let Some(other) = self.world.colliders.get(other) else { continue };
+                if other.user_data == u128::MAX {
+                    terrain = true;
+                } else {
+                    parts.push(InstanceId::from_bits(other.user_data as u64));
+                }
+            }
+        }
+        Some((parts, terrain))
+    }
 }
 
 /// Whether a terrain chunk is within reach (counted in chunks) of a centre.

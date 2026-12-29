@@ -778,6 +778,9 @@ pub struct Physics {
     /// Sleeping parts by cell, rebuilt only when a part falls asleep somewhere
     /// new (parts woken since are still listed, and skipped).
     sleep_grid: SleepGrid,
+    leans: HashMap<InstanceId, Vec<Lean>>,
+    gravity: Option<f32>,
+    rules_changed: bool,
     ticks: u64,
     /// The root of the character played here. It walks in every step, for
     /// the time that step covers, so it answers the keys at once instead of
@@ -791,6 +794,18 @@ pub struct Physics {
 }
 
 type Sleeper = (InstanceId, Vec3, Vec3);
+
+type Lean = (InstanceId, bool, u64);
+
+fn lean(tree: &InstanceTree, id: InstanceId) -> Option<Lean> {
+    use std::hash::{Hash, Hasher};
+    if !tree.exists(id) || tree.is_destroyed(id).unwrap_or(true) {
+        return None;
+    }
+    let mut group = std::collections::hash_map::DefaultHasher::new();
+    tree.get_str(id, Property::CollisionGroup).hash(&mut group);
+    Some((id, tree.get_bool(id, Property::CanCollide) != Some(false), group.finish()))
+}
 
 #[derive(Debug, Default)]
 struct SleepGrid {
@@ -929,16 +944,20 @@ pub(crate) struct Groups {
 
 impl Groups {
     /// Sets which pairs of group names pass through each other.
-    fn set(&mut self, pairs: impl IntoIterator<Item = (String, String)>) {
-        self.names.clear();
-        self.apart.clear();
+    fn set(&mut self, pairs: impl IntoIterator<Item = (String, String)>) -> bool {
+        let (mut names, mut apart) = (HashMap::new(), HashSet::new());
         for (a, b) in pairs {
-            let next = self.names.len() as u32;
-            let a = *self.names.entry(a).or_insert(next);
-            let next = self.names.len() as u32;
-            let b = *self.names.entry(b).or_insert(next);
-            self.apart.insert((a.min(b), a.max(b)));
+            let next = names.len() as u32;
+            let a = *names.entry(a).or_insert(next);
+            let next = names.len() as u32;
+            let b = *names.entry(b).or_insert(next);
+            apart.insert((a.min(b), a.max(b)));
         }
+        if names == self.names && apart == self.apart {
+            return false;
+        }
+        (self.names, self.apart) = (names, apart);
+        true
     }
 
     /// Whether `a` and `b` pass through each other for being in groups
@@ -1205,7 +1224,7 @@ impl Physics {
     /// Sets which collision groups pass through each other: pairs of group
     /// names (in any order).
     pub fn set_collision_rules(&mut self, apart: impl IntoIterator<Item = (String, String)>) {
-        self.groups.set(apart);
+        self.rules_changed |= self.groups.set(apart);
     }
 
     /// Keeps `id` where it is for the next step (something else moved it
@@ -1476,6 +1495,12 @@ impl Physics {
         self.velocity(id).length() < REST_SPEED && self.spins.get(&id).is_none_or(|v| v.length() < REST_SPEED)
     }
 
+    fn only_ticked(&self, tree: &InstanceTree, id: InstanceId) -> bool {
+        let Some(pos) = tree.get_vec3(id, Property::Position) else { return false };
+        self.blends.get(&id).is_some_and(|b| b.after.0 == pos)
+            || self.walked_to.is_some_and(|(own, at)| own == id && at == pos)
+    }
+
     /// Wakes `id`'s welded group (something pushed it).
     fn wake(&mut self, id: InstanceId) {
         let root = self.welded.get(&id).map_or(id, |(r, _)| *r);
@@ -1525,13 +1550,19 @@ impl Physics {
             .copied()
             .filter(|id| match self.rest.get(id) {
                 Some(r) => r.still >= SLEEP_STEPS || !self.settling(*id),
+                None if self.settling(*id) && self.only_ticked(tree, *id) => false,
                 None => {
                     tree.is_destroyed(*id).unwrap_or(true)
                         || tree.get_bool(*id, Property::CanCollide) != Some(false)
                 }
             })
             .collect();
-        let all = epoch != self.moved_read.0 || moved.len() > 16384;
+        let gravity = tree.get_number(tree.workspace(), Property::Gravity).map_or(GRAVITY, |g| g as f32);
+        let regravitied = self.gravity.replace(gravity).is_some_and(|g| g != gravity);
+        let all = epoch != self.moved_read.0
+            || moved.len() > 16384
+            || regravitied
+            || std::mem::take(&mut self.rules_changed);
         let mut woken = Vec::new();
         if !all && asleep {
             let bounds = |id: InstanceId, grow: f32| {
@@ -1649,10 +1680,27 @@ impl Physics {
                 r.orientation = orientation;
                 wake.push(*id);
             } else if turn == Some((id.to_bits() % u64::from(turns)) as u32) {
-                r.still = SLEEP_STEPS - PEEK_STEPS;
+                match self.leans.get(id) {
+                    Some(leans) => {
+                        let same = leans.iter().all(|was| {
+                            lean(tree, was.0).as_ref() == Some(was)
+                                && (was.0 == *id || !together(&self.ignored, &self.passing, *id, was.0))
+                        });
+                        if !same {
+                            r.still = 0;
+                            r.listed = false;
+                            wake.push(*id);
+                        }
+                    }
+                    None => r.still = SLEEP_STEPS - PEEK_STEPS,
+                }
             }
             true
         });
+        if self.leans.len() > self.rest.len() {
+            let rest = &self.rest;
+            self.leans.retain(|id, _| rest.contains_key(id));
+        }
         // (A part of a welded group wakes the whole group.)
         for id in wake {
             self.wake(id);
@@ -1750,6 +1798,18 @@ impl Physics {
             } else {
                 r.still = (r.still + 1).min(SLEEP_STEPS);
                 if r.still == SLEEP_STEPS {
+                    let leans =
+                        self.rigid.touching(body.id).filter(|(on, terrain)| !on.is_empty() || *terrain);
+                    let leans = leans.and_then(|(on, _)| {
+                        std::iter::once(body.id)
+                            .chain(on)
+                            .map(|id| lean(tree, id))
+                            .collect::<Option<Vec<_>>>()
+                    });
+                    match leans {
+                        Some(leans) => self.leans.insert(body.id, leans),
+                        None => self.leans.remove(&body.id),
+                    };
                     self.sleep_grid.dirty |= !r.listed;
                     self.velocities.remove(&body.id);
                     self.spins.remove(&body.id);
@@ -3127,6 +3187,28 @@ mod tests {
                 assert!(y < -5.0, "way {way}, big {big}: still at {y}");
             }
         }
+    }
+
+    #[test]
+    fn a_sleeping_crate_wakes_only_when_its_floor_changes() {
+        let mut tree = InstanceTree::new();
+        let floor = add_part(&mut tree, "Floor", Vec3::new(0.0, -1.0, 0.0), Vec3::new(40.0, 2.0, 40.0), true);
+        let load = add_part(&mut tree, "Crate", Vec3::new(0.0, 1.5, 0.0), Vec3::new(2.0, 2.0, 2.0), false);
+        let mut physics = Physics::default();
+        for _ in 0..60 {
+            physics.step(&mut tree, TICK);
+        }
+        assert!(physics.asleep(load));
+        physics.take_timing();
+        for _ in 0..WAKE_ALL_STEPS {
+            physics.step(&mut tree, TICK);
+        }
+        assert_eq!(physics.take_timing().movers, 0);
+        tree.set(floor, Property::CanCollide, PropertyValue::Bool(false)).unwrap();
+        for _ in 0..WAKE_ALL_STEPS + 60 {
+            physics.step(&mut tree, TICK);
+        }
+        assert!(tree.get_vec3(load, Property::Position).unwrap().y < -5.0);
     }
 
     #[test]
