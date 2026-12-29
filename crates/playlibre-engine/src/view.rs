@@ -2408,6 +2408,7 @@ impl GraphicsQuality {
     const BROWSER_START: u8 = 4;
     const PHONE_START: u8 = 3;
     const PHONE_TOP: u8 = 6;
+    const PHONE_LIGHTS: usize = 8;
     /// The fewest pixels for each point a slow phone goes down to.
     const SQUEEZE_FLOOR: f32 = 0.7;
 
@@ -2725,7 +2726,12 @@ impl GraphicsQuality {
     }
 
     pub fn small_colours(&self) -> bool {
-        self.weak && self.look() <= Self::LOOK_PLAIN
+        self.phone || self.weak && self.look() <= Self::LOOK_PLAIN
+    }
+
+    /// Whether sun rays and depth of field are drawn.
+    pub fn screen_effects(&self) -> bool {
+        !self.phone || self.look() >= 8
     }
 
     /// Whether clouds are drawn.
@@ -2738,7 +2744,14 @@ impl GraphicsQuality {
         // WebGL 2 holds at most 204 lights and drops the rest in the order
         // they were made, not by distance: as lights came and went the
         // dropped ones changed, and lamps blinked. Keep well under it.
-        if WEBGL { Self::LIGHTS[self.index()].min(WEB_LIGHTS) } else { Self::LIGHTS[self.index()] }
+        let most = Self::LIGHTS[self.index()];
+        if WEBGL {
+            most.min(WEB_LIGHTS)
+        } else if self.phone && self.look() < 8 {
+            most.min(Self::PHONE_LIGHTS)
+        } else {
+            most
+        }
     }
 
     /// How many of the particles emitters ask for are sent out.
@@ -6964,6 +6977,16 @@ mod tests {
             fine.frame(1.0 / 30.0);
         }
         assert!(!fine.cannot_keep_up());
+    }
+
+    #[test]
+    fn phones_skip_costly_effects() {
+        let phone = GraphicsQuality::new(false, 6).phone();
+        assert!(!phone.screen_effects() && phone.small_colours());
+        assert_eq!(phone.lights(), 8);
+        assert!(GraphicsQuality::new(false, 8).phone().screen_effects());
+        assert!(GraphicsQuality::new(false, 6).screen_effects());
+        assert_eq!(GraphicsQuality::new(false, 6).lights(), 32);
     }
 
     #[test]
