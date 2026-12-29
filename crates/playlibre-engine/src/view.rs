@@ -1530,8 +1530,8 @@ pub(crate) struct PartMeshes {
     pub(crate) cylinder: Handle<Mesh>,
     pub(crate) wedge: Handle<Mesh>,
     /// Rougher balls and cylinders, for parts far from the camera.
-    balls: [(f32, Handle<Mesh>); 2],
-    cylinders: [(f32, Handle<Mesh>); 1],
+    balls: [(f32, Handle<Mesh>); 4],
+    cylinders: [(f32, Handle<Mesh>); 3],
     /// A 1 by 1 square facing +Z, for decals.
     pub(crate) quad: Handle<Mesh>,
     pub(crate) clothes: [Handle<Mesh>; 4],
@@ -1548,8 +1548,7 @@ impl PartMeshes {
     }
 
     /// The rough copies of `shape`'s mesh, and how many times its size away
-    /// each is drawn from: their outlines are then within a pixel of
-    /// round on a 1080p screen.
+    /// each is drawn from on the reference screen (see [`detail_scale`]).
     fn rough(&self, shape: PartShape) -> &[(f32, Handle<Mesh>)] {
         match shape {
             PartShape::Ball => &self.balls,
@@ -2198,11 +2197,9 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
         ball: meshes.add(Sphere::new(0.5).mesh().uv(24, 14)),
         cylinder: meshes.add(cylinder_mesh(24)),
         wedge: meshes.add(wedge_mesh()),
-        balls: [
-            (15.0, meshes.add(Sphere::new(0.5).mesh().uv(12, 8))),
-            (30.0, meshes.add(Sphere::new(0.5).mesh().uv(8, 5))),
-        ],
-        cylinders: [(30.0, meshes.add(cylinder_mesh(10)))],
+        balls: [(16, 10), (12, 8), (8, 5), (6, 4)]
+            .map(|(sides, rings)| (round_from(sides), meshes.add(Sphere::new(0.5).mesh().uv(sides, rings)))),
+        cylinders: [16, 10, 6].map(|sides| (round_from(sides), meshes.add(cylinder_mesh(sides)))),
         quad: meshes.add(Rectangle::new(1.0, 1.0)),
         clothes: crate::clothes::Shape::ALL.map(|s| meshes.add(clothes_mesh(s))),
     });
@@ -2253,6 +2250,30 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
         ));
     }
     commands.insert_resource(ClearColor(Color::srgb(0.42, 0.66, 0.96)));
+}
+
+/// How many times its size away a round shape with `sides` sides is
+/// within a pixel of round on the reference screen.
+fn round_from(sides: u32) -> f32 {
+    0.5 * (1.0 - (std::f32::consts::PI / sides as f32).cos()) * REFERENCE_PIXELS
+}
+
+/// Pixels across a stud one stud from the camera on the reference screen:
+/// 1080 pixels high, with a 70° view.
+const REFERENCE_PIXELS: f32 = 771.3;
+
+/// How much farther away a rough copy counts a part as being than it is:
+/// 1 on the reference screen, more on one with fewer pixels (a phone, or
+/// the view drawn smaller and scaled up), and more where a phone lets
+/// rough copies be [`GraphicsQuality::detail_pixels`] out.
+pub(crate) fn detail_scale(camera: &Camera, lens: &Projection, quality: Option<&GraphicsQuality>) -> f32 {
+    let pixels = quality.map_or(1.0, GraphicsQuality::detail_pixels);
+    let Projection::Perspective(lens) = lens else {
+        return pixels;
+    };
+    let high = camera.physical_viewport_size().map_or(1080.0, |s| s.y.max(1) as f32);
+    let per_stud = high / (2.0 * (lens.fov / 2.0).tan());
+    pixels * REFERENCE_PIXELS / per_stud.max(1.0)
 }
 
 /// A cylinder along X, one stud across and long, with `sides` sides.
@@ -2799,11 +2820,10 @@ impl GraphicsQuality {
         }
     }
 
-    /// How many times its size away a detailed model is drawn with its
-    /// rough copy (see [`crate::mesh_files::Model::simplified`]); sooner on
-    /// a phone or tablet below level 8.
-    pub fn far_model(&self) -> f32 {
-        if self.phone && self.look() < 8 { FAR_MODEL * 0.6 } else { FAR_MODEL }
+    /// How many pixels a rough copy may be out (see [`detail_scale`]): more
+    /// on a phone or tablet below level 8.
+    pub fn detail_pixels(&self) -> f32 {
+        if self.phone && self.look() < 8 { 1.6 } else { 1.0 }
     }
 
     /// Whether edges are smoothed. On a computer automatic never goes below
@@ -2906,11 +2926,10 @@ impl GraphicsQuality {
 
     /// How far from the camera, in studs, terrain is drawn with cells
     /// twice as big across, and from how far four times (see
-    /// `terrain_view.rs`). A phone or tablet switches at half the distance.
+    /// `terrain_view.rs`), on the reference screen (see [`detail_scale`]).
     pub fn terrain_detail(&self) -> (f32, f32) {
-        match (self.phone, self.look()) {
-            (true, _) => (256.0, 512.0),
-            (false, 0..=7) => (512.0, 1024.0),
+        match self.look() {
+            0..=7 => (512.0, 1024.0),
             _ => (768.0, 1536.0),
         }
     }
@@ -4088,16 +4107,17 @@ fn use_mesh_files(
 }
 
 /// How far away, in times its biggest side, a detailed model switches to
-/// its rough copy (and, a little nearer, back): its smallest details are
-/// then about a pixel or two across.
+/// its first rough copy on the reference screen (and, a little nearer,
+/// back): its smallest details are then about a pixel or two across. Each
+/// rougher copy after it is drawn from twice as far.
 const FAR_MODEL: f32 = 80.0;
 
-/// Draws detailed models far from the camera with their rough copy (see
+/// Draws detailed models far from the camera with their rough copies (see
 /// [`crate::mesh_files::Model::simplified`]), a few times a second.
 fn model_detail(
     files: Res<crate::mesh_files::MeshFiles>,
     quality: Option<Res<GraphicsQuality>>,
-    cameras: Query<&GlobalTransform, MainCamera>,
+    cameras: Query<DetailCamera, MainCamera>,
     mut changes: ResMut<PartChanges>,
     mut parts: Query<(&PartMeshFile, &Transform, &mut Mesh3d), crate::clusters::Parts>,
     beat: Res<Beat>,
@@ -4106,31 +4126,42 @@ fn model_detail(
     if !beat.every(10) || files.is_empty() {
         return;
     }
-    let Some(eye) = cameras.iter().next().map(GlobalTransform::translation) else {
+    let Some((eye, camera, lens)) = cameras.iter().next() else {
         return;
     };
-    let switch = quality.as_ref().map_or(FAR_MODEL, |q| q.far_model());
+    let eye = eye.translation();
+    let scale = detail_scale(camera, lens, quality.as_deref());
     let mut swapped = Vec::new();
     for &entity in &changes.modelled {
         let Ok((file, transform, mut mesh)) = parts.get_mut(entity) else { continue };
         if file.0.is_empty() {
             continue;
         }
-        let Some((near, far)) = files.both(mesh.0.id()) else {
+        let Some(levels) = files.levels(mesh.0.id()) else {
             continue;
         };
         let size = transform.scale.max_element().max(0.01);
-        let away = transform.translation.distance(eye) / size;
-        let showing_far = mesh.0 == far;
-        let wanted = if away > switch || (showing_far && away > switch * 0.9) { far } else { near };
-        if mesh.0 != wanted {
-            mesh.0 = wanted;
+        let away = transform.translation.distance(eye) / size * scale;
+        let showing = levels.iter().position(|m| *m == mesh.0).unwrap_or(0);
+        let wanted = pick_level(away, showing, levels.len(), |level| FAR_MODEL * (1 << (level - 1)) as f32);
+        if mesh.0 != levels[wanted] {
+            mesh.0 = levels[wanted].clone();
             swapped.push(entity);
         }
     }
     for entity in swapped {
         changes.also(entity, part_changes::MESH);
     }
+}
+
+/// The level of detail to draw `away` (see [`detail_scale`]) from, of
+/// `count`, where level `l` is drawn from `from(l)` on: a level already
+/// showing stays a tenth nearer, so a part at the edge doesn't flicker.
+fn pick_level(away: f32, showing: usize, count: usize, from: impl Fn(usize) -> f32) -> usize {
+    (1..count)
+        .rev()
+        .find(|&level| away > if showing >= level { from(level) * 0.9 } else { from(level) })
+        .unwrap_or(0)
 }
 
 /// Only the sun sees this layer.
@@ -4209,8 +4240,8 @@ fn shadow_twins(
     });
 }
 
-/// The view angle the distances rough shapes are drawn from are for.
-const WIDE_LENS: f32 = 70.0 * std::f32::consts::PI / 180.0;
+/// The camera, for which level of detail to draw.
+type DetailCamera = (&'static GlobalTransform, &'static Camera, &'static Projection);
 
 /// A part whose shape may be drawn with fewer sides far away.
 type DetailedShape = (
@@ -4225,7 +4256,8 @@ type DetailedShape = (
 /// times a second. Parts merged into a cluster are left as they are.
 fn shape_detail(
     part_meshes: Res<PartMeshes>,
-    cameras: Query<(&GlobalTransform, &Projection), MainCamera>,
+    quality: Option<Res<GraphicsQuality>>,
+    cameras: Query<DetailCamera, MainCamera>,
     mut parts: Query<
         DetailedShape,
         (With<PartLink>, Without<crate::surfaces::SurfaceShown>, crate::clusters::Seen),
@@ -4236,14 +4268,11 @@ fn shape_detail(
     if !beat.every(10) {
         return;
     }
-    let Some((eye, lens)) = cameras.iter().next() else {
+    let Some((eye, camera, lens)) = cameras.iter().next() else {
         return;
     };
     let eye = eye.translation();
-    let zoom = match lens {
-        Projection::Perspective(lens) => (WIDE_LENS / 2.0).tan() / (lens.fov / 2.0).tan(),
-        _ => 1.0,
-    };
+    let scale = detail_scale(camera, lens, quality.as_deref());
     for (geometry, file, transform, visibility, mut mesh) in &mut parts {
         let rough = part_meshes.rough(geometry.0);
         if rough.is_empty() {
@@ -4253,12 +4282,12 @@ fn shape_detail(
             continue;
         }
         let size = transform.scale.max_element().max(0.01);
-        let away = transform.translation.distance(eye) / (size * zoom);
-        let showing = rough.iter().position(|(_, m)| *m == mesh.0);
-        let wanted = rough.iter().enumerate().rev().find(|(step, (from, _))| {
-            away > if showing.is_some_and(|s| s >= *step) { from * 0.9 } else { *from }
-        });
-        let wanted = wanted.map_or_else(|| part_meshes.get(geometry.0), |(_, (_, m))| m.clone());
+        let away = transform.translation.distance(eye) / size * scale;
+        let showing = rough.iter().position(|(_, m)| *m == mesh.0).map_or(0, |s| s + 1);
+        let wanted = match pick_level(away, showing, rough.len() + 1, |level| rough[level - 1].0) {
+            0 => part_meshes.get(geometry.0),
+            level => rough[level - 1].1.clone(),
+        };
         if mesh.0 != wanted {
             mesh.0 = wanted;
         }
@@ -7394,7 +7423,7 @@ mod tests {
         let shadows = |l| GraphicsQuality::new(false, l).phone().shadow_distance();
         assert!(shadows(5) < shadows(7) && shadows(7) < shadows(9) && shadows(9) < shadows(10));
         assert!(phone.small_part_reach() < 1.0 && computer.small_part_reach() == 1.0);
-        assert!(phone.far_model() < computer.far_model());
+        assert!(phone.detail_pixels() > computer.detail_pixels());
         assert!(phone.sky_reflections() && !GraphicsQuality::new(false, 4).phone().sky_reflections());
         assert!(GraphicsQuality::new(false, 1).sky_reflections());
         // A phone set to the top draws as a computer does.
@@ -7402,7 +7431,7 @@ mod tests {
         assert_eq!(top.shadow_filter(), Filter::Gaussian);
         assert_eq!(top.shadow_distance(), GraphicsQuality::new(false, 10).shadow_distance());
         assert_eq!(top.smallest_caster(), 0.0);
-        assert_eq!((top.small_part_reach(), top.far_model()), (1.0, FAR_MODEL));
+        assert_eq!((top.small_part_reach(), top.detail_pixels()), (1.0, 1.0));
     }
 
     #[test]

@@ -1191,16 +1191,22 @@ pub(crate) fn sync_terrain(
     mut levels: Query<(&TerrainLevel, &mut bevy::camera::visibility::VisibilityRange)>,
     mut water: Query<&mut bevy::mesh::MeshTag, With<TerrainWater>>,
     mut hills: ResMut<crate::hills::Hills>,
-    cameras: Query<&GlobalTransform, With<crate::view::CameraRig>>,
+    cameras: Query<(&GlobalTransform, &Camera, &Projection), With<crate::view::CameraRig>>,
 ) {
     let Some(textures) = textures else { return };
-    let ranges = quality.as_ref().map_or((512.0, 1024.0), |q| q.terrain_detail());
-    let mut eyes = cameras.iter().map(|c| c.translation());
+    let (near, far) = quality.as_ref().map_or((512.0, 1024.0), |q| q.terrain_detail());
+    let scale = cameras.iter().next().map_or(1.0, |(_, camera, lens)| {
+        let scale = crate::view::detail_scale(camera, lens, quality.as_deref());
+        ((scale * 8.0).round() / 8.0).clamp(0.5, 4.0)
+    });
+    let ranges = (near / scale, far / scale);
+    hills.drawn = ranges;
+    let mut eyes = cameras.iter().map(|(c, ..)| c.translation());
     let still = drawn.eyes.iter().all(|old| eyes.next().is_some_and(|e| e.distance(*old) <= LOOK_AGAIN))
         && eyes.next().is_none();
     let look_again = !still || ranges != drawn.ranges;
     if !still {
-        drawn.eyes = cameras.iter().map(|c| c.translation()).collect();
+        drawn.eyes = cameras.iter().map(|(c, ..)| c.translation()).collect();
     }
     if ranges != drawn.ranges {
         drawn.ranges = ranges;

@@ -84,6 +84,8 @@ pub(crate) struct Hills {
     view: (usize, usize),
     /// Counts up each time the ground is another one.
     version: u32,
+    /// The distances terrain's levels of detail change at, as drawn.
+    pub(crate) drawn: (f32, f32),
 }
 
 impl Default for Hills {
@@ -104,6 +106,7 @@ impl Default for Hills {
             steepest: f32::NEG_INFINITY,
             view: (0, 0),
             version: 0,
+            drawn: (512.0, 1024.0),
         }
     }
 }

@@ -392,6 +392,9 @@ fn made(name: &str) -> Option<Model> {
 /// How finely [`Model::simplified`] keeps a model's shape: corners closer
 /// than a tenth of its size each way merge.
 const FAR_CELLS: f32 = 10.0;
+/// How finely each of [`Model::rough_levels`] keeps a model's shape.
+#[cfg(feature = "view")]
+const LEVEL_CELLS: [f32; 3] = [FAR_CELLS, 5.0, 2.5];
 /// The same for a model's shadow copy.
 #[cfg(feature = "view")]
 const SHADOW_CELLS: f32 = 6.0;
@@ -409,12 +412,33 @@ impl Model {
     /// (nor do corners from different parts of the picture). None when
     /// the model is small already, or the copy wouldn't be much smaller.
     pub fn simplified(&self) -> Option<Model> {
+        self.simplified_to(FAR_CELLS)
+    }
+
+    /// Rougher and rougher copies for farther and farther away, each kept
+    /// to half as fine a grid as the one before and with at most half its
+    /// triangles; the first is [`simplified`](Self::simplified).
+    #[cfg(feature = "view")]
+    pub fn rough_levels(&self) -> Vec<Model> {
+        let mut levels: Vec<Model> = Vec::new();
+        for cells in LEVEL_CELLS {
+            let Some(level) = self.simplified_to(cells) else { break };
+            let before = levels.last().map_or(self.positions.len(), |l| l.positions.len());
+            if level.positions.len() * 2 > before || level.positions.len() / 3 < FAR_MIN_TRIANGLES / 8 {
+                break;
+            }
+            levels.push(level);
+        }
+        levels
+    }
+
+    fn simplified_to(&self, cells: f32) -> Option<Model> {
         let triangles = self.positions.len() / 3;
         if triangles < FAR_MIN_TRIANGLES {
             return None;
         }
         let cell = |p: [f32; 3]| {
-            let c = |x: f32| ((x + 0.5) * FAR_CELLS).floor().clamp(0.0, FAR_CELLS - 1.0) as i32;
+            let c = |x: f32| ((x + 0.5) * cells).floor().clamp(0.0, cells - 1.0) as i32;
             IVec3::new(c(p[0]), c(p[1]), c(p[2]))
         };
         // Each box's corners averaged, so neighbouring triangles still meet.
@@ -517,10 +541,10 @@ fn shadow_mesh((positions, indices): (Vec<[f32; 3]>, Vec<u32>)) -> Mesh {
         .with_inserted_indices(Indices::U32(indices))
 }
 
-/// A model made ready for the graphics card away from the frame: its mesh
-/// and its rough copy, if it has one.
+/// A model made ready for the graphics card away from the frame: its mesh,
+/// its rough copies and its shadow copy.
 #[cfg(feature = "view")]
-type Made = Option<(Mesh, Option<Mesh>, Option<Mesh>)>;
+type Made = Option<(Mesh, Vec<Mesh>, Option<Mesh>)>;
 
 /// What [`MeshFiles::find`] knows of a model.
 #[cfg(feature = "view")]
@@ -547,9 +571,9 @@ pub(crate) struct MeshFiles {
     loading: HashMap<String, bevy::tasks::Task<Made>>,
     /// Names that couldn't be read last time, to be tried again.
     missed: std::collections::HashSet<String>,
-    /// Each detailed model's rough copy, by the model's mesh, and back.
-    far_of: HashMap<AssetId<Mesh>, Handle<Mesh>>,
-    near_of: HashMap<AssetId<Mesh>, Handle<Mesh>>,
+    /// Each detailed model's meshes, from the full one to the roughest, by
+    /// each of them.
+    levels_of: HashMap<AssetId<Mesh>, std::sync::Arc<[Handle<Mesh>]>>,
     /// Each detailed model's shadow copy, by the model's mesh and its rough copy.
     shadow_of: HashMap<AssetId<Mesh>, Handle<Mesh>>,
     pending: Option<Handle<Mesh>>,
@@ -583,8 +607,8 @@ fn others(handle: &Handle<Mesh>, ours: usize) -> bool {
 #[cfg(all(feature = "view", not(target_arch = "wasm32")))]
 fn make(name: &str) -> Made {
     let model = load(name)?;
-    let far = model.simplified().map(|far| far.to_mesh());
-    Some((model.to_mesh(), far, model.shadow()))
+    let rough = model.rough_levels().iter().map(Model::to_mesh).collect();
+    Some((model.to_mesh(), rough, model.shadow()))
 }
 
 #[cfg(feature = "view")]
@@ -599,8 +623,8 @@ async fn make_away(name: String) -> Made {
         if let Some(out) = crate::offload::call(crate::offload::MODEL, w.0).await {
             return model_done(&out);
         }
-        let far = model.simplified().map(|far| far.to_mesh());
-        Some((model.to_mesh(), far, model.shadow()))
+        let rough = model.rough_levels().iter().map(Model::to_mesh).collect();
+        Some((model.to_mesh(), rough, model.shadow()))
     }
     #[cfg(not(target_arch = "wasm32"))]
     make(&name)
@@ -625,12 +649,10 @@ pub(crate) fn model_work(job: &[u8]) -> Vec<u8> {
     let mut w = crate::offload::Writer::default();
     w.u8(1);
     write_welded(&mut w, &weld(&model.positions, &model.normals, &model.uvs));
-    match model.simplified() {
-        Some(far) => {
-            w.u8(1);
-            write_welded(&mut w, &weld(&far.positions, &far.normals, &far.uvs));
-        }
-        None => w.u8(0),
+    let rough = model.rough_levels();
+    w.u8(rough.len() as u8);
+    for level in &rough {
+        write_welded(&mut w, &weld(&level.positions, &level.normals, &level.uvs));
     }
     match model.shadow_parts() {
         Some((positions, indices)) => {
@@ -651,9 +673,12 @@ fn model_done(out: &[u8]) -> Made {
     };
     (r.u8()? == 1).then_some(())?;
     let near = welded_mesh(welded(&mut r)?);
-    let far = if r.u8()? == 1 { Some(welded_mesh(welded(&mut r)?)) } else { None };
+    let mut rough = Vec::new();
+    for _ in 0..r.u8()? {
+        rough.push(welded_mesh(welded(&mut r)?));
+    }
     let shadow = if r.u8()? == 1 { Some(shadow_mesh((r.floats::<3>()?, r.u32s()?))) } else { None };
-    Some((near, far, shadow))
+    Some((near, rough, shadow))
 }
 
 #[cfg(feature = "view")]
@@ -664,8 +689,7 @@ impl MeshFiles {
                 self.loaded.clear();
                 self.loading.clear();
                 self.missed.clear();
-                self.far_of.clear();
-                self.near_of.clear();
+                self.levels_of.clear();
                 self.shadow_of.clear();
                 self.with_tangents.clear();
                 self.tangents_loading.clear();
@@ -712,26 +736,25 @@ impl MeshFiles {
             self.tangent_arrivals += 1;
         }
         let (loaded, missed) = (&mut self.loaded, &mut self.missed);
-        let (far_of, near_of, shadow_of) = (&mut self.far_of, &mut self.near_of, &mut self.shadow_of);
+        let (levels_of, shadow_of) = (&mut self.levels_of, &mut self.shadow_of);
         self.loading.retain(|name, task| {
             if !task.is_finished() {
                 return true;
             }
             let made =
-                bevy::tasks::block_on(bevy::tasks::poll_once(task)).flatten().map(|(near, far, shadow)| {
-                    let near = meshes.add(near);
+                bevy::tasks::block_on(bevy::tasks::poll_once(task)).flatten().map(|(near, rough, shadow)| {
+                    let levels: std::sync::Arc<[Handle<Mesh>]> =
+                        std::iter::once(near).chain(rough).map(|m| meshes.add(m)).collect();
                     let shadow = shadow.map(|s| meshes.add(s));
-                    if let Some(shadow) = &shadow {
-                        shadow_of.insert(near.id(), shadow.clone());
-                    }
-                    if let Some(far) = far.map(|far| meshes.add(far)) {
-                        if let Some(shadow) = shadow {
-                            shadow_of.insert(far.id(), shadow);
+                    for level in levels.iter() {
+                        if let Some(shadow) = &shadow {
+                            shadow_of.insert(level.id(), shadow.clone());
                         }
-                        near_of.insert(far.id(), near.clone());
-                        far_of.insert(near.id(), far);
+                        if levels.len() > 1 {
+                            levels_of.insert(level.id(), levels.clone());
+                        }
                     }
-                    near
+                    levels[0].clone()
                 });
             missed.remove(name);
             loaded.insert(name.clone(), made);
@@ -744,14 +767,10 @@ impl MeshFiles {
     /// Whether anything outside this cache holds `name`'s meshes.
     fn used(&self, name: &str) -> bool {
         let Some(Some(near)) = self.loaded.get(name) else { return false };
-        let far = self.far_of.get(&near.id());
-        let shadows = [Some(near.id()), far.map(Handle::id)]
-            .into_iter()
-            .flatten()
-            .filter(|id| self.shadow_of.contains_key(id))
-            .count();
-        others(near, 1 + usize::from(far.is_some()))
-            || far.is_some_and(|f| others(f, 1))
+        let levels = self.levels_of.get(&near.id());
+        let shadows = levels.map_or(1, |l| l.len());
+        others(near, 1 + usize::from(levels.is_some()))
+            || levels.is_some_and(|l| l[1..].iter().any(|m| others(m, 1)))
             || self.shadow_of.get(&near.id()).is_some_and(|s| others(s, shadows))
     }
 
@@ -768,9 +787,11 @@ impl MeshFiles {
         for name in unused.intersection(&self.idle) {
             let Some(Some(near)) = self.loaded.remove(name) else { continue };
             self.shadow_of.remove(&near.id());
-            if let Some(far) = self.far_of.remove(&near.id()) {
-                self.near_of.remove(&far.id());
-                self.shadow_of.remove(&far.id());
+            if let Some(levels) = self.levels_of.remove(&near.id()) {
+                for level in levels.iter() {
+                    self.levels_of.remove(&level.id());
+                    self.shadow_of.remove(&level.id());
+                }
             }
         }
         self.idle = unused;
@@ -853,22 +874,17 @@ impl MeshFiles {
 
     /// Whether no model has a rough copy (nothing to switch).
     pub(crate) fn is_empty(&self) -> bool {
-        self.far_of.is_empty()
+        self.levels_of.is_empty()
     }
 
-    /// For a model's mesh (either copy), its full and rough copies, if it
-    /// has a rough one.
     pub(crate) fn shadow(&self, mesh: AssetId<Mesh>) -> Option<Handle<Mesh>> {
         self.shadow_of.get(&mesh).cloned()
     }
 
-    pub(crate) fn both(&self, mesh: AssetId<Mesh>) -> Option<(Handle<Mesh>, Handle<Mesh>)> {
-        if let Some(far) = self.far_of.get(&mesh) {
-            let near = self.near_of.get(&far.id())?;
-            return Some((near.clone(), far.clone()));
-        }
-        let near = self.near_of.get(&mesh)?;
-        Some((near.clone(), self.far_of.get(&near.id())?.clone()))
+    /// For a model's mesh (any copy), its full and rough copies, if it has
+    /// rough ones.
+    pub(crate) fn levels(&self, mesh: AssetId<Mesh>) -> Option<&[Handle<Mesh>]> {
+        self.levels_of.get(&mesh).map(|l| &l[..])
     }
 }
 
@@ -968,11 +984,13 @@ mod tests {
         let mut files = MeshFiles::default();
         let mut meshes = Assets::<Mesh>::default();
         let mut mesh = || meshes.add(parse_obj(PYRAMID).unwrap().to_mesh());
-        let (near, far, shadow, lone) = (mesh(), mesh(), mesh(), mesh());
-        files.shadow_of.insert(near.id(), shadow.clone());
-        files.shadow_of.insert(far.id(), shadow);
-        files.near_of.insert(far.id(), near.clone());
-        files.far_of.insert(near.id(), far);
+        let (near, far, farther, shadow, lone) = (mesh(), mesh(), mesh(), mesh(), mesh());
+        let levels: std::sync::Arc<[Handle<Mesh>]> = [near.clone(), far, farther].into();
+        for level in levels.iter() {
+            files.shadow_of.insert(level.id(), shadow.clone());
+            files.levels_of.insert(level.id(), levels.clone());
+        }
+        drop((levels, shadow));
         files.loaded.insert("shown".into(), Some(near.clone()));
         files.loaded.insert("passed".into(), Some(lone));
         let part = near;
@@ -984,8 +1002,7 @@ mod tests {
         files.sweep();
         assert!(files.loaded.contains_key("shown"));
         files.sweep();
-        assert!(files.loaded.is_empty() && files.far_of.is_empty());
-        assert!(files.near_of.is_empty() && files.shadow_of.is_empty());
+        assert!(files.loaded.is_empty() && files.levels_of.is_empty() && files.shadow_of.is_empty());
     }
 
     #[test]
@@ -1005,6 +1022,23 @@ mod tests {
         // Small models are drawn as they are.
         assert!(parse_obj(PYRAMID).unwrap().simplified().is_none());
         assert!(parse_obj(&ball(6)).unwrap().simplified().is_none());
+    }
+
+    #[test]
+    fn detailed_models_get_rougher_copies_for_farther_away() {
+        let model = parse_obj(&ball(64)).unwrap();
+        let levels = model.rough_levels();
+        assert!(levels.len() >= 2, "{}", levels.len());
+        assert_eq!(levels[0].positions, model.simplified().unwrap().positions);
+        let mut before = model.positions.len();
+        for level in &levels {
+            assert!(level.positions.len() * 2 <= before);
+            before = level.positions.len();
+            for p in &level.positions {
+                assert!((Vec3::from(*p).length() - 0.5).abs() < 0.2, "{p:?}");
+            }
+        }
+        assert!(parse_obj(PYRAMID).unwrap().rough_levels().is_empty());
     }
 
     #[test]

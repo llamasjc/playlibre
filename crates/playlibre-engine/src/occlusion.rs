@@ -681,7 +681,7 @@ pub(crate) fn cull(
     }
     let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
         .map(|(x, y)| middle.transform_vector3a(Vec3A::new(x / eye.sx, y / eye.sy, -1.0)));
-    let ranges = quality.as_ref().map_or((512.0, 1024.0), |q| q.terrain_detail());
+    let ranges = hills.drawn;
     let hilly = hills.look(middle.translation, slack, corners, ranges);
     state.look_at = state.frame + LOOK_EVERY;
     state.from = From { eye, looks, hills: hills.version(), hilly };
