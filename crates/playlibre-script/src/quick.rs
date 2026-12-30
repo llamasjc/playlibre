@@ -233,7 +233,7 @@ unsafe extern "C-unwind" fn get(
                 Some(Answer::Vector(v)) => vector(out, v),
                 Some(Answer::Number(n)) => number(out, n.into()),
                 Some(Answer::CFrame(cf)) => made(out, CFRAME, LuaCFrame(cf)),
-                Some(Answer::Bool(_)) | None => NONE,
+                Some(Answer::Bool(_) | Answer::Numbers(..) | Answer::Axis(..)) | None => NONE,
             },
             VECTOR2 => match key {
                 b"X" => number(out, value!(LuaVector2).x.into()),

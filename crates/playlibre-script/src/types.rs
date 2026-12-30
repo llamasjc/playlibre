@@ -318,7 +318,7 @@ impl UserData for LuaCFrame {
 
 /// The angles (radians) that `Angles` turns by to make `r`: about X, then
 /// Y, then Z.
-fn euler_xyz(r: Rotation) -> (f32, f32, f32) {
+pub(crate) fn euler_xyz(r: Rotation) -> (f32, f32, f32) {
     let b = r.z.x.clamp(-1.0, 1.0).asin();
     if b.cos().abs() > 1e-5 {
         ((-r.z.y).atan2(r.z.z), b, (-r.y.x).atan2(r.x.x))

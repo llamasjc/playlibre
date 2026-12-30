@@ -69,6 +69,11 @@ inline float luai_clampf(float v, float min, float max)
     return r > max ? max : r;
 }
 
+inline double luai_wrap256(double v)
+{
+    return fabs(v) < 256.0 ? v : fmod(v, 256.0);
+}
+
 inline double luai_clampd(double v, double min, double max)
 {
     double r = v < min ? min : v;

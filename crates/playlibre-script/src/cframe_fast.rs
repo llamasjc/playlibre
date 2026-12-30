@@ -11,7 +11,7 @@ use playlibre_instance::{CFrame, Rotation, UDim, UDim2, Vec2, Vec3};
 
 use crate::names::{cframe, constructors, globals, gui_values};
 use crate::types::{
-    LuaCFrame, LuaUDim, LuaUDim2, LuaVector2, nearly, rotation_rows, rotation_xyz, rotation_yxz,
+    LuaCFrame, LuaUDim, LuaUDim2, LuaVector2, euler_xyz, nearly, rotation_rows, rotation_xyz, rotation_yxz,
 };
 
 /// The function each of these stands in for, then the CFrame metatable, as
@@ -64,6 +64,20 @@ pub(crate) enum Answer {
     Vector(Vec3),
     Number(f32),
     Bool(bool),
+    Numbers([f32; 12], usize),
+    Axis(Vec3, f32),
+}
+
+fn three((x, y, z): (f32, f32, f32)) -> Answer {
+    Answer::Numbers([x, y, z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 3)
+}
+
+fn axis_angle(rot: Rotation) -> Answer {
+    let [x, y, z, w] = rot.to_quat();
+    let w = w.clamp(-1.0, 1.0);
+    let s = (1.0 - w * w).sqrt();
+    let axis = if s > 1e-6 { Vec3::new(x / s, y / s, z / s) } else { Vec3::new(1.0, 0.0, 0.0) };
+    Answer::Axis(axis, 2.0 * w.acos())
 }
 
 impl From<CFrame> for Answer {
@@ -87,6 +101,19 @@ unsafe fn give(state: State, answer: Option<Answer>) -> c_int {
             Some(Answer::Vector(v)) => ffi::lua_pushvector(state, v.x, v.y, v.z),
             Some(Answer::Number(n)) => ffi::lua_pushnumber(state, f64::from(n)),
             Some(Answer::Bool(b)) => ffi::lua_pushboolean(state, b.into()),
+            Some(Answer::Numbers(numbers, count)) => {
+                ffi::luaL_checkstack(state, count as c_int, std::ptr::null());
+                for n in &numbers[..count] {
+                    ffi::lua_pushnumber(state, f64::from(*n));
+                }
+                return count as c_int;
+            }
+            Some(Answer::Axis(axis, angle)) => {
+                ffi::luaL_checkstack(state, 2, std::ptr::null());
+                ffi::lua_pushvector(state, axis.x, axis.y, axis.z);
+                ffi::lua_pushnumber(state, f64::from(angle));
+                return 2;
+            }
             None => {
                 let args = ffi::lua_gettop(state);
                 ffi::luaL_checkstack(state, 2, std::ptr::null());
@@ -186,6 +213,22 @@ unsafe extern "C-unwind" fn namecall(state: State) -> c_int {
                 (b"FuzzyEq", 1) => Answer::Bool(nearly(cf, cframe_at(state, 2)?, None)),
                 (b"FuzzyEq", 2) => Answer::Bool(nearly(cf, cframe_at(state, 2)?, Some(number_at(state, 3)?))),
                 (b"Lerp", 2) => cf.lerp(cframe_at(state, 2)?, number_at(state, 3)?).into(),
+                (b"ToOrientation" | b"ToEulerAnglesYXZ", 0) => {
+                    let d = cf.rot.to_orientation();
+                    three((d.x.to_radians(), d.y.to_radians(), d.z.to_radians()))
+                }
+                (b"ToEulerAnglesXYZ", 0) => three(euler_xyz(cf.rot)),
+                (b"GetComponents" | b"components", 0) => {
+                    let (p, r) = (cf.pos, cf.rot);
+                    let all = [p.x, p.y, p.z, r.x.x, r.y.x, r.z.x, r.x.y, r.y.y, r.z.y, r.x.z, r.y.z, r.z.z];
+                    Answer::Numbers(all, 12)
+                }
+                (b"ToAxisAngle" | b"toAxisAngle", 0) => axis_angle(cf.rot),
+                (b"Orthonormalize", 0) => CFrame::new(cf.pos, Rotation::from_quat(cf.rot.to_quat())).into(),
+                (b"AngleBetween", 1) => {
+                    let [_, _, _, w] = (cf.rot.transpose() * cframe_at(state, 2)?.rot).to_quat();
+                    Answer::Number(2.0 * w.abs().clamp(0.0, 1.0).acos())
+                }
                 _ => return None,
             })
         })();
@@ -237,6 +280,26 @@ unsafe extern "C-unwind" fn angles_yxz(state: State) -> c_int {
     }
 }
 
+unsafe extern "C-unwind" fn from_axis_angle(state: State) -> c_int {
+    unsafe {
+        let answer = (|| {
+            let rot = Rotation::about_axis(vector_at(state, 1)?, number_at(state, 2)?);
+            Some(rot.into())
+        })();
+        give(state, answer)
+    }
+}
+
+unsafe extern "C-unwind" fn from_orientation(state: State) -> c_int {
+    unsafe {
+        let answer = angles_at(state, 1).map(|[x, y, z]| {
+            let degrees = Vec3::new(x, y, z) * std::f32::consts::FRAC_1_PI * 180.0;
+            Rotation::from_orientation(degrees).into()
+        });
+        give(state, answer)
+    }
+}
+
 unsafe extern "C-unwind" fn look_at(state: State) -> c_int {
     unsafe {
         let answer = (|| Some(CFrame::look_at(vector_at(state, 1)?, vector_at(state, 2)?).into()))();
@@ -274,7 +337,7 @@ type Function = (&'static CStr, ffi::lua_CFunction);
 const OPERATORS: [Function; 4] =
     [(c"__mul", multiply), (c"__add", add), (c"__sub", subtract), (c"__index", index)];
 
-const MAKERS: [(&str, Function); 7] = [
+const MAKERS: [(&str, Function); 9] = [
     (constructors::NEW, (c"new", new)),
     (cframe::ANGLES, (c"Angles", angles_xyz)),
     (cframe::FROM_EULER_ANGLES_XYZ, (c"fromEulerAnglesXYZ", angles_xyz)),
@@ -282,6 +345,8 @@ const MAKERS: [(&str, Function); 7] = [
     (cframe::LOOK_AT, (c"lookAt", look_at)),
     ("lookAlong", (c"lookAlong", look_along)),
     (cframe::FROM_MATRIX, (c"fromMatrix", from_matrix)),
+    (cframe::FROM_AXIS_ANGLE, (c"fromAxisAngle", from_axis_angle)),
+    (cframe::FROM_ORIENTATION, (c"fromOrientation", from_orientation)),
 ];
 
 /// Pushes `function` standing in for the one on top of the stack, which it

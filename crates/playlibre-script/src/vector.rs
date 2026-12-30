@@ -72,6 +72,16 @@ unsafe fn vector_at(state: *mut ffi::lua_State, at: c_int) -> Option<[f32; 3]> {
     }
 }
 
+fn sign(v: f32) -> f32 {
+    if v > 0.0 {
+        1.0
+    } else if v < 0.0 {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -147,6 +157,40 @@ unsafe extern "C-unwind" fn namecall(state: *mut ffi::lua_State) -> c_int {
                     }
                     _ => {}
                 }
+            }
+            let each = |f: fn(f32) -> f32| [f(a[0]), f(a[1]), f(a[2])];
+            let one = match (method, count) {
+                (b"Abs", 1) => Some(each(f32::abs)),
+                (b"Floor", 1) => Some(each(f32::floor)),
+                (b"Ceil", 1) => Some(each(f32::ceil)),
+                (b"Sign", 1) => Some(each(sign)),
+                (b"Min" | b"Max", _) => (2..=count).try_fold(a, |mut r, at| {
+                    let b = vector_at(state, at)?;
+                    for i in 0..3 {
+                        if (method == b"Min" && b[i] < r[i]) || (method == b"Max" && b[i] > r[i]) {
+                            r[i] = b[i];
+                        }
+                    }
+                    Some(r)
+                }),
+                _ => None,
+            };
+            if let Some([x, y, z]) = one {
+                ffi::lua_pushvector(state, x, y, z);
+                return 1;
+            }
+            if method == b"FuzzyEq"
+                && let Some(b) = vector_at(state, 2)
+                && matches!(ffi::lua_type(state, 3), ffi::LUA_TNONE | ffi::LUA_TNIL | ffi::LUA_TNUMBER)
+            {
+                let eps = if ffi::lua_type(state, 3) == ffi::LUA_TNUMBER {
+                    ffi::lua_tonumber(state, 3)
+                } else {
+                    1e-5
+                };
+                let near = (0..3).all(|i| f64::from((a[i] - b[i]).abs()) <= eps);
+                ffi::lua_pushboolean(state, near.into());
+                return 1;
             }
             let last = match method {
                 b"Dot" | b"Cross" | b"Lerp" | b"FuzzyEq" | b"Angle" => 2,

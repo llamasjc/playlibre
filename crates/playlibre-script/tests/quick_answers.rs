@@ -1275,3 +1275,71 @@ fn random_made_quickly_matches_the_long_way() {
     assert_eq!(out[0], "Random true true");
     assert!(out[1].starts_with("Random Random false"), "{out:?}");
 }
+
+#[test]
+fn maths_answered_quickly_match_the_long_way() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local function same(a, b)
+            if typeof(a) ~= typeof(b) then return false end
+            if typeof(a) == "CFrame" then
+                local x, y = { a:GetComponents(nil) }, { b:GetComponents(nil) }
+                for i = 1, 12 do if x[i] ~= y[i] then return false end end
+                return true
+            end
+            return a == b
+        end
+        local function list(...) return table.pack(...) end
+        local function all(x, y)
+            if x.n ~= y.n then return false end
+            for i = 1, x.n do if not same(x[i], y[i]) then return false end end
+            return true
+        end
+        local ok = {}
+        for i = 1, 50 do
+            local cf = CFrame.new(i, -i * 0.5, 3) * CFrame.Angles(i * 0.31, -i * 0.17, i * 0.07)
+            local other = CFrame.Angles(i * 0.05, 0.4, -i * 0.02)
+            local quick = {
+                ToOrientation = list(cf:ToOrientation()),
+                ToEulerAnglesXYZ = list(cf:ToEulerAnglesXYZ()),
+                ToEulerAnglesYXZ = list(cf:ToEulerAnglesYXZ()),
+                GetComponents = list(cf:GetComponents()),
+                components = list(cf:components()),
+                ToAxisAngle = list(cf:ToAxisAngle()),
+                Orthonormalize = list(cf:Orthonormalize()),
+            }
+            for m, got in quick do
+                ok[m] = (ok[m] ~= false) and all(got, list(cf[m](cf)))
+            end
+            ok.AngleBetween = (ok.AngleBetween ~= false) and cf:AngleBetween(other) == cf.AngleBetween(cf, other)
+            local axis = Vector3.new(i, 1, -2)
+            ok.fromAxisAngle = (ok.fromAxisAngle ~= false) and same(CFrame.fromAxisAngle(axis, i * 0.1), CFrame.fromAxisAngle(axis, tostring(i * 0.1)))
+            ok.fromOrientation = (ok.fromOrientation ~= false) and same(CFrame.fromOrientation(i * 0.1, -0.3, i * 0.02), CFrame.fromOrientation(tostring(i * 0.1), "-0.3", tostring(i * 0.02)))
+            local a, b = Color3.new(i / 50, 0.2, 1 - i / 50), Color3.fromRGB(10, i * 5, 200)
+            ok.Lerp = (ok.Lerp ~= false) and a:Lerp(b, i / 50) == a.Lerp(a, b, i / 50)
+            ok.ToHSV = (ok.ToHSV ~= false) and all(list(a:ToHSV()), list(a.ToHSV(a)))
+            local v, w = Vector3.new(i - 25, -i * 0.5, 0), Vector3.new(3, i * 0.25 - 4, -0)
+            local quick = { Abs = v:Abs(), Floor = v:Floor(), Ceil = v:Ceil(), Sign = v:Sign() }
+            for m, got in quick do
+                ok[m] = (ok[m] ~= false) and got == v[m](v)
+            end
+            ok.Min = (ok.Min ~= false) and v:Min(w, -v) == vector.min(v, w, -v)
+            ok.Max = (ok.Max ~= false) and v:Max(w) == vector.max(v, w) and v:Max() == v
+            ok.FuzzyEq = (ok.FuzzyEq ~= false) and v:FuzzyEq(w, 0.5) == v.FuzzyEq(v, w, 0.5) and v:FuzzyEq(v + Vector3.new(1e-6, 0, 0)) and not v:FuzzyEq(w, 0.1)
+        end
+        local names = {}
+        for k, v in ok do if not v then table.insert(names, k) end end
+        table.sort(names)
+        print(#names == 0, table.concat(names, " "))
+        print(pcall(function() return Vector3.one:Min(1) end))
+        print(pcall(function() return Color3.new():Lerp(Vector3.one, 0.5) end))
+        print(pcall(function() return CFrame.new():Nope() end))
+        "#,
+    );
+    assert_eq!(out[0], "true ", "{out:?}");
+    assert!(out[1].starts_with("false"), "{out:?}");
+    assert!(out[2].starts_with("false"), "{out:?}");
+    assert!(out[3].starts_with("false") && out[3].contains("Nope"), "{out:?}");
+}

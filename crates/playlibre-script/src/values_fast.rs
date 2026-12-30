@@ -2,7 +2,7 @@
 //! mlua's per-call work. Anything else goes on to the usual functions.
 #![allow(unsafe_code)]
 
-use std::ffi::{CStr, c_int};
+use std::ffi::{CStr, c_int, c_void};
 
 use mlua::{Lua, ffi};
 use playlibre_instance::{Color3, UDim, UDim2, Vec2};
@@ -13,6 +13,7 @@ use crate::types::{LuaUDim, LuaUDim2, LuaVector2};
 
 const ORIGINAL: c_int = ffi::lua_upvalueindex(1);
 const META: c_int = ffi::lua_upvalueindex(2);
+const META_POINTER: c_int = ffi::lua_upvalueindex(3);
 
 type State = *mut ffi::lua_State;
 
@@ -84,6 +85,75 @@ unsafe extern "C-unwind" fn udim_new(state: State) -> c_int {
     unsafe { give(state, numbers(state).map(|[s, o]| LuaUDim(UDim::new(s, o)))) }
 }
 
+unsafe fn color3_at(state: State, at: c_int) -> Option<Color3> {
+    unsafe {
+        if !std::ptr::eq(ffi::lua_getmetatablepointer(state, at), ffi::lua_touserdata(state, META_POINTER)) {
+            return None;
+        }
+        mlua::userdata::userdata_ptr::<LuaColor3>(state, at).map(|c| (*c).0)
+    }
+}
+
+unsafe extern "C-unwind" fn color3_namecall(state: State) -> c_int {
+    unsafe {
+        let name = ffi::lua_namecallatom(state, std::ptr::null_mut());
+        if !name.is_null()
+            && let Some(c) = color3_at(state, 1)
+        {
+            match (CStr::from_ptr(name).to_bytes(), ffi::lua_gettop(state)) {
+                (b"Lerp", 3) if ffi::lua_type(state, 3) == ffi::LUA_TNUMBER => {
+                    if let Some(o) = color3_at(state, 2) {
+                        let t = ffi::lua_tonumber(state, 3) as f32;
+                        let mix = |a: f32, b: f32| a + (b - a) * t;
+                        let made = LuaColor3(Color3::new(mix(c.r, o.r), mix(c.g, o.g), mix(c.b, o.b)));
+                        mlua::userdata::push_spared_userdata(state, made, META);
+                        return 1;
+                    }
+                }
+                (b"ToHSV", 1) => {
+                    let (h, s, v) = crate::calls::to_hsv(c);
+                    for n in [h, s, v] {
+                        ffi::lua_pushnumber(state, f64::from(n));
+                    }
+                    return 3;
+                }
+                _ => {}
+            }
+        }
+        if name.is_null() {
+            ffi::luaL_error(state, c"attempt to call a Color3 value".as_ptr());
+        }
+        ffi::luaL_checkstack(state, 3, std::ptr::null());
+        ffi::lua_pushvalue(state, ORIGINAL);
+        ffi::lua_pushvalue(state, 1);
+        ffi::lua_pushstring(state, name);
+        ffi::lua_call(state, 2, 1);
+        if ffi::lua_type(state, -1) == ffi::LUA_TNIL {
+            ffi::luaL_error(state, c"attempt to call missing method '%s' of Color3".as_ptr(), name);
+        }
+        ffi::lua_insert(state, 1);
+        ffi::lua_call(state, ffi::lua_gettop(state) - 1, ffi::LUA_MULTRET);
+        ffi::lua_gettop(state)
+    }
+}
+
+fn color3_methods(lua: &Lua, probe: mlua::AnyUserData) -> mlua::Result<()> {
+    unsafe {
+        lua.exec_raw::<()>(probe, |state| {
+            ffi::lua_getmetatable(state, 1);
+            let readonly = ffi::lua_getreadonly(state, 2);
+            ffi::lua_setreadonly(state, 2, 0);
+            ffi::lua_rawgetfield(state, 2, c"__index".as_ptr());
+            ffi::lua_pushvalue(state, 2);
+            ffi::lua_pushlightuserdata(state, ffi::lua_topointer(state, 2) as *mut c_void);
+            ffi::lua_pushcclosurek(state, color3_namecall, c"__namecall".as_ptr(), 3, None);
+            ffi::lua_setfield(state, 2, c"__namecall".as_ptr());
+            ffi::lua_setreadonly(state, 2, readonly);
+            ffi::lua_settop(state, 0);
+        })
+    }
+}
+
 type Maker = (&'static str, &'static CStr, ffi::lua_CFunction);
 
 fn swap(lua: &Lua, lib: &str, probe: mlua::AnyUserData, makers: &[Maker]) -> mlua::Result<()> {
@@ -104,6 +174,7 @@ fn swap(lua: &Lua, lib: &str, probe: mlua::AnyUserData, makers: &[Maker]) -> mlu
 
 pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     let color3 = lua.create_userdata(LuaColor3(Color3::new(0.0, 0.0, 0.0)))?;
+    color3_methods(lua, color3.clone())?;
     swap(
         lua,
         globals::COLOR3,

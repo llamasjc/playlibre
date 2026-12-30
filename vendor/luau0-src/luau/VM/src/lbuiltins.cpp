@@ -954,9 +954,9 @@ static int luauF_noise(lua_State* L, StkId res, TValue* arg0, int nresults, StkI
 
         if (FFlag::FixMathNoisePrecision)
         {
-            x = fmod(x, 256.0);
-            y = fmod(y, 256.0);
-            z = fmod(z, 256.0);
+            x = luai_wrap256(x);
+            y = luai_wrap256(y);
+            z = luai_wrap256(z);
         }
 
         setnvalue(res, luai_perlin((float)x, (float)y, (float)z));

@@ -3,6 +3,7 @@
 #include "lualib.h"
 
 #include "lstate.h"
+#include "lnumutils.h"
 
 #include <limits>
 #include <math.h>
@@ -346,7 +347,6 @@ float luai_perlin(float x, float y, float z)
 
     float u = perlin_fade(xf);
     float v = perlin_fade(yf);
-    float w = perlin_fade(zf);
 
     const unsigned char* p = kPerlinHash;
 
@@ -360,10 +360,16 @@ float luai_perlin(float x, float y, float z)
 
     float la = perlin_lerp(u, perlin_grad(p[aa], xf, yf, zf), perlin_grad(p[ba], xf - 1, yf, zf));
     float lb = perlin_lerp(u, perlin_grad(p[ab], xf, yf - 1, zf), perlin_grad(p[bb], xf - 1, yf - 1, zf));
+    float near = perlin_lerp(v, la, lb);
+
+    if (zf == 0.0f && near != 0.0f)
+        return near;
+
+    float w = perlin_fade(zf);
     float la1 = perlin_lerp(u, perlin_grad(p[aa + 1], xf, yf, zf - 1), perlin_grad(p[ba + 1], xf - 1, yf, zf - 1));
     float lb1 = perlin_lerp(u, perlin_grad(p[ab + 1], xf, yf - 1, zf - 1), perlin_grad(p[bb + 1], xf - 1, yf - 1, zf - 1));
 
-    return perlin_lerp(w, perlin_lerp(v, la, lb), perlin_lerp(v, la1, lb1));
+    return perlin_lerp(w, near, perlin_lerp(v, la1, lb1));
 }
 
 static int math_noise(lua_State* L)
@@ -383,9 +389,9 @@ static int math_noise(lua_State* L)
         // If we don't do this, for large numbers, perlin() will return almost always 0, since with larger inputs,
         // most of the mantissa is used to store the integer part and perlin() is always 0 at integer cell values.
         // Noise repeat exactly every 256 units in all dimensions, so we can wrap to prevent loss of precision for large numbers.
-        x = fmod(x, 256.0);
-        y = fmod(y, 256.0);
-        z = fmod(z, 256.0);
+        x = luai_wrap256(x);
+        y = luai_wrap256(y);
+        z = luai_wrap256(z);
     }
 
     double r = luai_perlin((float)x, (float)y, (float)z);
