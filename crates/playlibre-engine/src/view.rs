@@ -2972,6 +2972,15 @@ impl GraphicsQuality {
         (self.view_distance() * 0.5).min(if self.phone { 300.0 } else { 500.0 })
     }
 
+    pub fn merge_lamps_from(&self) -> Option<f32> {
+        match (self.phone, self.spare(), self.look()) {
+            (true, _, 0..=7) => Some(48.0),
+            (true, _, _) | (false, true, 0..=7) => Some(80.0),
+            (false, true, _) => Some(160.0),
+            _ => None,
+        }
+    }
+
     /// How far past its range a light is still drawn, in studs.
     pub fn light_reach(&self) -> f32 {
         let most = match (self.phone, self.spare(), self.look()) {
@@ -5842,6 +5851,55 @@ fn lamp_near(to: Vec3, range: f32, reach: f32, ahead: Option<Vec3>) -> bool {
     to.length() < range + reach && ahead.is_none_or(|a| to.dot(a) >= -range)
 }
 
+fn lamp_seen(view: &bevy::camera::primitives::Frustum, at: Vec3, range: f32, eye: Vec3) -> bool {
+    let radius = range + at.distance(eye) * 0.25;
+    view.intersects_sphere(&bevy::camera::primitives::Sphere { center: at.into(), radius }, false)
+}
+
+const MERGE_CELL: f32 = 16.0;
+
+fn merge_lamps(wanted: &mut HashMap<InstanceId, Lamp>, eye: Vec3, from: f32) {
+    let mut cells: HashMap<(IVec3, bool), Vec<InstanceId>> = HashMap::new();
+    for (id, l) in wanted.iter() {
+        if l.spot || l.shadows {
+            continue;
+        }
+        let at = l.transform.translation;
+        let big = (at / (MERGE_CELL * 2.0)).floor();
+        let cell = if ((big + 0.5) * MERGE_CELL * 2.0).distance(eye) >= from * 2.0 {
+            (big.as_ivec3(), true)
+        } else {
+            let small = (at / MERGE_CELL).floor();
+            if ((small + 0.5) * MERGE_CELL).distance(eye) < from {
+                continue;
+            }
+            (small.as_ivec3(), false)
+        };
+        cells.entry(cell).or_default().push(*id);
+    }
+    for mut ids in cells.into_values().filter(|ids| ids.len() > 1) {
+        ids.sort_unstable();
+        let lamps: Vec<Lamp> = ids.iter().filter_map(|id| wanted.remove(id)).collect();
+        let power = |l: &Lamp| l.brightness * l.range * l.range;
+        let total: f32 = lamps.iter().map(power).sum();
+        let at = lamps.iter().map(|l| l.transform.translation * power(l)).sum::<Vec3>() / total;
+        let colour = lamps.iter().map(|l| l.color.to_linear().to_vec3() * power(l)).sum::<Vec3>() / total;
+        let range = lamps.iter().map(|l| l.transform.translation.distance(at) + l.range).fold(0.0, f32::max);
+        let near = lamps.iter().map(|l| l.near).fold(f32::MAX, f32::min);
+        wanted.insert(
+            ids[0],
+            Lamp {
+                transform: Transform::from_translation(at),
+                color: LinearRgba::from_vec3(colour).into(),
+                brightness: total / (range * range),
+                range,
+                near,
+                ..lamps[0]
+            },
+        );
+    }
+}
+
 /// Puts a Bevy light at every enabled point, spot and surface light inside
 /// a part.
 #[allow(clippy::too_many_arguments)]
@@ -5850,7 +5908,7 @@ fn sync_lights(
     mut commands: Commands,
     mut points: Query<(Entity, &mut LightLink, &mut PointLight, &mut Transform), Without<SpotLight>>,
     mut spots: Query<(Entity, &mut LightLink, &mut SpotLight, &mut Transform), Without<PointLight>>,
-    cameras: Query<&GlobalTransform, With<CameraRig>>,
+    cameras: Query<(&GlobalTransform, &bevy::camera::primitives::Frustum), With<CameraRig>>,
     grids: Query<(Entity, Option<&bevy::light::cluster::ClusterConfig>), With<CameraRig>>,
     quality: Res<GraphicsQuality>,
     time: Res<Time>,
@@ -5859,8 +5917,9 @@ fn sync_lights(
 ) {
     let changed = lamps.refresh(&engine.tree.borrow());
     let phone = quality.is_phone();
-    let eye = cameras.iter().next().map(|t| t.translation());
-    let ahead = cameras.iter().next().filter(|_| quality.lean()).map(|t| *t.forward());
+    let eye = cameras.iter().next().map(|t| t.0.translation());
+    let ahead = cameras.iter().next().filter(|_| quality.lean()).map(|t| *t.0.forward());
+    let view = cameras.iter().next().filter(|_| quality.lean()).map(|t| *t.1);
     let (most, reach, shadowed) = (quality.lights(), quality.light_reach(), quality.light_shadows());
     let picked = lamps.picked.is_some_and(|(at, facing, m, r, s)| {
         let near = match (at, eye) {
@@ -5883,12 +5942,17 @@ fn sync_lights(
         lamps.all.iter().filter_map(|(id, _, _, look)| Some((*id, (*look)?))).collect();
     if let Some(eye) = eye {
         wanted.retain(|id, w| {
-            let keep = lamp_near(w.transform.translation - eye, w.range, reach, ahead);
+            let at = w.transform.translation;
+            let keep = lamp_near(at - eye, w.range, reach, ahead)
+                && view.is_none_or(|v| lamp_seen(&v, at, w.range, eye));
             if !keep {
                 dropped.insert(*id);
             }
             keep
         });
+        if let Some(from) = quality.merge_lamps_from() {
+            merge_lamps(&mut wanted, eye, from);
+        }
     }
     let few = wanted.is_empty() && points.is_empty() && spots.is_empty();
     let coarse = WEBGL || phone;
@@ -7508,6 +7572,56 @@ mod tests {
         assert!(!lamp_near(Vec3::new(0.0, 0.0, 12.0), 10.0, 160.0, ahead));
         assert!(lamp_near(Vec3::new(0.0, 0.0, 12.0), 10.0, 160.0, None));
         assert!(!lamp_near(Vec3::new(0.0, 0.0, -200.0), 10.0, 160.0, ahead));
+    }
+
+    #[test]
+    fn far_lamps_merge() {
+        let mut tree = InstanceTree::new();
+        let ids: Vec<InstanceId> = (0..4).map(|_| tree.create(ClassKind::PointLight, "L").unwrap()).collect();
+        let at = |x: f32, z: f32, spot: bool| Lamp {
+            spot,
+            transform: Transform::from_xyz(x, 2.0, z),
+            color: Color::WHITE,
+            brightness: 1.0,
+            range: 8.0,
+            angle: 90.0,
+            shadows: false,
+            near: 0.5,
+        };
+        let mut wanted: HashMap<InstanceId, Lamp> = [
+            (ids[0], at(2.0, 2.0, false)),
+            (ids[1], at(4.0, 4.0, false)),
+            (ids[2], at(100.0, 2.0, false)),
+            (ids[3], at(102.0, 4.0, false)),
+        ]
+        .into();
+        merge_lamps(&mut wanted, Vec3::new(100.0, 2.0, 0.0), 48.0);
+        assert_eq!(wanted.len(), 3);
+        let one = wanted[&ids[0]];
+        assert!((one.transform.translation - Vec3::new(3.0, 2.0, 3.0)).length() < 1e-4);
+        let power = one.brightness * one.range * one.range;
+        assert!((power - 128.0).abs() < 1e-2);
+        assert!(one.range >= 8.0 + 2.0_f32.sqrt());
+        assert_eq!(wanted[&ids[2]], at(100.0, 2.0, false));
+        wanted.insert(ids[1], at(4.0, 4.0, true));
+        wanted.remove(&ids[0]);
+        wanted.insert(ids[0], at(2.0, 2.0, false));
+        merge_lamps(&mut wanted, Vec3::new(100.0, 2.0, 0.0), 48.0);
+        assert_eq!(wanted.len(), 4);
+    }
+
+    #[test]
+    fn lamps_out_of_view_are_left_out() {
+        use bevy::camera::CameraProjection;
+        let lens = PerspectiveProjection { fov: 1.2, aspect_ratio: 16.0 / 9.0, ..default() };
+        let view = bevy::camera::primitives::Frustum(bevy::shape::ViewFrustum::from_clip_from_world(
+            &lens.get_clip_from_view(),
+        ));
+        assert!(lamp_seen(&view, Vec3::new(0.0, 0.0, -50.0), 8.0, Vec3::ZERO));
+        assert!(!lamp_seen(&view, Vec3::new(0.0, 0.0, 50.0), 8.0, Vec3::ZERO));
+        assert!(!lamp_seen(&view, Vec3::new(100.0, 0.0, -10.0), 8.0, Vec3::ZERO));
+        assert!(!lamp_seen(&view, Vec3::new(0.0, 100.0, -10.0), 8.0, Vec3::ZERO));
+        assert!(lamp_seen(&view, Vec3::new(0.0, 6.0, 4.0), 8.0, Vec3::ZERO));
     }
 
     #[test]
