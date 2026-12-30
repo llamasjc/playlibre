@@ -827,6 +827,8 @@ struct SleepGrid {
     /// Ones too big for cells (a script can make a part endlessly big),
     /// looked at by every moved part instead.
     huge: Vec<Sleeper>,
+    /// The box round all of them.
+    span: Option<(Vec3, Vec3)>,
     dirty: bool,
 }
 
@@ -1557,6 +1559,41 @@ impl Physics {
         let sleepers = self.rest.values().filter(|r| r.still >= SLEEP_STEPS).count();
         let asleep = sleepers > 0;
         let (turns, turn) = wake_turn(sleepers, self.since_wake_all);
+        let bounds = |id: InstanceId, grow: f32| {
+            let pos = tree.get_vec3(id, Property::Position)?;
+            let r = tree.get_vec3(id, Property::Size)?.length() * 0.5 + grow;
+            Some((pos - Vec3::new(r, r, r), pos + Vec3::new(r, r, r)))
+        };
+        if asleep && self.sleep_grid.dirty {
+            let grid = &mut self.sleep_grid;
+            grid.cells.clear();
+            grid.huge.clear();
+            grid.span = None;
+            grid.dirty = false;
+            for (id, r) in self.rest.iter_mut().filter(|(_, r)| r.still >= SLEEP_STEPS) {
+                r.listed = true;
+                let Some((lo, hi)) = bounds(*id, 0.0) else { continue };
+                grid.span =
+                    Some(grid.span.map_or((lo, hi), |(a, b)| (l(g(a).min(g(lo))), l(g(b).max(g(hi))))));
+                let (a, b) = (sleep_cell(lo), sleep_cell(hi));
+                if cells_between(a, b) > 512 {
+                    grid.huge.push((*id, lo, hi));
+                    continue;
+                }
+                for x in a.0..=b.0 {
+                    for y in a.1..=b.1 {
+                        for z in a.2..=b.2 {
+                            grid.cells.entry((x, y, z)).or_default().push((*id, lo, hi));
+                        }
+                    }
+                }
+            }
+        }
+        let span = self.sleep_grid.span;
+        let near = |id: InstanceId| {
+            let (Some((lo, hi)), Some((a, b))) = (bounds(id, 1.0), span) else { return true };
+            lo.x <= b.x && a.x <= hi.x && lo.y <= b.y && a.y <= hi.y && lo.z <= b.z && a.z <= hi.z
+        };
         let moved: Vec<InstanceId> = moved
             .iter()
             .chain(&stirred)
@@ -1564,11 +1601,14 @@ impl Physics {
             .copied()
             .filter(|id| match self.rest.get(id) {
                 Some(r) => r.still >= SLEEP_STEPS || !self.settling(*id),
-                None if self.settling(*id) && self.only_ticked(tree, *id) => false,
-                None => {
-                    tree.is_destroyed(*id).unwrap_or(true)
-                        || tree.get_bool(*id, Property::CanCollide) != Some(false)
-                }
+                None => match tree.is_destroyed(*id) {
+                    Ok(false) => {
+                        tree.get_bool(*id, Property::CanCollide) != Some(false)
+                            && near(*id)
+                            && !(self.settling(*id) && self.only_ticked(tree, *id))
+                    }
+                    _ => !(self.settling(*id) && self.only_ticked(tree, *id)),
+                },
             })
             .collect();
         let gravity = tree.get_number(tree.workspace(), Property::Gravity).map_or(GRAVITY, |g| g as f32);
@@ -1579,33 +1619,6 @@ impl Physics {
             || std::mem::take(&mut self.rules_changed);
         let mut woken = Vec::new();
         if !all && asleep {
-            let bounds = |id: InstanceId, grow: f32| {
-                let pos = tree.get_vec3(id, Property::Position)?;
-                let r = tree.get_vec3(id, Property::Size)?.length() * 0.5 + grow;
-                Some((pos - Vec3::new(r, r, r), pos + Vec3::new(r, r, r)))
-            };
-            if self.sleep_grid.dirty {
-                let grid = &mut self.sleep_grid;
-                grid.cells.clear();
-                grid.huge.clear();
-                grid.dirty = false;
-                for (id, r) in self.rest.iter_mut().filter(|(_, r)| r.still >= SLEEP_STEPS) {
-                    r.listed = true;
-                    let Some((lo, hi)) = bounds(*id, 0.0) else { continue };
-                    let (a, b) = (sleep_cell(lo), sleep_cell(hi));
-                    if cells_between(a, b) > 512 {
-                        grid.huge.push((*id, lo, hi));
-                        continue;
-                    }
-                    for x in a.0..=b.0 {
-                        for y in a.1..=b.1 {
-                            for z in a.2..=b.2 {
-                                grid.cells.entry((x, y, z)).or_default().push((*id, lo, hi));
-                            }
-                        }
-                    }
-                }
-            }
             let grid = &self.sleep_grid;
             let mut seen = HashSet::new();
             for id in &moved {
