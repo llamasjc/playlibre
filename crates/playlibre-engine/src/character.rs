@@ -201,6 +201,7 @@ pub(crate) fn sits_on_head(tree: &InstanceTree, part: InstanceId) -> bool {
 fn dress(
     tree: &InstanceTree,
     hats: &mut Vec<HatRead>,
+    colored: &mut Option<u64>,
     model: InstanceId,
     head: InstanceId,
     limbs: &Limbs,
@@ -210,6 +211,23 @@ fn dress(
     for &child in tree.children(model).unwrap_or(&[]) {
         match tree.class(child) {
             Ok(ClassKind::BodyColors) => {
+                let parts = [
+                    child,
+                    head,
+                    limbs.torso,
+                    limbs.left_arm,
+                    limbs.right_arm,
+                    limbs.left_leg,
+                    limbs.right_leg,
+                ];
+                let key = parts.iter().fold(0u64, |h, id| {
+                    let n = id.to_bits() ^ tree.still_revision(*id).unwrap_or(0).rotate_left(17);
+                    (h.rotate_left(5) ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                });
+                if *colored == Some(key) {
+                    continue;
+                }
+                let before = out.0.len();
                 for (property, part) in [
                     (Property::HeadColor, head),
                     (Property::TorsoColor, limbs.torso),
@@ -224,6 +242,7 @@ fn dress(
                         out.0.push(Write::Color(part, color));
                     }
                 }
+                *colored = (out.0.len() == before).then_some(key);
             }
             Ok(ClassKind::Accessory) => {
                 let Some((at, facing)) = out.pose(tree, head) else { continue };
@@ -438,6 +457,26 @@ pub(crate) fn is_body(tree: &InstanceTree, model: InstanceId) -> bool {
         })
 }
 
+/// A number that stays the same while [`is_body`] does for `model`, when
+/// the model alone decides it.
+pub(crate) fn body_key(tree: &InstanceTree, model: InstanceId) -> Option<u64> {
+    let mut h = 0u64;
+    for &id in tree.children(model).ok()? {
+        let n = id.to_bits() ^ tree.still_revision(id).unwrap_or(0).rotate_left(17);
+        h = (h.rotate_left(5) ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    Some(h)
+}
+
+pub(crate) fn body_decided_by_model(tree: &InstanceTree, model: InstanceId) -> bool {
+    find_rig(tree, model).is_none()
+        || tree
+            .find_first_child(model, names::ROOT_PART)
+            .ok()
+            .flatten()
+            .is_some_and(|root| tree.get_bool(root, Property::Anchored) == Some(false))
+}
+
 /// The root part that moves `part`, when it is a limb or the head of a body.
 pub fn body_root(tree: &InstanceTree, part: InstanceId) -> Option<InstanceId> {
     use part_names::*;
@@ -572,6 +611,7 @@ pub struct Body {
     root: Option<InstanceId>,
     joints: [Option<JointRead>; 6],
     hats: Vec<HatRead>,
+    colored: Option<u64>,
     last: Option<(Vec3, f32, Pose)>,
     scripted: bool,
     seen: Option<u64>,
@@ -841,7 +881,7 @@ pub fn plan_body(
         place_eyes(tree, &mut out, head, head_cf, limbs);
     }
     if let Some(model) = model {
-        dress(tree, &mut body.hats, model, head, limbs, &mut out);
+        dress(tree, &mut body.hats, &mut body.colored, model, head, limbs, &mut out);
         out.1 = again && !body.scripted;
     }
     Some(out)
@@ -894,7 +934,7 @@ pub fn stick_to_head(tree: &mut InstanceTree, model: InstanceId) -> Vec<Instance
     let Some(head_cf) = tree.part_cframe(head) else { return Vec::new() };
     let mut plan = Plan::default();
     place_eyes(tree, &mut plan, head, head_cf, &limbs);
-    dress(tree, &mut Vec::new(), model, head, &limbs, &mut plan);
+    dress(tree, &mut Vec::new(), &mut None, model, head, &limbs, &mut plan);
     plan.apply(tree);
     let mut on_head = vec![limbs.left_eye, limbs.right_eye];
     for accessory in tree.children(model).map(<[InstanceId]>::to_vec).unwrap_or_default() {

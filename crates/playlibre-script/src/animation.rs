@@ -187,12 +187,11 @@ fn with_track<R>(lua: &Lua, id: u64, f: impl FnOnce(&mut Track, f64) -> R) -> ml
     let host = host(lua);
     let now = host.clock.get();
     let mut tracks = host.animations.borrow_mut();
-    let track = tracks
+    let at = tracks
         .tracks
-        .iter_mut()
-        .find(|t| t.id == id)
-        .ok_or_else(|| runtime_err("that animation track is gone"))?;
-    Ok(f(track, now))
+        .binary_search_by_key(&id, |t| t.id)
+        .map_err(|_| runtime_err("that animation track is gone"))?;
+    Ok(f(&mut tracks.tracks[at], now))
 }
 
 /// A track, as scripts see it.
@@ -501,12 +500,12 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
         let humanoid = humanoid_of(lua, this)?;
         let host = host(lua);
         let tracks = host.animations.borrow();
-        let ids: Vec<u64> = tracks
-            .tracks
-            .iter()
-            .filter(|t| t.humanoid == humanoid && t.playing && !t.stopping)
-            .map(|t| t.id)
-            .collect();
+        let mut ids: Vec<u64> = Vec::new();
+        tracks.of(humanoid, |t| {
+            if t.playing && !t.stopping {
+                ids.push(t.id);
+            }
+        });
         Ok(ids.into_iter().map(|id| LuaTrack::new(id, &tracks.held)).collect::<Vec<_>>())
     })?;
     lua.set_named_registry_value(PLAYING_KEY, playing)?;

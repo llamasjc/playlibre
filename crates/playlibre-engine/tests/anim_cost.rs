@@ -92,6 +92,14 @@ const NPCS: &str = r#"
             h.Died:Connect(function() end)
         end
     end
+    if CHURN then
+        game:GetService("RunService").Heartbeat:Connect(function()
+            local p = Instance.new("Part")
+            p.Anchored = true
+            p.Parent = workspace
+            task.defer(p.Destroy, p)
+        end)
+    end
     print("ready")
 "#;
 
@@ -105,10 +113,12 @@ fn animation_cost() {
     let count = std::env::var("NPCS").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(80);
     let watch = std::env::var("WATCH").is_ok_and(|w| w == "1");
     let still = std::env::var("STILL").is_ok_and(|w| w == "1");
+    let churn = std::env::var("CHURN").is_ok_and(|w| w == "1");
     let source = NPCS
         .replace("or 80", &format!("or {count}"))
         .replace("if WATCH then", &format!("if {watch} then"))
-        .replace("if STILL then", &format!("if {still} then"));
+        .replace("if STILL then", &format!("if {still} then"))
+        .replace("if CHURN then", &format!("if {churn} then"));
     tree.set(id, Property::Source, PropertyValue::String(source)).unwrap();
     let mut session = start_on(tree, true).unwrap();
     for _ in 0..10 {

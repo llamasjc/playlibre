@@ -207,7 +207,7 @@ struct View {
     scale: Vec3,
     lift: f32,
     mesh: Handle<Mesh>,
-    bound: u64,
+    bound: (Option<InstanceId>, u64),
 }
 
 #[derive(Resource, Default)]
@@ -258,6 +258,11 @@ fn to_transform(cf: CFrame) -> Transform {
 
 fn to_mat(cf: CFrame) -> Mat4 {
     to_transform(cf).to_matrix()
+}
+
+fn bound(tree: &playlibre_instance::InstanceTree, part: InstanceId) -> (Option<InstanceId>, u64) {
+    let wearer = skin::wearer(tree, part);
+    (wearer, tree.watch_descendants(wearer.unwrap_or(part)))
 }
 
 type PartQuery<'w, 's> = Query<
@@ -394,7 +399,7 @@ pub(crate) fn draw_skins(
                 scale,
                 lift,
                 mesh,
-                bound: tree.workspace_structure(),
+                bound: bound(&tree, part),
             },
         );
     }
@@ -404,11 +409,11 @@ pub(crate) fn draw_skins(
         .next()
         .filter(|_| quality.as_ref().is_some_and(|q| q.lean()))
         .map(|t| crate::thin::Eye::new(iv(t.translation()), iv(*t.forward())));
-    let structure = tree.workspace_structure();
     let turn = skins.frame % 60;
     let mut hide: Vec<Entity> = Vec::new();
     for (entity, view) in skins.views.iter_mut() {
-        if view.bound != structure || entity.to_bits() % 60 == turn {
+        let now = bound(&tree, view.part);
+        if view.bound != now || entity.to_bits() % 60 == turn {
             let names: Vec<String> = view.model.bones.iter().map(|(n, _)| n.clone()).collect();
             let follows = skin::bind(&tree, view.part, &names);
             let rig = skin::Rig::new(&tree, &follows);
@@ -416,7 +421,7 @@ pub(crate) fn draw_skins(
                 view.rig = rig;
             }
             view.follows = follows;
-            view.bound = structure;
+            view.bound = now;
             let lift = skin::layer_lift(&tree, view.part).unwrap_or(0.0);
             if lift != view.lift
                 && let Some(mut m) = meshes.get_mut(&view.mesh)

@@ -193,7 +193,7 @@ fn in_world(tree: &InstanceTree, id: InstanceId) -> bool {
 
 #[derive(Debug, Default)]
 struct Joints {
-    motors: Vec<InstanceId>,
+    turning: Vec<InstanceId>,
     /// Each part's joints with C0 and C1: (joint, other part, this is Part0).
     links: HashMap<InstanceId, Vec<(InstanceId, InstanceId, bool)>>,
     /// Parts a `WeldConstraint` holds together, both ways.
@@ -204,6 +204,7 @@ struct Joints {
     /// Every part a joint names, and whether it is in the workspace.
     ends: HashMap<InstanceId, bool>,
     rigs: HashMap<InstanceId, bool>,
+    rig_keys: HashMap<InstanceId, u64>,
     structure: u64,
     moved: (u64, usize),
     touched: (u64, usize),
@@ -288,7 +289,7 @@ impl Joints {
         let mut bodies: Vec<InstanceId> = bodies.into_iter().collect();
         bodies.sort();
         Self {
-            motors: tree.descendants_of_class(within, ClassKind::Motor6D),
+            turning: tree.descendants_of_class(within, ClassKind::Motor6D),
             links,
             rigid,
             bodies,
@@ -296,6 +297,7 @@ impl Joints {
             keys,
             ends,
             rigs,
+            rig_keys: HashMap::new(),
             structure: tree.workspace_structure(),
             moved: (tree.moved_epoch(), tree.moved_len()),
             touched: (tree.touched_epoch(), tree.touched_len()),
@@ -317,15 +319,32 @@ impl Joints {
             return false;
         }
         for id in touched {
-            if self.keys.get(id).is_some_and(|k| *k != joint_key(tree, *id)) {
-                return false;
+            if let Some(k) = self.keys.get(id) {
+                if *k != joint_key(tree, *id) {
+                    return false;
+                }
+                self.turning.push(*id);
             }
             if let Some(group) = self.group_of.get(id) {
                 self.posed[*group] = None;
             }
         }
         self.touched.1 = tree.touched_len();
-        self.rigs.iter().all(|(model, body)| crate::character::is_body(tree, *model) == *body)
+        let keys = &mut self.rig_keys;
+        self.rigs.iter().all(|(model, body)| {
+            let key = crate::character::body_key(tree, *model);
+            if key.is_some() && keys.get(model) == key.as_ref() {
+                return true;
+            }
+            if crate::character::is_body(tree, *model) != *body {
+                return false;
+            }
+            match key.filter(|_| crate::character::body_decided_by_model(tree, *model)) {
+                Some(key) => keys.insert(*model, key),
+                None => keys.remove(model),
+            };
+            true
+        })
     }
 
     /// Whether what came, went or was put elsewhere in the workspace leaves
@@ -362,7 +381,14 @@ impl Joints {
     ) -> (Vec<InstanceId>, Vec<InstanceId>) {
         let mut held = Vec::new();
         let mut on_heads = Vec::new();
-        for &motor in self.motors.iter().filter(|m| ours(**m)) {
+        let mut turning = std::mem::take(&mut self.turning);
+        turning.sort_unstable();
+        turning.dedup();
+        for motor in turning {
+            if !ours(motor) {
+                self.turning.push(motor);
+                continue;
+            }
             let now = tree.get_number(motor, Property::CurrentAngle).unwrap_or(0.0);
             let want = tree.get_number(motor, Property::DesiredAngle).unwrap_or(0.0);
             if want == now {
@@ -371,6 +397,9 @@ impl Joints {
             let step =
                 tree.get_number(motor, Property::MaxVelocity).unwrap_or(0.0).abs() * f64::from(dt) * 60.0;
             let next = now + crate::clamp_lenient(want - now, -step, step);
+            if next != want {
+                self.turning.push(motor);
+            }
             if next != now {
                 let _ = tree.set(motor, Property::CurrentAngle, PropertyValue::Number(next));
                 if let Some(group) = self.group_of.get(&motor) {

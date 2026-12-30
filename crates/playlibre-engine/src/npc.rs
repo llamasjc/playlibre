@@ -55,7 +55,7 @@ impl Made {
     fn state(tree: &InstanceTree, model: InstanceId) -> (u64, u64) {
         let children = tree.children(model).unwrap_or(&[]);
         let newest = children.iter().filter_map(|c| tree.still_revision(*c).ok()).max();
-        (tree.workspace_structure(), newest.unwrap_or(0))
+        (tree.watch_descendants(model), newest.unwrap_or(0))
     }
 
     fn find(tree: &InstanceTree, model: InstanceId, root: InstanceId, state: (u64, u64)) -> Self {
