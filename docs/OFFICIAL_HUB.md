@@ -35,7 +35,8 @@ For a private repository, add `--token <a token that can read it>`.
 
 ### Updates
 
-Every 10 minutes the server looks at `main` on GitHub. When it has changed,
+Every 10 minutes the server looks at `main` on GitHub. When it has changed
+and nobody is playing (or after 6 hours of waiting),
 it builds it in `~/playlibre`, backs the database up
 (`backups/before-main-<commit>.sqlite.zst`), sets itself up again with that
 version's own `setup-hub.sh`, and checks the Hub answers. If it doesn't

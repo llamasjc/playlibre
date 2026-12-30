@@ -26,6 +26,7 @@ UPDATE_FROM=releases
 SOURCE_USER=""
 SOURCE_DIR=""
 GAME_SERVERS=yes
+HOLD_MINUTES=360
 . "$conf"
 [ -n "$REPO" ] || { echo "No REPO in $conf, so there is nothing to update from."; exit 0; }
 
@@ -75,6 +76,18 @@ skipped() { [ "$1" = "$(cat "$state/skipped" 2>/dev/null || true)" ] && [ -n "$(
 # place as version $2, and keeps it only if it answers.
 install_hub() {
     local dir="$1" version="$2"
+    if [ "$by_hand" = no ]; then
+        local playing
+        playing="$(curl -fsS -m 5 http://127.0.0.1:7430/ 2>/dev/null | jq -r '.players // 0' 2>/dev/null || true)"
+        if [ "${playing:-0}" -gt 0 ] 2>/dev/null; then
+            [ -f "$state/held" ] || touch "$state/held"
+            if [ -z "$(find "$state/held" -mmin +"$HOLD_MINUTES")" ]; then
+                log "waiting to install $version: $playing playing"
+                exit 0
+            fi
+        fi
+    fi
+    rm -f "$state/held"
     log "installing $version"
     # A copy of everything first: a new Hub may change the database when it starts.
     if [ -f /var/lib/playlibre/hub.sqlite ]; then
