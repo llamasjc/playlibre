@@ -2862,11 +2862,9 @@ impl GraphicsQuality {
         }
     }
 
-    /// Whether edges are smoothed. On a computer automatic never goes below
-    /// the levels that do: it costs far less than what the levels above add,
-    /// and jagged edges show more than any of it.
+    /// Whether edges are smoothed: on a computer at every level.
     pub fn smoothing(&self) -> bool {
-        self.look() >= if self.phone { 8 } else { 2 }
+        !self.phone || self.look() >= 8
     }
 
     fn look(&self) -> u8 {
@@ -3009,7 +3007,7 @@ impl GraphicsQuality {
     }
 
     pub fn render_share(&self) -> f32 {
-        if self.phone || self.every_pixel() {
+        if !self.software {
             return 1.0;
         }
         match self.level {
@@ -3020,20 +3018,14 @@ impl GraphicsQuality {
         }
     }
 
-    /// Whether automatic draws every pixel: always, on a computer with a
-    /// graphics card.
-    fn every_pixel(&self) -> bool {
-        self.auto && !self.phone && !self.software && !self.browser
-    }
-
     /// On a phone or tablet, how many pixels the 3D view draws for each
     /// point of the screen (menus and text stay at the screen's own). A
     /// phone's screen packs in three or more; the 3D view looks much the
     /// same at far fewer, and each one it skips is time saved. A phone with
     /// slow frames draws down to 0.7 of that before dropping a level.
-    /// `None` on a computer outside a browser: the 3D view draws every pixel.
+    /// `None` on a computer: the 3D view draws every pixel.
     pub fn render_density(&self) -> Option<f32> {
-        (self.phone || self.browser || WEB && !self.every_pixel()).then(|| self.density())
+        self.phone.then(|| self.density())
     }
 
     fn density(&self) -> f32 {
@@ -7061,7 +7053,7 @@ mod tests {
         let mut weak = GraphicsQuality::default();
         weak.weak_card();
         assert_eq!(weak.render_share(), 1.0);
-        assert_eq!(GraphicsQuality::new(false, 1).render_share(), 0.5);
+        assert_eq!(GraphicsQuality::new(false, 1).render_share(), 1.0);
         let mut cpu = GraphicsQuality::default();
         cpu.software();
         for _ in 0..30_000 {
@@ -7071,14 +7063,14 @@ mod tests {
     }
 
     #[test]
-    fn browsers_drop_to_fewer_pixels() {
+    fn browsers_drop_levels_but_keep_every_pixel() {
         let mut q = GraphicsQuality::default().browser();
         assert_eq!(q.level, 4);
         for _ in 0..(20 * 30) {
             q.frame(1.0 / 20.0);
         }
         assert_eq!(q.level, 1);
-        assert_eq!((q.render_share(), q.render_density()), (0.5, Some(1.0)));
+        assert_eq!((q.render_share(), q.render_density()), (1.0, None));
         q.set(true, 6);
         assert!(q.browser);
         let mut fixed = GraphicsQuality::new(false, 10).browser();
@@ -7261,7 +7253,7 @@ mod tests {
             fixed.frame(1.0 / 200.0);
         }
         assert_eq!(fixed.level, 1);
-        assert!(!fixed.shadows() && !fixed.smoothing() && fixed.lights() == 0);
+        assert!(!fixed.shadows() && fixed.smoothing() && fixed.lights() == 0);
     }
 
     #[test]
@@ -7616,7 +7608,7 @@ mod tests {
         assert!(mid.smoothing() && !mid.msaa());
         let top = GraphicsQuality::new(false, 8);
         assert!(top.smoothing() && top.msaa());
-        assert!(!GraphicsQuality::new(false, 1).smoothing());
+        assert!(GraphicsQuality::new(false, 1).smoothing());
         assert!(GraphicsQuality::new(false, 2).smoothing() && !GraphicsQuality::new(false, 5).smaa());
         assert!(mid.smaa() && !top.smaa());
         assert!(!GraphicsQuality::new(false, 10).phone().smaa());

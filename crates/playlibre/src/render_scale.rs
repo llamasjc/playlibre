@@ -1,5 +1,6 @@
 //! Drawing the 3D view with fewer pixels than the screen has, on phones,
-//! tablets and at the lowest picked levels (see [`GraphicsQuality::render_density`]).
+//! tablets, without a graphics card and in slow browsers (see
+//! [`GraphicsQuality::render_density`]).
 //!
 //! The 3D camera then draws into a picture the shape of the window but
 //! smaller, which the UI lays under itself stretched to fill the 3D view.
@@ -44,7 +45,7 @@ impl Default for Fit {
 
 #[allow(dead_code)]
 impl Fit {
-    pub const LOWEST: f32 = 0.5;
+    pub const LOWEST: f32 = 0.75;
     const STEP: f32 = 0.05;
 
     pub fn frame(&mut self, dt: f32, draw: f32, ready: f32, goal: f32) -> bool {
