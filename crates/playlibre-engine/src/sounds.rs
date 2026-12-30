@@ -724,11 +724,16 @@ struct Files {
     loading: HashMap<String, Task<Option<Clip>>>,
     unpacked: usize,
     seen: crate::pictures::Seen,
+    warned: u32,
 }
 
 /// The most bytes of unpacked sound kept, and files loaded at a time before
 /// they are played.
-const MOST_UNPACKED: usize = if cfg!(target_arch = "wasm32") { 16 << 20 } else { 64 << 20 };
+const MOST_UNPACKED: usize = if cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios")) {
+    16 << 20
+} else {
+    64 << 20
+};
 const AHEAD: usize = if cfg!(target_arch = "wasm32") { 1 } else { 2 };
 
 fn spawn<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Task<T> {
@@ -750,6 +755,12 @@ impl Files {
             }
             crate::pictures::Forget::Nothing => {}
         }
+        let warned = crate::memory_low();
+        if self.warned != warned {
+            self.warned = warned;
+            self.loaded.retain(|_, clip| clip.as_ref().is_none_or(|c| Arc::strong_count(c) > 1));
+            self.unpacked = unpacked_in(&self.loaded);
+        }
         let Files { loaded, loading, unpacked, .. } = self;
         loading.retain(|name, task| {
             if !task.is_finished() {
@@ -758,7 +769,10 @@ impl Files {
             let mut clip = block_on(poll_once(task)).flatten();
             match &mut clip {
                 Some(clip) => {
-                    let size = clip.samples.as_ref().map_or(0, |s| s.len() * 2);
+                    let size = unpacked_size(clip);
+                    if *unpacked + size > MOST_UNPACKED {
+                        *unpacked -= make_room(loaded, *unpacked + size - MOST_UNPACKED);
+                    }
                     if *unpacked + size > MOST_UNPACKED {
                         clip.samples = None;
                     } else {
@@ -788,6 +802,28 @@ impl Files {
         }
         None
     }
+}
+
+fn unpacked_size(clip: &Clip) -> usize {
+    clip.samples.as_ref().map_or(0, |s| s.len() * 2)
+}
+
+fn unpacked_in(loaded: &HashMap<String, Option<Arc<Clip>>>) -> usize {
+    loaded.values().flatten().map(|c| unpacked_size(c)).sum()
+}
+
+fn make_room(loaded: &mut HashMap<String, Option<Arc<Clip>>>, wanted: usize) -> usize {
+    let mut freed = 0;
+    for clip in loaded.values_mut().flatten() {
+        if freed >= wanted {
+            break;
+        }
+        if let Some(clip) = Arc::get_mut(clip) {
+            freed += unpacked_size(clip);
+            clip.samples = None;
+        }
+    }
+    freed
 }
 
 /// How one sound should be playing right now.

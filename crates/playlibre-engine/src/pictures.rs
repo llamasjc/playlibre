@@ -1313,6 +1313,10 @@ impl<K> Default for Loads<K> {
 
 #[cfg(feature = "view")]
 impl<K: Clone + Eq + std::hash::Hash> Loads<K> {
+    pub(crate) fn forget_unused(&mut self) {
+        self.loaded.retain(|_, p| p.as_ref().is_none_or(crate::view::in_use));
+    }
+
     pub(crate) fn forget(&mut self, forget: Forget) {
         match forget {
             Forget::All => {

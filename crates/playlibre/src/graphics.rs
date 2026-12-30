@@ -127,6 +127,7 @@ pub fn fit_pictures(
     if now != *warnings {
         *warnings = now;
         stream.budget = (stream.budget / 2).max(LEAST);
+        playlibre_engine::MEMORY_LOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let Some(adapter) = adapter.filter(|_| !*done) else { return };
     *done = true;

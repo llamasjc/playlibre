@@ -4002,14 +4002,21 @@ fn forget_unused_materials(
     mut textured: ResMut<MeshTextures>,
     mut surfaces: ResMut<crate::surfaces::SurfacePictures>,
     mut frame: Local<u32>,
+    mut warned: Local<u32>,
 ) {
     *frame = frame.wrapping_add(1);
-    if !frame.is_multiple_of(300) {
+    let low = crate::memory_low();
+    if !frame.is_multiple_of(300) && *warned == low {
         return;
     }
-    shared.0.retain(|_, h| in_use(h));
-    textured.materials.retain(|_, h| in_use(h));
-    surfaces.forget_unused();
+    let passes = if *warned == low { 1 } else { 2 };
+    *warned = low;
+    for _ in 0..passes {
+        textured.loaded.retain(|_, h| h.as_ref().is_none_or(in_use));
+        shared.0.retain(|_, h| in_use(h));
+        textured.materials.retain(|_, h| in_use(h));
+        surfaces.forget_unused();
+    }
 }
 
 impl SharedMaterials {
@@ -6221,6 +6228,8 @@ struct DecalPictures {
     loads: crate::pictures::Loads<(String, bool)>,
     waiting: FastSet<InstanceId>,
     materials: HashMap<DecalKey, Handle<DecalMaterial>>,
+    frame: u32,
+    warned: u32,
 }
 
 /// A decal's look, rounded to what can be told apart on screen.
@@ -6370,6 +6379,16 @@ fn sync_decals(
             stream.add(handle.id(), name, image.sampler.clone(), image, full);
         })
     };
+    pictures.frame = pictures.frame.wrapping_add(1);
+    let low = crate::memory_low();
+    if pictures.frame.is_multiple_of(300) || pictures.warned != low {
+        let passes = if pictures.warned == low { 1 } else { 2 };
+        pictures.warned = low;
+        for _ in 0..passes {
+            pictures.loads.forget_unused();
+            pictures.materials.retain(|_, h| in_use(h));
+        }
+    }
     let full = sync.tree != tree_ptr
         || sync.epoch != epoch
         || tree.touched_len() < sync.read

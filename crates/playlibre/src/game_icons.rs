@@ -1,6 +1,6 @@
 //! Games' own icons, from the Hub, drawn where the made-up picture of a
-//! game's blocks goes when it has none. Each icon is fetched once, in the
-//! background, and kept.
+//! game's blocks goes when it has none. Each icon is fetched in the
+//! background.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -16,6 +16,34 @@ type Fetched = Arc<Mutex<HashMap<String, Option<Sizes>>>>;
 thread_local! {
     static TEXTURES: std::cell::RefCell<HashMap<(String, usize), egui::TextureHandle>> =
         std::cell::RefCell::new(HashMap::new());
+    static DRAWN: std::cell::RefCell<HashMap<String, u64>> = std::cell::RefCell::new(HashMap::new());
+    static WARNED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+const MOST: usize = if crate::MOBILE { 48 } else { 256 };
+
+fn trim(all: &mut HashMap<String, Option<Sizes>>, pass: u64) {
+    let low = playlibre_engine::MEMORY_LOW.load(std::sync::atomic::Ordering::Relaxed);
+    let warned = WARNED.replace(low) != low;
+    let kept = all.values().filter(|s| s.is_some()).count();
+    if kept <= MOST && !warned {
+        return;
+    }
+    DRAWN.with_borrow_mut(|drawn| {
+        let mut old: Vec<(u64, String)> = all
+            .iter()
+            .filter(|(_, s)| s.is_some())
+            .map(|(key, _)| (drawn.get(key).copied().unwrap_or(0), key.clone()))
+            .filter(|(at, _)| *at + 1 < pass)
+            .collect();
+        old.sort_unstable();
+        let extra = if warned { old.len() } else { kept - MOST };
+        for (_, key) in old.into_iter().take(extra) {
+            all.remove(&key);
+            drawn.remove(&key);
+            TEXTURES.with_borrow_mut(|t| t.retain(|(k, _), _| *k != key));
+        }
+    });
 }
 
 fn fetched() -> &'static Fetched {
@@ -72,6 +100,8 @@ fn icon(ctx: &egui::Context, game_id: &str, media: &[MediaRef], pixels: f32) -> 
             None
         }
         Some(Some(sizes)) => {
+            let pass = ctx.cumulative_pass_nr();
+            DRAWN.with_borrow_mut(|d| d.insert(key.clone(), pass));
             // The smallest that isn't blown up by much.
             let which = sizes.iter().rposition(|(s, _)| s[1] as f32 >= pixels * 0.85).unwrap_or(0);
             let (size, rgba) = &sizes[which];
@@ -83,6 +113,7 @@ fn icon(ctx: &egui::Context, game_id: &str, media: &[MediaRef], pixels: f32) -> 
                 });
                 made.clone()
             });
+            trim(&mut all, pass);
             Some(texture)
         }
         Some(None) => None,

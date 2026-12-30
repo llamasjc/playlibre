@@ -449,6 +449,7 @@ pub struct PlaySession {
     /// destroyed instances were looked for, and those found (see
     /// [`tidy`](Self::tidy)).
     tidy_steps: u32,
+    warned: u32,
     beat: crate::beat::Beat,
     /// What scripts want of the mouse, as last asked, and at which beat.
     mouse_asked: std::cell::Cell<Option<(u32, playlibre_script::MouseBehavior)>>,
@@ -569,6 +570,7 @@ impl PlaySession {
             mouse_asked: std::cell::Cell::new(None),
             icon_asked: std::cell::RefCell::new(None),
             tidy_steps: 0,
+            warned: crate::memory_low(),
             tidied_to: 0,
             changes: Vec::new(),
             script_writes: None,
@@ -2355,6 +2357,11 @@ impl PlaySession {
     pub fn step(&mut self, dt: f32, input: CharacterInput) {
         if self.runtime.debug_pause().is_some() {
             return;
+        }
+        let low = crate::memory_low();
+        if self.warned != low {
+            self.warned = low;
+            self.runtime.collect_garbage();
         }
         if let Some(feed) = &mut self.feed {
             feed.pump(dt);

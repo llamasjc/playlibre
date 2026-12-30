@@ -147,6 +147,12 @@ pub use character::{Character, CharacterInput};
 pub use net::{SharedInstance, SharedValue};
 pub use session::{Blast, FrameTimes, LogEntry, LogLevel, PlaySession};
 
+pub static MEMORY_LOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn memory_low() -> u32 {
+    MEMORY_LOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `x` held between `lo` and `hi`, never panicking as `clamp` does: limits
 /// come from games (a NaN, or a lower limit above the upper one), and a game
 /// mustn't stop over them. A NaN limit holds nothing back on that side, and

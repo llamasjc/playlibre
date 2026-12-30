@@ -589,6 +589,7 @@ pub(crate) struct MeshFiles {
     /// player ever passed.
     idle: std::collections::HashSet<String>,
     idle_tangents: std::collections::HashSet<String>,
+    warned: u32,
 }
 
 /// How many frames apart unused models are looked for.
@@ -717,6 +718,13 @@ impl MeshFiles {
         let forget = self.seen.check();
         self.forget(forget);
         self.polls += 1;
+        let warned = crate::memory_low();
+        if self.warned != warned {
+            self.warned = warned;
+            self.polls = 0;
+            self.sweep();
+            self.sweep();
+        }
         if self.polls >= SWEEP {
             self.polls = 0;
             self.sweep();
