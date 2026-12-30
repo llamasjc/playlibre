@@ -187,21 +187,28 @@ type Point = ([f32; 3], [f32; 3]);
 fn coarse_cube(voxels: &Voxels, origin: (i32, i32, i32), side: i32, scale: i32) -> Vec<Option<Material>> {
     let fine_side = side * scale;
     let fine = voxels.cube((origin.0 * scale, origin.1 * scale, origin.2 * scale), fine_side);
-    let at = |x: i32, y: i32, z: i32| fine[((y * fine_side + z) * fine_side + x) as usize];
+    let fine: Vec<Option<Material>> = fine.into_iter().map(|m| m.filter(|m| *m != Material::Water)).collect();
+    let at = |x: i32, y: i32, z: i32| ((y * fine_side + z) * fine_side + x) as usize;
     let half = (scale * scale * scale / 2).max(1);
-    let mut out = vec![None; (side * side * side) as usize];
+    let (s, n) = (scale as usize, side as usize);
+    let mut ground = vec![0u16; n * n * n];
+    for fy in 0..fine_side {
+        for fz in 0..fine_side {
+            let row = &fine[at(0, fy, fz)..at(0, fy, fz) + fine_side as usize];
+            let out = ((fy / scale) as usize * n + (fz / scale) as usize) * n;
+            for (x, cells) in row.chunks_exact(s).enumerate() {
+                ground[out + x] += cells.iter().filter(|m| m.is_some()).count() as u16;
+            }
+        }
+    }
+    let mut out = vec![None; n * n * n];
     let mut tally: Vec<(Material, i32)> = Vec::with_capacity(8);
     for y in 0..side {
         for z in 0..side {
             for x in 0..side {
-                let mut ground = 0;
-                for dy in 0..scale {
-                    for dz in 0..scale {
-                        for dx in 0..scale {
-                            let m = at(x * scale + dx, y * scale + dy, z * scale + dz);
-                            ground += i32::from(m.is_some_and(|m| m != Material::Water));
-                        }
-                    }
+                let i = ((y * side + z) * side + x) as usize;
+                if i32::from(ground[i]) < half {
+                    continue;
                 }
                 // The material on top: looked for from the rough cell above
                 // down, since ground too thin to fill the one above (grass
@@ -210,12 +217,11 @@ fn coarse_cube(voxels: &Voxels, origin: (i32, i32, i32), side: i32, scale: i32) 
                 let reach = (2 * scale).min(fine_side - y * scale);
                 for dy in (0..reach).rev() {
                     for dz in 0..scale {
-                        for dx in 0..scale {
-                            let m = at(x * scale + dx, y * scale + dy, z * scale + dz);
-                            let Some(m) = m.filter(|m| *m != Material::Water) else { continue };
-                            match tally.iter_mut().find(|t| t.0 == m) {
+                        let from = at(x * scale, y * scale + dy, z * scale + dz);
+                        for m in fine[from..from + s].iter().flatten() {
+                            match tally.iter_mut().find(|t| t.0 == *m) {
                                 Some(t) => t.1 += 1,
-                                None => tally.push((m, 1)),
+                                None => tally.push((*m, 1)),
                             }
                         }
                     }
@@ -223,9 +229,7 @@ fn coarse_cube(voxels: &Voxels, origin: (i32, i32, i32), side: i32, scale: i32) 
                         break;
                     }
                 }
-                if ground >= half {
-                    out[((y * side + z) * side + x) as usize] = tally.iter().max_by_key(|t| t.1).map(|t| t.0);
-                }
+                out[i] = tally.iter().max_by_key(|t| t.1).map(|t| t.0);
             }
         }
     }
@@ -879,15 +883,21 @@ fn draw_groups(voxels: &Voxels, groups: &[GroupChunks]) -> Vec<GroupDrawing> {
 
 /// Which level of detail a terrain mesh is drawn at (see [`LEVELS`]).
 #[derive(Component)]
-pub(crate) struct TerrainLevel(u32);
+pub(crate) struct TerrainLevel(u32, (i32, i32));
 
 /// How far from the camera a level of detail is drawn: up close the
 /// terrain's own cells, from `near` studs level 1, from `far` level 2.
-/// Each change fades over a tenth of its distance.
-fn level_range(level: u32, (near, far): (f32, f32)) -> bevy::camera::visibility::VisibilityRange {
+/// Each change fades over a tenth of its distance. Until a group's own
+/// cells are `grounded`, level 1 is drawn up close too.
+fn level_range(
+    level: u32,
+    (near, far): (f32, f32),
+    grounded: bool,
+) -> bevy::camera::visibility::VisibilityRange {
     let fade = |d: f32| d..d * 1.1;
     let (start, end) = match level {
         0 => (0.0..0.0, fade(near)),
+        1 if !grounded => (0.0..0.0, fade(far)),
         1 => (fade(near), fade(far)),
         _ => (fade(far), 1.0e7..1.0e7),
     };
@@ -897,7 +907,7 @@ fn level_range(level: u32, (near, far): (f32, f32)) -> bevy::camera::visibility:
 const KEEP: f32 = 48.0;
 const LOOK_AGAIN: f32 = 16.0;
 
-fn levels_wanted(group: (i32, i32), eyes: &[Vec3], ranges: (f32, f32)) -> u8 {
+fn levels_wanted(group: (i32, i32), eyes: &[Vec3], ranges: (f32, f32), grounded: bool) -> u8 {
     if eyes.is_empty() {
         return u8::MAX;
     }
@@ -906,13 +916,24 @@ fn levels_wanted(group: (i32, i32), eyes: &[Vec3], ranges: (f32, f32)) -> u8 {
     for eye in eyes {
         let d = middle.distance(*eye);
         for level in 0..=LEVELS {
-            let range = level_range(level, ranges);
+            let range = level_range(level, ranges, grounded);
             if d >= range.start_margin.start - KEEP && d <= range.end_margin.end + KEEP {
                 wanted |= 1 << level;
             }
         }
     }
     wanted
+}
+
+/// Studs past where a group's own cells stop being drawn that they are
+/// meshed from, and how much further they are kept.
+const MESH_AHEAD: f32 = GROUP_STUDS / 2.0;
+const MESH_KEEP: f32 = GROUP_STUDS;
+
+/// Whether a group's own cells are meshed, `slack` studs past where they are drawn.
+fn wants_ground(group: (i32, i32), eyes: &[Vec3], ranges: (f32, f32), slack: f32) -> bool {
+    let reach = level_range(0, ranges, true).end_margin.end + slack;
+    eyes.is_empty() || eyes.iter().any(|e| group_middle(group).distance(*e) <= reach)
 }
 
 /// A chunk's mesh, packed small and kept only on the graphics side (it's
@@ -1130,6 +1151,13 @@ pub(crate) struct TerrainDrawn {
     /// Redrawn chunks wait hidden until the graphics card has their meshes,
     /// then replace the old ones in one frame, so no hole shows between.
     swap: Option<TerrainSwap>,
+    /// Groups near enough for their own cells to be meshed (far ones have
+    /// only their water and rough levels), those whose are drawn, and those
+    /// being meshed.
+    close: HashSet<(i32, i32)>,
+    grounded: HashSet<(i32, i32)>,
+    coming: Vec<(i32, i32)>,
+    relook: bool,
 }
 
 struct Piece {
@@ -1143,6 +1171,7 @@ struct TerrainSwap {
     old: Vec<Entity>,
     new: Vec<Entity>,
     waiting: Vec<(Entity, AssetId<Mesh>)>,
+    grounded: Vec<(i32, i32)>,
     at: u32,
 }
 
@@ -1211,7 +1240,7 @@ pub(crate) fn sync_terrain(
     if ranges != drawn.ranges {
         drawn.ranges = ranges;
         for (level, mut range) in &mut levels {
-            *range = level_range(level.0, ranges);
+            *range = level_range(level.0, ranges, drawn.grounded.contains(&level.1));
         }
     }
     drawn.frame = drawn.frame.wrapping_add(1);
@@ -1229,6 +1258,11 @@ pub(crate) fn sync_terrain(
             }
             for e in swap.new {
                 commands.entity(e).insert(Visibility::Inherited);
+            }
+            for g in swap.grounded {
+                if drawn.close.contains(&g) && drawn.grounded.insert(g) {
+                    look_group(&mut drawn, g, true, &mut commands, &ready);
+                }
             }
         }
     }
@@ -1252,6 +1286,7 @@ pub(crate) fn sync_terrain(
         drawn.flow.1 = t;
     }
     if look_again {
+        drawn.relook = true;
         look_near(&mut drawn, &mut commands, &ready);
     }
     let version = terrain.and_then(|t| tree.voxels(t).ok()).map_or((0, 0), |v| v.mark());
@@ -1323,6 +1358,11 @@ pub(crate) fn sync_terrain(
     } else if drawn.mesher.as_ref().is_some_and(|m| m.dead) {
         drawn.mesher = None;
         drawn.version = None;
+        let TerrainDrawn { close, coming, .. } = &mut *drawn;
+        for g in coming.drain(..) {
+            close.remove(&g);
+        }
+        drawn.relook = true;
     } else if busy {
         if terrain != drawn.terrain {
             clear_chunks(&mut drawn, &mut commands, &ready);
@@ -1337,14 +1377,14 @@ pub(crate) fn sync_terrain(
     // Rough levels left out of date by edits are redrawn once the edits
     // there stop for a moment (or have gone on for a while).
     let due = |(first, last): &(f32, f32)| now_secs - last >= ROUGH_QUIET || now_secs - first >= ROUGH_LATEST;
-    if !edited && !drawn.stale.values().any(due) {
+    if !edited && !drawn.relook && !drawn.stale.values().any(due) {
         return;
     }
     drawn.terrain = terrain;
     let before = drawn.version.replace(version);
     let empty = Voxels::default();
     let voxels = terrain.and_then(|t| tree.voxels(t).ok()).unwrap_or(&empty);
-    let (chunks, mut regroup) = if edited {
+    let (mut chunks, mut regroup) = if edited {
         let was = |c| drawn.chunks.get(&c).map(|(f, _)| *f);
         match before.and_then(|mark| voxels.changed_since(mark)) {
             Some(changed) => to_redraw(voxels, was, changed),
@@ -1377,12 +1417,48 @@ pub(crate) fn sync_terrain(
     // A group with no cells that was never drawn needs nothing.
     let groups: Vec<GroupChunks> =
         groups.into_iter().filter(|(g, list)| !list.is_empty() || drawn.groups.contains_key(g)).collect();
+    let mut seen: HashSet<(i32, i32)> = chunks.iter().map(|(c, _)| group_of(*c)).collect();
+    if std::mem::take(&mut drawn.relook) {
+        seen.extend(drawn.near.keys().copied());
+        let far: Vec<_> = drawn
+            .close
+            .iter()
+            .copied()
+            .filter(|g| !wants_ground(*g, &drawn.eyes, drawn.ranges, MESH_AHEAD + MESH_KEEP))
+            .collect();
+        for g in far {
+            drop_ground(&mut drawn, g, &mut commands, &ready);
+        }
+    }
+    let mut newly: Vec<_> = seen
+        .into_iter()
+        .filter(|g| !drawn.close.contains(g) && wants_ground(*g, &drawn.eyes, drawn.ranges, MESH_AHEAD))
+        .collect();
+    if !newly.is_empty() {
+        newly.sort_unstable();
+        let fresh: HashSet<_> = newly.iter().copied().collect();
+        let around = |c: (i32, i32, i32)| {
+            (-1..=1).any(|dx| (-1..=1).any(|dz| fresh.contains(&group_of((c.0 + dx, 0, c.2 + dz)))))
+        };
+        let (more, _) = to_redraw(voxels, |_| None, voxels.chunks().filter(|c| around(*c)));
+        let mut all: HashMap<_, _> = chunks.into_iter().collect();
+        all.extend(more.into_iter().filter(|(c, _)| fresh.contains(&group_of(*c))));
+        chunks = all.into_iter().collect();
+        chunks.sort_unstable();
+        drawn.close.extend(newly.iter().copied());
+        drawn.coming.extend(newly);
+    }
     if chunks.is_empty() && groups.is_empty() {
         return;
     }
+    let mut water_only: Vec<_> =
+        chunks.iter().map(|(c, _)| group_of(*c)).filter(|g| !drawn.close.contains(g)).collect();
+    water_only.sort_unstable();
+    water_only.dedup();
     let mut wanted: Vec<_> = chunks.iter().filter(|(_, f)| *f != 0).map(|(c, _)| *c).collect();
     wanted.extend(near);
-    let mut job = Job { generation: drawn.generation, voxels: voxels.copy_around(&wanted), chunks, groups };
+    let mut job =
+        Job { generation: drawn.generation, voxels: voxels.copy_around(&wanted), chunks, groups, water_only };
     if drawn.mesher.is_none() {
         drawn.mesher = Mesher::start();
     }
@@ -1406,6 +1482,8 @@ struct Job {
     chunks: Vec<((i32, i32, i32), u64)>,
     /// Groups whose rough levels to mesh, with their chunks (none: gone).
     groups: Vec<GroupChunks>,
+    /// Groups whose chunks are meshed for their water only.
+    water_only: Vec<(i32, i32)>,
 }
 
 /// A chunk, its fingerprint, its ground's meshes and its water.
@@ -1425,9 +1503,26 @@ fn chunk_middle(chunk: (i32, i32, i32)) -> Vec3 {
     group_middle(group_of(chunk))
 }
 
+/// What's drawn for each of `chunks`: only water in the groups `water_only`.
+fn draw_job(
+    voxels: &Voxels,
+    chunks: &[((i32, i32, i32), u64)],
+    water_only: &[(i32, i32)],
+) -> HashMap<(i32, i32, i32), HashMap<Material, Faces>> {
+    let (wet, ground): (Vec<_>, Vec<_>) = chunks
+        .iter()
+        .filter(|(_, f)| *f != 0)
+        .map(|(c, _)| *c)
+        .partition(|c| water_only.contains(&group_of(*c)));
+    let mut out: HashMap<_, _> = draw_chunks(voxels, &ground).into_iter().collect();
+    out.extend(on_every_core(&wet, |c| {
+        (*c, water_faces(voxels, *c).map(|w| HashMap::from([(Material::Water, w)])).unwrap_or_default())
+    }));
+    out
+}
+
 fn mesh_job(job: Job) -> Done {
-    let wanted: Vec<_> = job.chunks.iter().filter(|(_, f)| *f != 0).map(|(c, _)| *c).collect();
-    let mut faces: HashMap<_, _> = draw_chunks(&job.voxels, &wanted).into_iter().collect();
+    let mut faces = draw_job(&job.voxels, &job.chunks, &job.water_only);
     let chunks = job
         .chunks
         .into_iter()
@@ -1542,6 +1637,10 @@ fn encode_job(job: &Job) -> Vec<u8> {
             w.at(*c);
         }
     }
+    w.u32(job.water_only.len() as u32);
+    for g in &job.water_only {
+        w.at((g.0, 0, g.1));
+    }
     for (c, cells) in job.voxels.raw_chunks() {
         w.at(c);
         w.bytes(cells);
@@ -1562,13 +1661,14 @@ pub(crate) fn work(job: &[u8]) -> Vec<u8> {
             Some(((gx, gz), chunks))
         })
         .collect();
+    let n = r.u32().unwrap_or(0);
+    let water_only: Vec<_> = (0..n).map_while(|_| r.at().map(|(x, _, z)| (x, z))).collect();
     let mut cells = Vec::new();
     while let (Some(c), Some(b)) = (r.at(), r.bytes()) {
         cells.push((c, b));
     }
     let voxels = Voxels::from_raw(cells);
-    let wanted: Vec<_> = chunks.iter().filter(|(_, f)| *f != 0).map(|(c, _)| *c).collect();
-    let mut faces: HashMap<_, _> = draw_chunks(&voxels, &wanted).into_iter().collect();
+    let mut faces = draw_job(&voxels, &chunks, &water_only);
     let mut w = crate::offload::Writer::default();
     w.u32(chunks.len() as u32);
     for (c, f) in chunks {
@@ -1666,6 +1766,9 @@ fn clear_chunks(drawn: &mut TerrainDrawn, commands: &mut Commands, ready: &crate
     }
     drawn.near.clear();
     drawn.stale.clear();
+    drawn.close.clear();
+    drawn.grounded.clear();
+    drawn.coming.clear();
     if let Some(swap) = drawn.swap.take() {
         for e in swap.old {
             commands.entity(e).despawn();
@@ -1694,19 +1797,20 @@ impl TerrainSwap {
 
 fn spawn_piece(
     piece: &Piece,
-    middle: Vec3,
+    group: (i32, i32),
     seen: Visibility,
     ranges: (f32, f32),
+    grounded: bool,
     materials: &HashMap<Material, Handle<StandardMaterial>>,
     commands: &mut Commands,
 ) -> Option<Entity> {
     let mut e = commands.spawn((
         Mesh3d(piece.mesh.clone()),
         MeshMaterial3d(materials.get(&piece.material)?.clone()),
-        Transform::from_translation(middle),
+        Transform::from_translation(group_middle(group)),
         seen,
-        TerrainLevel(piece.level),
-        level_range(piece.level, ranges),
+        TerrainLevel(piece.level, group),
+        level_range(piece.level, ranges, grounded),
     ));
     if piece.level > 0 {
         e.insert(bevy::light::NotShadowCaster);
@@ -1715,23 +1819,66 @@ fn spawn_piece(
 }
 
 fn look_near(drawn: &mut TerrainDrawn, commands: &mut Commands, ready: &crate::ready::MeshesReady) {
-    let TerrainDrawn { chunks, groups, near, eyes, ranges, materials, swap, .. } = drawn;
-    for (group, (had, members)) in near {
-        let wanted = levels_wanted(*group, eyes, *ranges);
-        if wanted == *had {
-            continue;
+    let groups: Vec<_> = drawn.near.keys().copied().collect();
+    for g in groups {
+        look_group(drawn, g, false, commands, ready);
+    }
+}
+
+/// Shows the levels of detail of `group` wanted now; `regrounded` when
+/// whether its own cells are drawn has changed.
+fn look_group(
+    drawn: &mut TerrainDrawn,
+    group: (i32, i32),
+    regrounded: bool,
+    commands: &mut Commands,
+    ready: &crate::ready::MeshesReady,
+) {
+    let TerrainDrawn { chunks, groups, near, eyes, ranges, materials, swap, grounded, .. } = drawn;
+    let Some((had, members)) = near.get_mut(&group) else { return };
+    let on_ground = grounded.contains(&group);
+    let wanted = levels_wanted(group, eyes, *ranges, on_ground);
+    if wanted == *had && !regrounded {
+        return;
+    }
+    *had = wanted;
+    for piece in groups.get_mut(&group).into_iter().flatten() {
+        if regrounded && let Some(e) = piece.entity {
+            commands.entity(e).insert(level_range(piece.level, *ranges, on_ground));
         }
-        *had = wanted;
-        let mut pieces: Vec<&mut Piece> = groups.get_mut(group).into_iter().flatten().collect();
-        for piece in &mut pieces {
-            show_piece(piece, *group, wanted, *ranges, materials, swap, commands, ready);
+        show_piece(piece, group, wanted, *ranges, on_ground, materials, swap, commands, ready);
+    }
+    for c in members.iter() {
+        for piece in chunks.get_mut(c).into_iter().flat_map(|(_, pieces)| pieces) {
+            show_piece(piece, group, wanted, *ranges, on_ground, materials, swap, commands, ready);
         }
-        for c in members {
-            for piece in chunks.get_mut(c).into_iter().flat_map(|(_, pieces)| pieces) {
-                show_piece(piece, *group, wanted, *ranges, materials, swap, commands, ready);
+    }
+}
+
+/// Lets go of the meshes of a far group's own cells, keeping its water.
+fn drop_ground(
+    drawn: &mut TerrainDrawn,
+    group: (i32, i32),
+    commands: &mut Commands,
+    ready: &crate::ready::MeshesReady,
+) {
+    drawn.close.remove(&group);
+    drawn.grounded.remove(&group);
+    let TerrainDrawn { chunks, near, swap, .. } = &mut *drawn;
+    if let Some(swap) = swap {
+        swap.grounded.retain(|g| *g != group);
+    }
+    for c in near.get(&group).into_iter().flat_map(|(_, members)| members) {
+        for piece in chunks.get_mut(c).into_iter().flat_map(|(_, pieces)| pieces.drain(..)) {
+            if let Some(e) = piece.entity {
+                match swap {
+                    Some(swap) => swap.retire(e, commands, ready),
+                    None => commands.entity(e).despawn(),
+                }
             }
         }
     }
+    look_group(drawn, group, true, commands, ready);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1740,6 +1887,7 @@ fn show_piece(
     group: (i32, i32),
     wanted: u8,
     ranges: (f32, f32),
+    grounded: bool,
     materials: &HashMap<Material, Handle<StandardMaterial>>,
     swap: &mut Option<TerrainSwap>,
     commands: &mut Commands,
@@ -1747,8 +1895,8 @@ fn show_piece(
 ) {
     if wanted & (1 << piece.level) != 0 {
         if piece.entity.is_none() {
-            let middle = group_middle(group);
-            piece.entity = spawn_piece(piece, middle, Visibility::Inherited, ranges, materials, commands);
+            piece.entity =
+                spawn_piece(piece, group, Visibility::Inherited, ranges, grounded, materials, commands);
         }
     } else if let Some(e) = piece.entity.take() {
         match swap {
@@ -1770,14 +1918,28 @@ fn place_chunks(
     ready: &crate::ready::MeshesReady,
 ) {
     let TerrainDrawn {
-        chunks, groups, near, eyes, ranges, water, flow, materials: known, swap, frame, ..
+        chunks,
+        groups,
+        near,
+        eyes,
+        ranges,
+        water,
+        flow,
+        materials: known,
+        swap,
+        frame,
+        grounded,
+        coming,
+        ..
     } = drawn;
     let swap = swap.get_or_insert_with(|| TerrainSwap {
         old: Vec::new(),
         new: Vec::new(),
         waiting: Vec::new(),
+        grounded: Vec::new(),
         at: *frame + SWAP_FRAMES,
     });
+    swap.grounded.append(coming);
     let mut place =
         |group: (i32, i32), wanted: u8, list: Vec<(u32, Material, Mesh)>, swap: &mut TerrainSwap| {
             let mut pieces = Vec::with_capacity(list.len());
@@ -1787,8 +1949,15 @@ fn place_chunks(
                     .or_insert_with(|| materials.add(ground_material(&look(material), textures)));
                 let mut piece = Piece { level, material, mesh: meshes.add(mesh), entity: None };
                 if wanted & (1 << level) != 0
-                    && let Some(e) =
-                        spawn_piece(&piece, group_middle(group), Visibility::Hidden, *ranges, known, commands)
+                    && let Some(e) = spawn_piece(
+                        &piece,
+                        group,
+                        Visibility::Hidden,
+                        *ranges,
+                        grounded.contains(&group),
+                        known,
+                        commands,
+                    )
                 {
                     let id = piece.mesh.id();
                     ready.ask(id);
@@ -1805,8 +1974,9 @@ fn place_chunks(
     for (chunk, fingerprint, list, faces) in done.chunks {
         let group = group_of(chunk);
         let old = chunks.remove(&chunk);
-        let (wanted, members) =
-            near.entry(group).or_insert_with(|| (levels_wanted(group, eyes, *ranges), Vec::new()));
+        let (wanted, members) = near
+            .entry(group)
+            .or_insert_with(|| (levels_wanted(group, eyes, *ranges, grounded.contains(&group)), Vec::new()));
         match (old.is_some(), fingerprint != 0) {
             (false, true) => members.push(chunk),
             (true, false) => members.retain(|c| *c != chunk),
@@ -1831,8 +2001,9 @@ fn place_chunks(
     }
     for (group, list) in done.groups {
         gone.extend(groups.remove(&group).into_iter().flatten());
-        let (wanted, _) =
-            near.entry(group).or_insert_with(|| (levels_wanted(group, eyes, *ranges), Vec::new()));
+        let (wanted, _) = near
+            .entry(group)
+            .or_insert_with(|| (levels_wanted(group, eyes, *ranges, grounded.contains(&group)), Vec::new()));
         let pieces = place(group, *wanted, list, swap);
         if !pieces.is_empty() {
             groups.insert(group, pieces);
@@ -2295,10 +2466,11 @@ mod tests {
     #[test]
     fn levels_of_detail_hand_over_without_a_gap() {
         let at = (300.0, 700.0);
-        assert_eq!(level_range(0, at).end_margin, level_range(1, at).start_margin);
-        assert_eq!(level_range(1, at).end_margin, level_range(2, at).start_margin);
-        assert_eq!(level_range(0, at).start_margin.start, 0.0);
-        assert!(level_range(2, at).end_margin.end > 1.0e6);
+        assert_eq!(level_range(0, at, true).end_margin, level_range(1, at, true).start_margin);
+        assert_eq!(level_range(1, at, true).end_margin, level_range(2, at, true).start_margin);
+        assert_eq!(level_range(0, at, true).start_margin.start, 0.0);
+        assert_eq!(level_range(1, at, false).start_margin.start, 0.0);
+        assert!(level_range(2, at, true).end_margin.end > 1.0e6);
     }
 
     #[test]
@@ -2307,15 +2479,15 @@ mod tests {
         for step in 0..400 {
             let eye = bevy::math::Vec3::new(step as f32 * 9.0, 40.0, 0.0);
             let kept = eye + bevy::math::Vec3::X * LOOK_AGAIN;
-            let wanted = levels_wanted((3, 0), &[kept], ranges);
+            let wanted = levels_wanted((3, 0), &[kept], ranges, true);
             for level in 0..=LEVELS {
-                if level_range(level, ranges).is_visible_at_all(group_middle((3, 0)).distance(eye)) {
+                if level_range(level, ranges, true).is_visible_at_all(group_middle((3, 0)).distance(eye)) {
                     assert!(wanted & (1 << level) != 0, "{step} {level}");
                 }
             }
         }
-        assert!(levels_wanted((3, 0), &[bevy::math::Vec3::new(5000.0, 0.0, 0.0)], ranges) & 0b11 == 0);
-        assert_eq!(levels_wanted((3, 0), &[], ranges), u8::MAX);
+        assert!(levels_wanted((3, 0), &[bevy::math::Vec3::new(5000.0, 0.0, 0.0)], ranges, true) & 0b11 == 0);
+        assert_eq!(levels_wanted((3, 0), &[], ranges, true), u8::MAX);
     }
 
     #[test]
@@ -2363,7 +2535,13 @@ pub(crate) mod speed {
         let groups: HashSet<_> = [(0, 0), (2, 1), (40, 40)].into_iter().collect();
         let (groups, mut near) = chunks_of_groups(&v, &groups);
         near.extend(&wanted);
-        let job = Job { generation: 3, voxels: v.copy_around(&near), chunks: chunks.clone(), groups };
+        let job = Job {
+            generation: 3,
+            voxels: v.copy_around(&near),
+            chunks: chunks.clone(),
+            groups,
+            water_only: vec![group_of(chunks[0].0)],
+        };
         let worked = decode_done(&work(&encode_job(&job)), 3).unwrap();
         let direct = mesh_job(job);
         assert_eq!(worked.chunks.len(), direct.chunks.len());
@@ -2410,6 +2588,39 @@ pub(crate) mod speed {
             out
         };
         assert_eq!(shown(&worked), shown(&direct));
+    }
+
+    #[test]
+    fn far_groups_mesh_only_their_water() {
+        let v = hills();
+        let chunks: Vec<_> = v.chunks().map(|c| (c, v.chunk_fingerprint(c))).collect();
+        let far = group_of(chunks[0].0);
+        let all = draw_job(&v, &chunks, &[]);
+        let some = draw_job(&v, &chunks, &[far]);
+        assert_eq!(all.len(), some.len());
+        for (c, faces) in &some {
+            if group_of(*c) == far {
+                assert!(faces.keys().all(|m| *m == Material::Water));
+                assert_eq!(faces.get(&Material::Water), all[c].get(&Material::Water));
+            } else {
+                assert_eq!(faces, &all[c]);
+            }
+        }
+        assert!(all.iter().any(|(c, f)| group_of(*c) == far && f.keys().any(|m| *m != Material::Water)));
+    }
+
+    #[test]
+    fn far_groups_are_meshed_ahead_and_let_go_later() {
+        let ranges = (512.0, 1024.0);
+        let edge = level_range(0, ranges, true).end_margin.end;
+        let eye = |d: f32| [group_middle((0, 0)) + bevy::math::Vec3::new(d, 0.0, 0.0)];
+        assert!(wants_ground((0, 0), &eye(edge + MESH_AHEAD - 1.0), ranges, MESH_AHEAD));
+        assert!(!wants_ground((0, 0), &eye(edge + MESH_AHEAD + 1.0), ranges, MESH_AHEAD));
+        assert!(wants_ground((0, 0), &eye(edge + MESH_AHEAD + 1.0), ranges, MESH_AHEAD + MESH_KEEP));
+        assert!(wants_ground((0, 0), &[], ranges, 0.0));
+        let ungrounded = levels_wanted((0, 0), &eye(0.0), ranges, false);
+        assert!(ungrounded & 0b10 != 0);
+        assert!(levels_wanted((0, 0), &eye(0.0), ranges, true) & 0b10 == 0);
     }
 
     /// `cargo test --release -p playlibre-engine terrain_meshing_speed -- --ignored --nocapture`
@@ -2491,8 +2702,13 @@ pub(crate) mod speed {
             let began = web_time::Instant::now();
             let (redraw, _) = to_redraw(&v, |c| drawn.get(&c).copied(), v.changed_since(mark).unwrap());
             let wanted: Vec<_> = redraw.iter().filter(|(_, f)| *f != 0).map(|(c, _)| *c).collect();
-            let job =
-                Job { generation: 0, voxels: v.copy_around(&wanted), chunks: redraw, groups: Vec::new() };
+            let job = Job {
+                generation: 0,
+                voxels: v.copy_around(&wanted),
+                chunks: redraw,
+                groups: Vec::new(),
+                water_only: Vec::new(),
+            };
             frame.push(began.elapsed().as_secs_f64() * 1000.0);
             let began = web_time::Instant::now();
             let done = mesh_job(job);
