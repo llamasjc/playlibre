@@ -1,6 +1,6 @@
 //! On-screen controls for touch screens, shown while playing once the
 //! screen has been touched (or View → Touch controls is on), laid out as
-//! phone games usually are: a thumb put down anywhere in the bottom left
+//! phone games usually are: a thumb put down in the bottom left corner
 //! brings up a stick there and walks, a big button in the bottom right
 //! jumps, dragging anywhere else looks round, pinching zooms, and tapping
 //! clicks (as the mouse does). Everything grows with the screen, so a
@@ -178,13 +178,20 @@ pub fn jump_center(view: Rect) -> Pos2 {
     Pos2::new(view.max.x - margin(view) - r * 1.2, view.max.y - margin(view) - r * 1.2)
 }
 
-/// Where a thumb going down brings up the stick: the bottom left, two
-/// fifths of the way across and the lower two thirds of the way up.
+/// Where a thumb going down brings up the stick: a corner around where
+/// it rests.
 pub fn stick_zone(view: Rect) -> Rect {
-    Rect::from_min_max(
-        Pos2::new(view.min.x, view.min.y + view.height() / 3.0),
-        Pos2::new(view.min.x + view.width() * 0.4, view.max.y),
-    )
+    let (home, reach) = (stick_home(view), stick_radius(view) * 2.0);
+    Rect::from_min_max(Pos2::new(view.min.x, home.y - reach), Pos2::new(home.x + reach, view.max.y))
+}
+
+/// Where the stick comes up for a thumb going down at `pos`: under it,
+/// but no further than half its radius from where it rests.
+fn stick_origin(view: Rect, pos: Pos2) -> Pos2 {
+    let home = stick_home(view);
+    let d = pos - home;
+    let most = stick_radius(view) * 0.5;
+    if d.length() > most { home + d.normalized() * most } else { pos }
 }
 
 impl TouchPad {
@@ -250,7 +257,7 @@ impl TouchPad {
                     && stick_zone(view).contains(pos)
                     && !self.fingers.values().any(|f| matches!(f, Finger::Stick { .. }))
                 {
-                    Finger::Stick { origin: pos, at: pos }
+                    Finger::Stick { origin: stick_origin(view, pos), at: pos }
                 } else if !self.fingers.values().any(|f| matches!(f, Finger::Drag { .. })) && drags(pos) {
                     self.drags.push(DragTouch::Start(pos));
                     Finger::Drag { at: pos }
@@ -589,11 +596,31 @@ mod tests {
     }
 
     #[test]
+    fn the_stick_stays_in_its_corner() {
+        let v = view();
+        let mut pad = TouchPad::default();
+        let far = Pos2::new(300.0, 350.0);
+        assert!(!stick_zone(v).contains(far));
+        pad.touch(1, TouchPhase::Start, far, v, |_| false);
+        pad.touch(1, TouchPhase::Move, far + Vec2::new(60.0, 0.0), v, |_| false);
+        assert_eq!(pad.stick(v), Vec2::ZERO, "a finger out of its corner looks round");
+        pad.touch(1, TouchPhase::End, far, v, |_| false);
+        // Down at the edge of its corner, it comes up near where it rests.
+        let edge = stick_zone(v).right_top() + Vec2::new(-2.0, 2.0);
+        pad.touch(2, TouchPhase::Start, edge, v, |_| false);
+        match pad.fingers[&2] {
+            Finger::Stick { origin, .. } => {
+                assert!(origin.distance(stick_home(v)) <= stick_radius(v) * 0.5 + 1e-3)
+            }
+            f => panic!("{f:?}"),
+        }
+    }
+
+    #[test]
     fn the_stick_comes_up_under_the_thumb_and_stays_there() {
         let mut pad = TouchPad::default();
         let v = view();
-        // Well away from where the stick rests, but still in its corner.
-        let down = Pos2::new(300.0, 350.0);
+        let down = stick_home(v) + Vec2::new(20.0, -10.0);
         assert!(stick_zone(v).contains(down));
         pad.touch(1, TouchPhase::Start, down, v, |_| false);
         assert!(pad.has_pointer(), "the stick's tap isn't a click on the world");
