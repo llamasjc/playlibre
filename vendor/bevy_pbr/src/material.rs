@@ -67,7 +67,7 @@ use bevy_render::{mesh::allocator::MeshAllocator, sync_world::MainEntityHashMap}
 use bevy_shader::{Shader, ShaderDefVal};
 use core::{
     any::{Any, TypeId},
-    hash::Hash,
+    hash::{BuildHasher, Hash},
     marker::PhantomData,
 };
 use smallvec::SmallVec;
@@ -1516,8 +1516,19 @@ pub fn queue_material_meshes(
                     else {
                         continue;
                     };
-                    transparent_phase.add_retained(Transparent3d {
-                        sorting_info: TransparentSortingInfo3d::Sorted {
+                    let sorting_info = if matches!(
+                        material.properties.alpha_mode,
+                        AlphaMode::Add | AlphaMode::Multiply
+                    ) {
+                        TransparentSortingInfo3d::Unordered {
+                            group: FixedHasher.hash_one((
+                                pipeline_id,
+                                material.binding.group.0,
+                                mesh_instance.mesh_asset_id(),
+                            )) as u32,
+                        }
+                    } else {
+                        TransparentSortingInfo3d::Sorted {
                             mesh_center: get_mesh_instance_world_from_local(
                                 *visible_entity,
                                 mesh_instance.current_uniform_index,
@@ -1531,7 +1542,10 @@ pub fn queue_material_meshes(
                                     .aabb_center,
                             ),
                             depth_bias: material.properties.depth_bias,
-                        },
+                        }
+                    };
+                    transparent_phase.add_retained(Transparent3d {
+                        sorting_info,
                         entity: (Entity::PLACEHOLDER, *visible_entity),
                         draw_function,
                         pipeline: pipeline_id,

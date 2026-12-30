@@ -53,7 +53,7 @@ use bevy_color::LinearRgba;
 use bevy_ecs::{entity::EntityHash, prelude::*};
 use bevy_image::ToExtents;
 use bevy_log::warn;
-use bevy_math::{FloatOrd, Vec3};
+use bevy_math::Vec3;
 use bevy_platform::collections::{HashMap, HashSet};
 use bevy_render::{
     camera::ExtractedCamera,
@@ -447,16 +447,24 @@ impl PhaseItem for Transparent3d {
 
 impl SortedPhaseItem for Transparent3d {
     // NOTE: Values increase towards the camera. Back-to-front ordering for transparent means we need an ascending sort.
-    type SortKey = FloatOrd;
+    type SortKey = u64;
 
     #[inline]
     fn sort_key(&self) -> Self::SortKey {
-        FloatOrd(self.distance)
+        let bits = self.distance.to_bits();
+        let ordered = if bits >> 31 == 1 { !bits } else { bits | 1 << 31 };
+        let group = match self.sorting_info {
+            TransparentSortingInfo3d::Unordered { group } => group,
+            _ => 0,
+        };
+        (ordered as u64) << 32 | group as u64
     }
 
     #[inline]
     fn sort(items: &mut IndexMap<(Entity, MainEntity), Transparent3d, EntityHash>) {
-        items.sort_by_key(|_, item| item.sort_key());
+        if !items.values().is_sorted_by_key(SortedPhaseItem::sort_key) {
+            items.sort_by_key(|_, item| item.sort_key());
+        }
     }
 
     fn recalculate_sort_keys(
@@ -499,6 +507,7 @@ pub enum TransparentSortingInfo3d {
         /// sorting.
         depth_bias: f32,
     },
+    Unordered { group: u32 },
 }
 
 impl TransparentSortingInfo3d {
@@ -511,6 +520,7 @@ impl TransparentSortingInfo3d {
                 mesh_center,
                 depth_bias,
             } => rangefinder.distance(&mesh_center) + depth_bias,
+            TransparentSortingInfo3d::Unordered { .. } => f32::INFINITY,
         }
     }
 }

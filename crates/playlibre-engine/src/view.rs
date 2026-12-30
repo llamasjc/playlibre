@@ -1333,7 +1333,7 @@ fn sync_parts(
         let texture_repeat =
             if flat { 0.0 } else { (size.x.max(size.y).max(size.z) / TEXTURE_STUDS).max(0.25) };
         let reflectance = tree.get_number(id, Property::Reflectance).unwrap_or(0.0) as f32;
-        let shadow = tree.get_bool(id, Property::CastShadow) != Some(false);
+        let shadow = tree.get_bool(id, Property::CastShadow) != Some(false) && transparency < 0.95;
         let appearance =
             PartAppearance { color, transparency, material, texture_repeat, reflectance, shadow };
         let name = tree.name(id).unwrap_or_default();
