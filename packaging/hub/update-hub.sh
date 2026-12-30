@@ -80,6 +80,7 @@ install_hub() {
     if [ -f /var/lib/playlibre/hub.sqlite ]; then
         sudo -u playlibre sqlite3 /var/lib/playlibre/hub.sqlite \
             ".backup /var/lib/playlibre/backups/before-${version//\//-}.sqlite"
+        zstd -q -f --rm "/var/lib/playlibre/backups/before-${version//\//-}.sqlite" || true
     fi
     [ -f /usr/local/bin/playlibre-hub ] && cp -p /usr/local/bin/playlibre-hub "$state/playlibre-hub.previous"
 

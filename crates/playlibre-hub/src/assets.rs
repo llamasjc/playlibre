@@ -66,7 +66,9 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
             updated     INTEGER NOT NULL
         );",
     )
-    .map_err(|e| format!("could not set up the Hub's asset tables: {e}"))
+    .map_err(|e| format!("could not set up the Hub's asset tables: {e}"))?;
+    let _ = db.execute("ALTER TABLE assets ADD COLUMN packed INTEGER NOT NULL DEFAULT 0", []);
+    Ok(())
 }
 
 pub(crate) async fn put_asset(
@@ -96,10 +98,11 @@ pub(crate) async fn put_asset(
         return Err(too_many("files uploaded"));
     }
     crate::scan::screen(scanner, &db, &body, "", &caller.0, "asset").await?;
+    let (data, packed) = crate::pack::pack_file(&body);
     let db = db.lock().unwrap();
     db.execute(
-        "INSERT OR IGNORE INTO assets (hash, data, created) VALUES (?1, ?2, ?3)",
-        params![hash, body.as_ref(), now()],
+        "INSERT OR IGNORE INTO assets (hash, data, created, packed) VALUES (?1, ?2, ?3, ?4)",
+        params![hash, data, now(), packed],
     )
     .map_err(internal)?;
     Ok(StatusCode::CREATED)
@@ -126,11 +129,19 @@ pub(crate) async fn get_asset(
         return Err(too_many("files downloaded"));
     }
     let db = db.lock().unwrap();
-    let data: Vec<u8> = db
-        .query_row("SELECT data FROM assets WHERE hash = ?1", params![hash], |r| r.get(0))
+    let (data, packed): (Vec<u8>, i64) = db
+        .query_row("SELECT data, packed FROM assets WHERE hash = ?1", params![hash], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .optional()
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, String::new()))?
         .ok_or((StatusCode::NOT_FOUND, String::new()))?;
+    drop(db);
+    let data = if packed == crate::pack::PACKED {
+        crate::pack::unpack(&data).ok_or((StatusCode::INTERNAL_SERVER_ERROR, String::new()))?
+    } else {
+        data
+    };
     Ok((
         [
             (header::CACHE_CONTROL, "private, max-age=31536000, immutable"),

@@ -7462,6 +7462,7 @@ dependencies = [
  "tower",
  "tower-http",
  "ureq",
+ "zstd",
 ]
 
 [[package]]

@@ -441,6 +441,7 @@ pub(crate) async fn upload(
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "could not check that file".into()))?
         .map_err(bad)?;
     let hash = asset_hash(&kept);
+    let (data, packed) = crate::pack::pack_file(&kept);
     let db = db.lock().unwrap();
     if blocked(&db, &hash) {
         return Err((StatusCode::FORBIDDEN, "that file was taken down by a moderator".into()));
@@ -448,8 +449,8 @@ pub(crate) async fn upload(
     let now = now();
     let tx = db.unchecked_transaction().map_err(internal)?;
     tx.execute(
-        "INSERT OR IGNORE INTO assets (hash, data, created) VALUES (?1, ?2, ?3)",
-        params![hash, kept, now],
+        "INSERT OR IGNORE INTO assets (hash, data, created, packed) VALUES (?1, ?2, ?3, ?4)",
+        params![hash, data, now, packed],
     )
     .map_err(internal)?;
     tx.execute(

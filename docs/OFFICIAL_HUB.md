@@ -37,7 +37,7 @@ For a private repository, add `--token <a token that can read it>`.
 
 Every 10 minutes the server looks at `main` on GitHub. When it has changed,
 it builds it in `~/playlibre`, backs the database up
-(`backups/before-main-<commit>.sqlite`), sets itself up again with that
+(`backups/before-main-<commit>.sqlite.zst`), sets itself up again with that
 version's own `setup-hub.sh`, and checks the Hub answers. If it doesn't
 within 30 seconds, the old Hub goes back and that version is tried again an hour later.
 `~/playlibre` always matches `main`, so don't keep changes of your own there.
@@ -221,7 +221,7 @@ copied. To restore one:
 
 ```sh
 sudo systemctl stop playlibre-hub
-sudo -u playlibre cp /var/lib/playlibre/backups/hub-<date>.sqlite /var/lib/playlibre/hub.sqlite
+sudo -u playlibre zstd -d -f /var/lib/playlibre/backups/hub-<date>.sqlite.zst -o /var/lib/playlibre/hub.sqlite
 sudo rm -f /var/lib/playlibre/hub.sqlite-wal /var/lib/playlibre/hub.sqlite-shm
 sudo systemctl start playlibre-hub
 ```

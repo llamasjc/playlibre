@@ -112,7 +112,7 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
             PRIMARY KEY (game_id, version)
         );
         INSERT INTO game_versions (game_id, version, title, place, published)
-            SELECT game_id, version, title, place, updated FROM games g
+            SELECT game_id, version, title, pack_text(place), updated FROM games g
             WHERE NOT EXISTS (SELECT 1 FROM game_versions v WHERE v.game_id = g.game_id);",
     )
     .map_err(|e| format!("could not set up game versions: {e}"))
@@ -127,7 +127,7 @@ pub(crate) fn keep_version(
     time: i64,
 ) -> rusqlite::Result<()> {
     db.execute(
-        "INSERT OR REPLACE INTO game_versions (game_id, version, title, place, published) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT OR REPLACE INTO game_versions (game_id, version, title, place, published) VALUES (?1, ?2, ?3, pack_text(?4), ?5)",
         params![game_id, version, title, place, time],
     )?;
     db.execute(
@@ -146,7 +146,7 @@ pub(crate) fn keep_host_place(
     host_place: Option<&str>,
 ) -> rusqlite::Result<()> {
     db.execute(
-        "UPDATE game_versions SET host_place = ?3 WHERE game_id = ?1 AND version = ?2",
+        "UPDATE game_versions SET host_place = pack_text(?3) WHERE game_id = ?1 AND version = ?2",
         params![game_id, version, host_place],
     )?;
     db.execute("UPDATE games SET host_place = ?2 WHERE game_id = ?1", params![game_id, host_place])?;
@@ -243,7 +243,7 @@ pub(crate) async fn versions(
     let now = now();
     let mut statement = db
         .prepare(
-            "SELECT version, title, LENGTH(place), published FROM game_versions WHERE game_id = ?1
+            "SELECT version, title, LENGTH(unpack_text(place)), published FROM game_versions WHERE game_id = ?1
              ORDER BY version DESC",
         )
         .map_err(internal)?;
@@ -299,7 +299,7 @@ pub(crate) async fn manage(
         Change::Restore { version } => {
             let old: Option<(String, Option<String>)> = db
                 .query_row(
-                    "SELECT place, host_place FROM game_versions WHERE game_id = ?1 AND version = ?2",
+                    "SELECT unpack_text(place), unpack_text(host_place) FROM game_versions WHERE game_id = ?1 AND version = ?2",
                     params![game_id, version],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )

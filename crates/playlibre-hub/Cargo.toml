@@ -38,6 +38,7 @@ hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "s
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "compression-gzip", "decompression-gzip"] }
 flate2 = "1"
+zstd = "0.13"
 # Email codes, sent by SMTP (any mail provider: Resend, Brevo, Postmark, your own).
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "hostname", "rustls-tls"] }
 rustrict = "0.7"

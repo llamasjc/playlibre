@@ -175,6 +175,7 @@ pub use moderate::{
     moderation_message, warnings_seen_message,
 };
 mod owner;
+mod pack;
 mod parties;
 pub use parties::{
     PARTY_SIZE, Party, PartyAction, PartyChange, PartyInvite, PartyMember, PartyView, party_message,
@@ -1160,6 +1161,7 @@ pub fn open_db(path: Option<&Path>) -> Result<Connection, String> {
         )
         .map_err(|e| format!("could not set up the Hub database: {e}"))?;
     }
+    pack::add_functions(&db).map_err(|e| format!("could not set up the Hub database: {e}"))?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS servers (
             server_id   TEXT PRIMARY KEY,
@@ -1326,6 +1328,14 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         scanner: options.scanner.map(Arc::new),
         owner_rule: owner::OwnerRule(options.owners_need_two_step),
     };
+    {
+        let db = hub.db.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = pack::pack_old_rows(&db) {
+                eprintln!("could not compress old games and files: {e}");
+            }
+        });
+    }
     // Look after the Hub's own game servers every few seconds.
     if let (Some(fleet), Ok(runtime)) = (hub.fleet.clone(), tokio::runtime::Handle::try_current()) {
         let db = hub.db.clone();

@@ -74,9 +74,9 @@ echo "Setting up the PlayLibre Hub at https://$DOMAIN"
 
 echo "== Packages (Caddy for HTTPS, sqlite3 for backups, ufw firewall, jq for updates)"
 if ! command -v caddy >/dev/null || ! command -v sqlite3 >/dev/null || ! command -v jq >/dev/null \
-    || ! command -v ufw >/dev/null; then
+    || ! command -v ufw >/dev/null || ! command -v zstd >/dev/null; then
     apt-get update -q
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -q caddy sqlite3 ufw curl jq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q caddy sqlite3 zstd ufw curl jq
 fi
 if [ -n "$BACKUP_TO" ] && ! command -v rclone >/dev/null; then
     apt-get update -q
@@ -144,6 +144,7 @@ fi
 chmod +x "$binary"
 id playlibre >/dev/null 2>&1 || useradd --system --home-dir /var/lib/playlibre --shell /usr/sbin/nologin playlibre
 install -d -o playlibre -g playlibre -m 750 /var/lib/playlibre /var/lib/playlibre/backups
+find /var/lib/playlibre/backups -name '*.sqlite' -exec sudo -u playlibre zstd -q -f --rm {} \;
 [ -f /usr/local/bin/playlibre-hub ] && cp -p /usr/local/bin/playlibre-hub /usr/local/bin/playlibre-hub.previous
 install -m 755 "$binary" /usr/local/bin/playlibre-hub.new
 mv -f /usr/local/bin/playlibre-hub.new /usr/local/bin/playlibre-hub
@@ -255,13 +256,13 @@ Description=Back up the PlayLibre Hub
 [Service]
 Type=oneshot
 User=playlibre
-ExecStart=/bin/sh -c 'f=/var/lib/playlibre/backups/hub-\$(date +%%F).sqlite; sqlite3 /var/lib/playlibre/hub.sqlite ".backup \$f" && sqlite3 "\$f" "PRAGMA integrity_check" | grep -qx ok && find /var/lib/playlibre/backups -name "hub-*.sqlite" -mtime +14 -delete'
+ExecStart=/bin/sh -c 'f=/var/lib/playlibre/backups/hub-\$(date +%%F).sqlite; sqlite3 /var/lib/playlibre/hub.sqlite ".backup \$f" && sqlite3 "\$f" "PRAGMA integrity_check" | grep -qx ok && zstd -q -f --rm "\$f" && find /var/lib/playlibre/backups -name "hub-*.sqlite*" -mtime +14 -delete'
 UNIT
 if [ -n "$BACKUP_TO" ]; then
     touch /etc/playlibre/rclone.conf
     chmod 600 /etc/playlibre/rclone.conf
     cat >> /etc/systemd/system/playlibre-hub-backup.service <<UNIT
-ExecStartPost=+/bin/sh -c 'rclone --config /etc/playlibre/rclone.conf copy /var/lib/playlibre/backups/hub-\$(date +%%F).sqlite "$BACKUP_TO" && rclone --config /etc/playlibre/rclone.conf copy /var/lib/playlibre/hub.key "$BACKUP_TO" && rclone --config /etc/playlibre/rclone.conf delete --min-age 15d --include "hub-*.sqlite" "$BACKUP_TO"'
+ExecStartPost=+/bin/sh -c 'rclone --config /etc/playlibre/rclone.conf copy /var/lib/playlibre/backups/hub-\$(date +%%F).sqlite.zst "$BACKUP_TO" && rclone --config /etc/playlibre/rclone.conf copy /var/lib/playlibre/hub.key "$BACKUP_TO" && rclone --config /etc/playlibre/rclone.conf delete --min-age 15d --include "hub-*.sqlite*" "$BACKUP_TO"'
 UNIT
     rclone --config /etc/playlibre/rclone.conf listremotes | grep -q "^${BACKUP_TO%%:*}:" \
         || echo "No rclone remote ${BACKUP_TO%%:*} yet: sudo rclone config --config /etc/playlibre/rclone.conf"
