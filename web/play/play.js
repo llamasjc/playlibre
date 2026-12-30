@@ -226,12 +226,12 @@ function playRequest(gameId, me) {
   return body;
 }
 
-async function findServer(body) {
-  for (let tries = 0; tries < 60; tries++) {
-    const answer = await hub('/play', { body });
+async function findServer(body, first) {
+  for (let tries = 0; tries < 100; tries++) {
+    const answer = (tries === 0 && (await first)) || (await hub('/play', { body }));
     if (answer?.server_id && !answer.wait) return answer.server_id;
     say('Starting a server for this game…');
-    await sleep(400);
+    await sleep(250);
   }
   throw new Error('The server took too long to start. Try again in a minute.');
 }
@@ -299,7 +299,29 @@ const playerVersion = (async () => {
   return String(Date.now());
 })();
 
+let early = null;
+
+function prefetch() {
+  let gpu = !!navigator.gpu && !webglFaster();
+  try {
+    if (sessionStorage.getItem(NO_GPU)) gpu = false;
+  } catch {}
+  if (!gpu && !webgl2()) return;
+  const name = gpu ? 'playlibre_web_webgpu' : 'playlibre_web';
+  const stop = new AbortController();
+  early = { name: canShare() ? `${name}_threads` : name, stop };
+  early.got = fetchOnce(early.name, '', stop.signal);
+  early.got.catch(() => {});
+}
+
 async function fetchPlayer(name, tries = 3) {
+  const guess = early;
+  early = null;
+  if (guess?.name === name) {
+    try {
+      return await guess.got;
+    } catch {}
+  } else guess?.stop.abort();
   for (let i = 0; ; i++) {
     try {
       return await fetchOnce(name, i ? `&try=${i}` : '');
@@ -310,12 +332,12 @@ async function fetchPlayer(name, tries = 3) {
   }
 }
 
-async function fetchOnce(name, again) {
+async function fetchOnce(name, again, signal) {
   loaded = 0;
   const v = encodeURIComponent(await playerVersion);
   const url = `/player/${name}.js?v=${v}${again}`;
   const js = import(url);
-  const wasm = fetch(`/player/${name}_bg.wasm?v=${v}`).then(async (response) => {
+  const wasm = fetch(`/player/${name}_bg.wasm?v=${v}`, { signal }).then(async (response) => {
     if (!response.ok || !response.body) throw new Error(`/player/: ${response.status}`);
     size = (await js.catch(() => null))?.WASM_SIZE || 0;
     count(response.clone().body.getReader()).catch(() => {});
@@ -400,8 +422,8 @@ function loadPlayer() {
   return web;
 }
 
-async function start(player, me, name, title) {
-  const [web, chat, profile] = await Promise.all([player, chatLevel(me), account(me)]);
+async function start(player, about, name, title) {
+  const [web, chat, profile] = await Promise.all([player, about.chat, about.profile]);
   const look = profile?.look && typeof profile.look === 'object' ? JSON.stringify(profile.look) : '';
   web.play(HUB, profile?.name || name, title, chat, look);
   return web;
@@ -526,29 +548,29 @@ async function main() {
     say('No game was chosen. Pick one on PlayLibre and press Play in browser.', true);
     return;
   }
+  prefetch();
+  const me = savedSession();
+  const about = { chat: chatLevel(me), profile: account(me) };
+  const ask = playRequest(gameId, me);
+  const asked = performance.now();
+  const first = hub('/play', { body: ask }).catch(() => null);
+  const starter = gameId.startsWith('starter:');
+  const info = starter ? null : hub(`/games/${encodeURIComponent(gameId)}`).catch(() => null);
   if (!(await browserCanPlay())) {
+    early?.stop.abort();
     say(NO_GRAPHICS, true);
     return;
   }
   let player = loadPlayer();
-  const me = savedSession();
-  const ask = playRequest(gameId, me);
-  hub('/play', { body: ask }).catch(() => {});
-  let title = gameId.startsWith('starter:') ? gameId.slice(8) : 'this game';
-  if (!gameId.startsWith('starter:')) {
-    try {
-      const info = await hub(`/games/${encodeURIComponent(gameId)}`);
-      if (info?.title) title = info.title;
-      if (info?.number) $('back').href = `/games/${info.number}`;
-    } catch {
-      /* the server list says if it's gone */
-    }
-  }
+  let title = starter ? gameId.slice(8) : 'this game';
+  const game = await info;
+  if (game?.title) title = game.title;
+  if (game?.number) $('back').href = `/games/${game.number}`;
   $('title').textContent = title;
   document.title = `${title} · Play in browser · PlayLibre`;
   const name = me?.name || `Player${1000 + Math.floor(Math.random() * 9000)}`;
   say(me ? `Playing as ${name}.` : 'Playing as a guest. Sign in on PlayLibre to play as yourself and chat.');
-  let started = start(player, me, name, title);
+  let started = start(player, about, name, title);
   started.catch((e) => e?.message === NO_GRAPHICS && say(NO_GRAPHICS, true));
   $('go').disabled = false;
   $('go').addEventListener('click', async () => {
@@ -558,7 +580,7 @@ async function main() {
     for (const sound of sounds) sound.resume().catch(() => {});
     try {
       say('Finding a server…');
-      const serverId = await findServer(ask);
+      const serverId = await findServer(ask, performance.now() - asked < 20_000 && first);
       waiting = true;
       progress();
       const web = await started;
@@ -574,7 +596,7 @@ async function main() {
       if (panicked) return;
       started.catch(() => {
         player = loadPlayer();
-        started = start(player, me, name, title);
+        started = start(player, about, name, title);
         started.catch(() => {});
       });
       $('start').hidden = false;
