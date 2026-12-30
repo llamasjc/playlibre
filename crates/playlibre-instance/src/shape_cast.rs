@@ -123,35 +123,61 @@ struct Corner {
     b: V,
 }
 
-/// Corners, with how much of each is in a point.
-type Shares = Vec<(Corner, f64)>;
+/// Up to four corners, with how much of each is in a point.
+#[derive(Clone, Copy)]
+struct Shares {
+    corners: [Corner; 4],
+    weights: [f64; 4],
+    len: usize,
+}
+
+impl Shares {
+    fn one(c: Corner) -> Shares {
+        Shares { corners: [c; 4], weights: [1.0, 0.0, 0.0, 0.0], len: 1 }
+    }
+
+    fn point_on_b(&self) -> V {
+        (0..self.len).fold(V([0.0; 3]), |sum, i| sum.plus(self.corners[i].b, self.weights[i]))
+    }
+}
 
 /// The point nearest the origin on a point, line, triangle or tetrahedron,
-/// as how much of each corner is in it. Tries every face, edge and corner:
-/// there are at most fifteen.
+/// as how much of each corner is in it. Tries every face, edge and corner
+/// with the last corner in it (the one just found, which is nearer than
+/// the rest): there are at most eight.
 fn nearest(corners: &[Corner]) -> (Shares, V) {
     let mut best: Option<(Shares, V, f64)> = None;
-    for mask in 1u32..1 << corners.len() {
-        let some: Vec<Corner> =
-            corners.iter().enumerate().filter(|(i, _)| mask >> i & 1 == 1).map(|(_, c)| *c).collect();
-        let Some(weights) = weights(&some) else { continue };
+    let newest = 1u32 << (corners.len() - 1);
+    for mask in (1u32..1 << corners.len()).filter(|m| m & newest != 0) {
+        let mut some = Shares { corners: [corners[0]; 4], weights: [0.0; 4], len: 0 };
+        for (i, c) in corners.iter().enumerate() {
+            if mask >> i & 1 == 1 {
+                some.corners[some.len] = *c;
+                some.len += 1;
+            }
+        }
+        let Some(weights) = weights(&some.corners[..some.len]) else { continue };
+        some.weights = weights;
         // (All the corners at once, inside a tetrahedron: they overlap.)
-        let at = some.iter().zip(&weights).fold(V([0.0; 3]), |sum, (c, w)| sum.plus(c.p, *w));
+        let at = (0..some.len).fold(V([0.0; 3]), |sum, i| sum.plus(some.corners[i].p, weights[i]));
         let far = at.dot(at);
         if best.as_ref().is_none_or(|b| far < b.2 - 1e-18) {
-            best = Some((some.into_iter().zip(weights).collect(), at, far));
+            best = Some((some, at, far));
         }
     }
-    let (parts, at, _) = best.unwrap_or_else(|| (vec![(corners[0], 1.0)], corners[0].p, 0.0));
+    let (parts, at, _) = best.unwrap_or_else(|| (Shares::one(corners[0]), corners[0].p, 0.0));
     (parts, at)
 }
 
 /// How much of each corner makes the point nearest the origin on the flat
 /// (point, line, plane or space) through them, if that point is between them.
-fn weights(corners: &[Corner]) -> Option<Vec<f64>> {
+fn weights(corners: &[Corner]) -> Option<[f64; 4]> {
     let base = corners[0].p;
-    let edges: Vec<V> = corners[1..].iter().map(|c| c.p.minus(base)).collect();
-    let n = edges.len();
+    let n = corners.len() - 1;
+    let mut edges = [V([0.0; 3]); 3];
+    for (e, c) in edges.iter_mut().zip(&corners[1..]) {
+        *e = c.p.minus(base);
+    }
     // Solve (edges · edges) w = -(edges · base) by elimination.
     let mut m = [[0.0f64; 4]; 3];
     for i in 0..n {
@@ -175,23 +201,35 @@ fn weights(corners: &[Corner]) -> Option<Vec<f64>> {
             }
         }
     }
-    let mut out = vec![0.0];
-    out.extend((0..n).map(|i| m[i][3] / m[i][i]));
+    let mut out = [0.0; 4];
+    for i in 0..n {
+        out[i + 1] = m[i][3] / m[i][i];
+    }
     out[0] = 1.0 - out.iter().sum::<f64>();
-    out.iter().all(|w| *w >= -1e-12).then_some(out)
+    out[..=n].iter().all(|w| *w >= -1e-12).then_some(out)
 }
 
 /// How far apart two shapes are, `a` moved by `offset`: the vector from the
 /// nearest point of `b` to the nearest point of `a`, and that point of `b`.
 /// `None` when they overlap. Everything is measured from `origin`.
+#[cfg(test)]
 fn gap(a: &Solid, offset: V, b: &Solid, origin: V) -> Option<(V, V)> {
+    gap_from(a, offset, b, origin, V([1.0, 0.0, 0.0]), 0.0).map(|(apart, on_b, _)| (apart, on_b))
+}
+
+/// [`gap`], starting from the corner furthest along `start`, and how far
+/// apart they are at least. The distance can be out by `slack` of how much
+/// further apart than touching they are, and by `slack` of 1e-5 studs.
+fn gap_from(a: &Solid, offset: V, b: &Solid, origin: V, start: V, slack: f64) -> Option<(V, V, f64)> {
     let corner = |dir: V| {
         let pa = a.furthest(dir, origin).plus(offset, 1.0);
         let pb = b.furthest(V([0.0; 3]).minus(dir), origin);
         Corner { p: pa.minus(pb), b: pb }
     };
-    let mut simplex = vec![corner(V([1.0, 0.0, 0.0]))];
-    let mut found = (vec![(simplex[0], 1.0)], simplex[0].p);
+    let first = corner(start);
+    let mut simplex = [first; 4];
+    let mut len = 1;
+    let mut found = (Shares::one(first), first.p);
     for _ in 0..64 {
         let at = found.1;
         let far = at.dot(at);
@@ -199,36 +237,159 @@ fn gap(a: &Solid, offset: V, b: &Solid, origin: V) -> Option<(V, V)> {
             return None;
         }
         let next = corner(V([0.0; 3]).minus(at));
+        let long = far.sqrt();
         // No corner is nearer: this is the nearest point.
-        if far - at.dot(next.p) <= 1e-7 * far {
+        if far - at.dot(next.p) <= (1e-7 * long).max(slack * (long - TOUCHING)).max(slack * 1e-5) * long {
             break;
         }
-        simplex.push(next);
-        let better = nearest(&simplex);
-        if better.0.len() == 4 {
+        simplex[len] = next;
+        len += 1;
+        let better = nearest(&simplex[..len]);
+        if better.0.len == 4 {
             return None;
         }
         if better.1.dot(better.1) >= far {
             break;
         }
-        simplex = better.0.iter().map(|(c, _)| *c).collect();
+        len = better.0.len;
+        simplex[..len].copy_from_slice(&better.0.corners[..len]);
         found = better;
     }
-    let on_b = found.0.iter().fold(V([0.0; 3]), |sum, (c, w)| sum.plus(c.b, *w));
-    Some((found.1, on_b))
+    let at = found.1;
+    let least = at.dot(corner(V([0.0; 3]).minus(at)).p) / at.dot(at).sqrt();
+    Some((at, found.0.point_on_b(), least))
 }
 
 /// Moves `a` along the unit vector `dir` until it meets `b`: how far it
 /// goes, the outward normal of `b` there and the point they meet at. `None`
 /// when they don't meet within `reach`, or overlap from the start.
 fn sweep(a: &Solid, dir: Vec3, reach: f32, b: &Solid) -> Option<(f32, Vec3, Vec3)> {
+    if a.shape == PartShape::Ball && matches!(b.shape, PartShape::Block | PartShape::Ball) {
+        return sweep_ball(a, dir, reach, b);
+    }
+    sweep_hulls(a, dir, reach, b)
+}
+
+/// [`sweep`] for a ball against a block or a ball, worked out directly.
+fn sweep_ball(a: &Solid, dir: Vec3, reach: f32, b: &Solid) -> Option<(f32, Vec3, Vec3)> {
+    let r = f64::from(a.reach());
+    let axes = [V::of(b.rot.x), V::of(b.rot.y), V::of(b.rot.z)];
+    let half = if b.shape == PartShape::Ball {
+        let rb = f64::from(b.reach());
+        [rb, rb, rb]
+    } else {
+        V::of(b.half).0
+    };
+    let to = V::of(a.center).minus(V::of(b.center));
+    let (o, d) = if b.shape == PartShape::Ball {
+        (to, V::of(dir))
+    } else {
+        (V(axes.map(|x| x.dot(to))), V(axes.map(|x| x.dot(V::of(dir)))))
+    };
+    let nearest = |p: V| -> (V, V, f64) {
+        if b.shape == PartShape::Ball {
+            let long = p.dot(p).sqrt();
+            let on = if long > 1e-300 { V(p.0.map(|v| v / long * half[0])) } else { V([0.0; 3]) };
+            (on, p.minus(on), (long - half[0]).max(0.0))
+        } else {
+            let on = V(std::array::from_fn(|i| p.0[i].clamp(-half[i], half[i])));
+            let off = p.minus(on);
+            (on, off, off.dot(off).sqrt())
+        }
+    };
+    let world = |v: V, point: bool| {
+        let turned = if b.shape == PartShape::Ball {
+            v
+        } else {
+            (0..3).fold(V([0.0; 3]), |sum, i| sum.plus(axes[i], v.0[i]))
+        };
+        if point { turned.plus(V::of(b.center), 1.0) } else { turned }
+    };
+    let met = |t: f64| {
+        let (on, off, far) = nearest(o.plus(d, t));
+        let normal = if far > 1e-300 { V(off.0.map(|v| v / far)) } else { V([0.0; 3]).minus(d) };
+        Some((t as f32, world(normal, false).to(), world(on, true).to()))
+    };
+    let (_, off, far) = nearest(o);
+    let apart = far - r;
+    if apart < TOUCHING * 0.1 {
+        return None;
+    }
+    if apart <= TOUCHING {
+        let closing = -off.dot(d) / far;
+        return if closing <= 1e-6 { None } else { met(0.0) };
+    }
+    let reach = f64::from(reach);
+    let into_ball = |at: V| {
+        let o = o.minus(at);
+        let b = o.dot(d);
+        let disc = b * b - (o.dot(o) - r * r);
+        (disc >= 0.0).then(|| -b - disc.sqrt())
+    };
+    let mut first = f64::INFINITY;
+    let mut take = |t: f64| {
+        if t >= 0.0 && t < first {
+            first = t;
+        }
+    };
+    if b.shape == PartShape::Ball {
+        let grown = half[0] + r;
+        let bb = o.dot(d);
+        let disc = bb * bb - (o.dot(o) - grown * grown);
+        if disc >= 0.0 {
+            take(-bb - disc.sqrt());
+        }
+    } else {
+        let slack = 1e-9 * (half[0] + half[1] + half[2] + r);
+        for i in 0..3 {
+            let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+            if d.0[i].abs() > 1e-12 {
+                for side in [-1.0, 1.0] {
+                    if d.0[i] * side < 0.0 {
+                        let t = (side * (half[i] + r) - o.0[i]) / d.0[i];
+                        let p = o.plus(d, t);
+                        if p.0[j].abs() <= half[j] + slack && p.0[k].abs() <= half[k] + slack {
+                            take(t);
+                        }
+                    }
+                }
+            }
+            let a2 = d.0[j] * d.0[j] + d.0[k] * d.0[k];
+            if a2 > 1e-12 {
+                for (sj, sk) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+                    let (oj, ok) = (o.0[j] - sj * half[j], o.0[k] - sk * half[k]);
+                    let b2 = oj * d.0[j] + ok * d.0[k];
+                    let disc = b2 * b2 - a2 * (oj * oj + ok * ok - r * r);
+                    if disc >= 0.0 {
+                        let t = (-b2 - disc.sqrt()) / a2;
+                        if (o.0[i] + d.0[i] * t).abs() <= half[i] + slack {
+                            take(t);
+                        }
+                    }
+                }
+            }
+        }
+        for corner in 0..8 {
+            let at = V(std::array::from_fn(|i| if corner >> i & 1 == 1 { half[i] } else { -half[i] }));
+            if let Some(t) = into_ball(at) {
+                take(t);
+            }
+        }
+    }
+    (first <= reach).then(|| met(first)).flatten()
+}
+
+/// [`sweep`] for any two shapes, a step at a time.
+fn sweep_hulls(a: &Solid, dir: Vec3, reach: f32, b: &Solid) -> Option<(f32, Vec3, Vec3)> {
     let (origin, way, reach) = (V::of(a.center), V::of(dir), f64::from(reach));
     let mut gone = 0.0;
     let mut met = None;
     // Each step goes as far as the plane between the two allows, so it can
     // never pass through; flat sides meet after a step or two.
     for _ in 0..64 {
-        let Some((apart, on_b)) = gap(a, V([0.0; 3]).plus(way, gone), b, origin) else { break };
+        let start = met.map_or(V::of(b.center - a.center), |(normal, _): (V, V)| V([0.0; 3]).minus(normal));
+        let offset = V([0.0; 3]).plus(way, gone);
+        let Some((apart, on_b, least)) = gap_from(a, offset, b, origin, start, 0.01) else { break };
         let far = apart.dot(apart).sqrt();
         let normal = V([0.0; 3]).plus(apart, 1.0 / far);
         let closing = -normal.dot(way);
@@ -245,7 +406,7 @@ fn sweep(a: &Solid, dir: Vec3, reach: f32, b: &Solid) -> Option<(f32, Vec3, Vec3
         }
         met = Some((normal, on_b));
         // (Short by half of what counts as touching, to end up beside it.)
-        gone += (far - TOUCHING * 0.5) / closing;
+        gone += (least - TOUCHING * 0.5).max(0.0) / closing;
         if gone > reach {
             return None;
         }
@@ -453,5 +614,57 @@ mod tests {
             }
         }
         assert!(hits > 100, "{hits}");
+    }
+
+    #[test]
+    fn a_ball_sweeps_as_any_shape_does() {
+        let mut seed = 5u32;
+        let mut next = move |low: f32, high: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            low + (high - low) * (seed >> 16) as f32 / 65535.0
+        };
+        let mut hits = 0;
+        for round in 0..2000 {
+            let shape = if round % 3 == 0 { PartShape::Ball } else { PartShape::Block };
+            let size = if round % 7 == 0 {
+                Vec3::new(next(100.0, 2000.0), next(0.5, 4.0), next(100.0, 2000.0))
+            } else {
+                Vec3::new(next(0.5, 8.0), next(0.5, 8.0), next(0.5, 8.0))
+            };
+            let at = Vec3::new(next(-500.0, 500.0), next(-50.0, 50.0), next(-500.0, 500.0));
+            let rot = turned(next(-90.0, 90.0), next(-180.0, 180.0), next(-180.0, 180.0));
+            let b = Solid { shape, ..Solid::block(at, rot, size) };
+            let from = at + Vec3::new(next(-12.0, 12.0), next(-12.0, 12.0), next(-12.0, 12.0));
+            let ball = Solid::ball(from, next(0.2, 4.0));
+            let towards = (at + Vec3::new(next(-3.0, 3.0), next(-3.0, 3.0), next(-3.0, 3.0)) - from)
+                .normalize_or_zero();
+            if towards == Vec3::ZERO {
+                continue;
+            }
+            match (sweep_ball(&ball, towards, 40.0, &b), sweep_hulls(&ball, towards, 40.0, &b)) {
+                (Some((t, n, p)), Some((u, m, q))) => {
+                    assert!(
+                        (t - u).abs() < 0.001 / n.dot(towards).abs().max(0.01),
+                        "round {round}: {t} {u} {}",
+                        n.dot(towards)
+                    );
+                    assert!((n - m).length() < 0.02, "round {round}: {n:?} {m:?}");
+                    assert!(
+                        (p - q).length() < 0.02 * (1.0 + q.length() * 1e-3),
+                        "round {round}: {p:?} {q:?}"
+                    );
+                    hits += 1;
+                    let apart = |t: f32| gap(&ball, V::of(towards * t), &b, V::of(ball.center));
+                    let back = 0.002 / n.dot(towards).abs().max(0.01);
+                    assert!(apart(t).is_none_or(|g| g.0.dot(g.0) < 1e-7), "round {round}");
+                    assert!(t < back || apart(t - back).is_some(), "round {round}");
+                }
+                (None, None) => {}
+                (Some((t, n, _)), None) | (None, Some((t, n, _))) => {
+                    assert!(n.dot(towards).abs() < 0.05 || t < 0.002, "round {round}: {t} {n:?}");
+                }
+            }
+        }
+        assert!(hits > 800, "{hits}");
     }
 }
