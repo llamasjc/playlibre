@@ -7406,6 +7406,7 @@ impl PlaySession {
                 let gui = t.create(ClassKind::PlayerGui, "PlayerGui").expect("player GUIs can be created");
                 let _ = t.set_parent(gui, Some(player));
                 avatar.gui = Some(gui);
+                crate::session::add_touch_gui(&mut t, gui);
             }
             self.avatars.push(avatar);
             self.runtime.set_local_player(Some(player));

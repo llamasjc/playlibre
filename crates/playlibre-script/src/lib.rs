@@ -294,12 +294,17 @@ pub struct Devices {
 
 impl Default for Devices {
     fn default() -> Self {
+        let phone = cfg!(any(target_os = "android", target_os = "ios"));
         Devices {
-            touch: false,
+            touch: phone,
             gamepad: false,
-            last: playlibre_instance::UserInputType::default(),
-            keyboard: true,
-            mouse: true,
+            last: if phone {
+                playlibre_instance::UserInputType::Touch
+            } else {
+                playlibre_instance::UserInputType::default()
+            },
+            keyboard: !phone,
+            mouse: !phone,
             vibration: false,
             rumble: false,
         }

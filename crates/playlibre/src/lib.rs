@@ -510,7 +510,11 @@ impl Default for Editor {
             paused: false,
             menu_tab: ui::MenuTab::Players,
             confirm: None,
-            touch: Default::default(),
+            touch: {
+                let mut touch = touch::TouchPad::default();
+                touch.seen = MOBILE;
+                touch
+            },
             ribbon: ui::RibbonTab::Home,
             show_explorer: true,
             show_properties: true,

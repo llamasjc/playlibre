@@ -198,6 +198,7 @@ local ENUMS = {
 	ElasticBehavior = { "WhenScrollable", "Always", "Never" },
 	ScrollBarInset = { "None", "ScrollBar", "Always" },
 	ScreenInsets = { "None", "DeviceSafeInsets", "CoreUISafeInsets", "TopbarSafeInsets" },
+	PreferredInput = { "KeyboardAndMouse", "Gamepad", "Touch" },
 	CollisionFidelity = { "Default", "Hull", "Box", "PreciseConvexDecomposition" },
 	RenderFidelity = { "Automatic", "Precise", "Performance" },
 	MeshType = { "Head", "Torso", "Wedge", "Sphere", "Cylinder", "FileMesh", "Brick", "Prism", "Pyramid", "ParallelRamp", "RightAngleRamp", "CornerWedge" },
@@ -3238,9 +3239,16 @@ add(props, "UserInputService", {
 	OnScreenKeyboardVisible = false,
 	OnScreenKeyboardPosition = Vector2.zero,
 	OnScreenKeyboardSize = Vector2.zero,
-	PreferredInput = NIL,
 })
 add(getters, "UserInputService", {
+	PreferredInput = function(self)
+		if self.GamepadEnabled and not self.KeyboardEnabled and not self.TouchEnabled then
+			return Enum.PreferredInput.Gamepad
+		elseif self.TouchEnabled and not self.KeyboardEnabled then
+			return Enum.PreferredInput.Touch
+		end
+		return Enum.PreferredInput.KeyboardAndMouse
+	end,
 	MouseBehavior = function(_, s)
 		return stored(s, "MouseBehavior", Enum.MouseBehavior.Default)
 	end,

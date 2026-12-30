@@ -4897,7 +4897,7 @@ fn forward_keys(
     // Phones and tablets have neither a keyboard nor a mouse (unless one is
     // plugged in, which scripts then see once it's used).
     session.set_devices(playlibre_script::Devices {
-        touch: touch.touched,
+        touch: phone || touch.touched,
         gamepad: !gamepads.is_empty(),
         last: *last,
         keyboard: !phone || *last == UserInputType::Keyboard,

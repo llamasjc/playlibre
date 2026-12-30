@@ -1461,9 +1461,9 @@ fn games_can_hide_the_touch_controls_and_see_what_the_player_has() {
     });
     run(
         &rt,
-        r#"local uis = game:GetService("UserInputService") print(uis.KeyboardEnabled, uis.TouchEnabled)"#,
+        r#"local uis = game:GetService("UserInputService") print(uis.KeyboardEnabled, uis.TouchEnabled, uis.PreferredInput == Enum.PreferredInput.Touch)"#,
     );
-    assert_eq!(printed(&rt), vec!["true true", "now Touch", "false true"]);
+    assert_eq!(printed(&rt), vec!["true true", "now Touch", "false true true"]);
 }
 
 #[test]

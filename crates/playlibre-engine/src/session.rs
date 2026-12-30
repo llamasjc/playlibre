@@ -698,6 +698,9 @@ impl PlaySession {
             let gui = t.create(ClassKind::PlayerGui, "PlayerGui").expect("player GUIs can be created");
             t.set_parent(gui, Some(player)).expect("fresh GUIs can be parented");
             avatar.gui = Some(gui);
+            if !remote {
+                add_touch_gui(&mut t, gui);
+            }
             let backpack = t.create(ClassKind::Backpack, "Backpack").expect("backpacks can be created");
             t.set_parent(backpack, Some(player)).expect("fresh backpacks can be parented");
             avatar.backpack = Some(backpack);
@@ -3250,4 +3253,42 @@ fn tidy_trace(text: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The reference platform's TouchGui on phones and tablets, where games
+/// find the jump button and thumbstick to place their own buttons by.
+pub(crate) fn add_touch_gui(t: &mut InstanceTree, gui: InstanceId) {
+    if !cfg!(any(target_os = "android", target_os = "ios")) {
+        return;
+    }
+    use playlibre_instance::UDim2;
+    let make = |t: &mut InstanceTree, class, name: &str, parent, size: UDim2, at: UDim2| {
+        let id = t.create(class, name).ok()?;
+        let _ = t.set(id, Property::Size, PropertyValue::UDim2(size));
+        let _ = t.set(id, Property::Position, PropertyValue::UDim2(at));
+        let _ = t.set(id, Property::BackgroundTransparency, PropertyValue::Number(1.0));
+        t.set_parent(id, Some(parent)).ok()?;
+        Some(id)
+    };
+    let Ok(screen) = t.create(ClassKind::ScreenGui, "TouchGui") else { return };
+    let _ = t.set(screen, Property::ResetOnSpawn, PropertyValue::Bool(false));
+    if t.set_parent(screen, Some(gui)).is_err() {
+        return;
+    }
+    let whole = UDim2::new(1.0, 0.0, 1.0, 0.0);
+    let Some(frame) = make(t, ClassKind::Frame, "TouchControlFrame", screen, whole, UDim2::default()) else {
+        return;
+    };
+    let stick = (UDim2::new(0.4, 0.0, 0.6667, 0.0), UDim2::new(0.0, 0.0, 0.3333, 0.0));
+    make(t, ClassKind::Frame, "DynamicThumbstickFrame", frame, stick.0, stick.1);
+    if let Some(jump) = make(
+        t,
+        ClassKind::ImageLabel,
+        "JumpButton",
+        frame,
+        UDim2::new(0.0, 70.0, 0.0, 70.0),
+        UDim2::new(1.0, -95.0, 1.0, -90.0),
+    ) {
+        let _ = t.set(jump, Property::ImageTransparency, PropertyValue::Number(1.0));
+    }
 }
