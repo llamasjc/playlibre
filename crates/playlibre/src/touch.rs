@@ -773,6 +773,16 @@ mod tests {
     }
 
     #[test]
+    fn controls_fit_a_phone_held_upright() {
+        let v = Rect::from_min_size(Pos2::ZERO, Vec2::new(390.0, 844.0));
+        let stick = Rect::from_center_size(stick_home(v), Vec2::splat(2.0 * stick_radius(v)));
+        let jump = Rect::from_center_size(jump_center(v), Vec2::splat(2.0 * jump_radius(v)));
+        assert!(v.contains_rect(stick) && v.contains_rect(jump) && !stick.intersects(jump));
+        assert!(stick_zone(v).contains(stick_home(v)) && !stick_zone(v).contains(jump_center(v)));
+        assert!(stick_zone(v).min.y >= v.height() / 2.0);
+    }
+
+    #[test]
     fn a_finger_on_a_draggable_part_drags_it_instead_of_looking() {
         let v = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0));
         let mut pad = TouchPad::default();
