@@ -363,16 +363,11 @@ fn overhead_label(painter: &egui::Painter, label: &playlibre_engine::labels::Lab
         y = bar.top() - 3.0;
     }
     if let Some(name) = &label.name {
-        let font = egui::FontId::proportional(15.0);
-        let at = Pos2::new(p.x, y);
-        painter.text(
-            at + egui::vec2(1.0, 1.0),
-            Align2::CENTER_BOTTOM,
-            name,
-            font.clone(),
-            Color32::from_black_alpha(200),
-        );
-        painter.text(at, Align2::CENTER_BOTTOM, name, font, Color32::WHITE);
+        let galley = painter.layout_no_wrap(name.clone(), egui::FontId::proportional(15.0), Color32::WHITE);
+        let at = Align2::CENTER_BOTTOM.anchor_size(Pos2::new(p.x, y), galley.size()).min;
+        let shadow = Color32::from_black_alpha(200);
+        painter.galley_with_override_text_color(at + egui::vec2(1.0, 1.0), galley.clone(), shadow);
+        painter.galley(at, galley, Color32::WHITE);
     }
 }
 
@@ -1261,6 +1256,8 @@ struct Memo {
 thread_local! {
     static MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new(Memo::default());
     static FITS: std::cell::RefCell<foldhash::HashMap<u64, f32>> =
+        std::cell::RefCell::new(foldhash::HashMap::default());
+    static LAST_FIT: std::cell::RefCell<foldhash::HashMap<InstanceId, (f32, egui::Vec2)>> =
         std::cell::RefCell::new(foldhash::HashMap::default());
     /// Text sizes measured (see [`measure_text`]), by a hash of what was measured.
     static MEASURED: std::cell::RefCell<foldhash::HashMap<u64, (f32, f32)>> =
@@ -2190,8 +2187,8 @@ fn draw_text(
     let lay = |size: f32| painter.layout_job(job_at(size, wrap, own_scale).0);
     let size = if scaled {
         let key = {
-            use std::hash::{Hash, Hasher};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
+            use std::hash::{BuildHasher, Hash, Hasher};
+            let mut h = foldhash::fast::FixedState::with_seed(0xf175).build_hasher();
             text.hash(&mut h);
             for v in [room.x, room.y, least, most, own_scale] {
                 v.to_bits().hash(&mut h);
@@ -2202,16 +2199,21 @@ fn draw_text(
         };
         FITS.with_borrow(|f| f.get(&key).copied()).unwrap_or_else(|| {
             // The biggest whole size that fits, found by halving the gap.
-            let (mut lo, mut hi) = (least.round().max(1.0), most.round().max(1.0) + 1.0);
-            while hi - lo > 1.0 {
-                let mid = ((lo + hi) / 2.0).floor();
-                let g = lay(mid);
-                if g.size().x <= room.x + 0.5 && g.size().y <= room.y + 0.5 && !splits_words(&g) {
-                    lo = mid;
-                } else {
-                    hi = mid;
+            let fits = |at: f32| {
+                let g = lay(at);
+                g.size().x <= room.x + 0.5 && g.size().y <= room.y + 0.5 && !splits_words(&g)
+            };
+            let guess = LAST_FIT.with_borrow(|l| l.get(&id).copied()).map(|(was, at)| {
+                let by = (room.x / at.x.max(1.0)).min(room.y / at.y.max(1.0));
+                (was * by).floor()
+            });
+            let lo = biggest_fit(least.round().max(1.0), most.round().max(1.0) + 1.0, guess, fits);
+            LAST_FIT.with_borrow_mut(|l| {
+                if l.len() > 4096 {
+                    l.clear();
                 }
-            }
+                l.insert(id, (lo, room));
+            });
             FITS.with_borrow_mut(|f| {
                 if f.len() > 4096 {
                     f.clear();
@@ -2234,6 +2236,7 @@ fn draw_text(
         crate::rich_text::keep_lines(&mut job, &own);
     }
     let (size, slack) = (size * detail, 0.5 * detail);
+    let mut laid = None;
     if wrapped && !scaled {
         // Lines that would end below the box aren't drawn.
         let whole = painter.layout_job(job.clone());
@@ -2241,6 +2244,8 @@ fn draw_text(
         if fit < whole.rows.len() {
             job.wrap.max_rows = fit;
             job.wrap.overflow_character = None;
+        } else {
+            laid = Some(whole);
         }
     }
     // Letters not shown yet keep their place.
@@ -2257,7 +2262,11 @@ fn draw_text(
         }
         painter.layout_job(job)
     };
-    let galley = if hidden == usize::MAX { painter.layout_job(job.clone()) } else { paint(&|_| None) };
+    let galley = match laid {
+        Some(g) if hidden == usize::MAX => g,
+        _ if hidden == usize::MAX => painter.layout_job(job.clone()),
+        _ => paint(&|_| None),
+    };
     let mut lines: Vec<Line> = Vec::new();
     let tagged = tags.iter().any(Option::is_some);
     for o in outlines {
@@ -2328,6 +2337,30 @@ fn draw_text(
             gradient_since(painter, start, bounds_rect, g);
         }
     }
+}
+
+/// The biggest whole size in `lo..hi` that `fits` (`lo` if none), found by
+/// halving the gap, starting with `guess` and the size after it.
+fn biggest_fit(mut lo: f32, mut hi: f32, guess: Option<f32>, fits: impl Fn(f32) -> bool) -> f32 {
+    if let Some(guess) = guess.filter(|g| *g > lo && *g < hi) {
+        if fits(guess) {
+            lo = guess;
+            if guess + 1.0 < hi && !fits(guess + 1.0) {
+                hi = guess + 1.0;
+            }
+        } else {
+            hi = guess;
+        }
+    }
+    while hi - lo > 1.0 {
+        let mid = ((lo + hi) / 2.0).floor();
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 /// Which side of the edge a stroke or border is drawn on (0 outside,
@@ -4452,6 +4485,33 @@ mod tests {
         let mut tags = vec![None];
         assert_eq!(crate::rich_text::split_after(&mut job, &mut tags, 3), 1);
         assert_eq!((job.sections.len(), tags.len(), job.text.as_str()), (2, 2, "Hello"));
+    }
+
+    #[test]
+    fn a_guess_finds_the_same_size_in_fewer_tries() {
+        for best in 2..=100 {
+            let tries = std::cell::Cell::new(0);
+            let fits = |s: f32| {
+                tries.set(tries.get() + 1);
+                s <= best as f32
+            };
+            let cold = biggest_fit(1.0, 101.0, None, fits);
+            assert_eq!(cold, best as f32);
+            for guess in [
+                None,
+                Some(0.0),
+                Some(1.0),
+                Some(50.0),
+                Some(best as f32),
+                Some(best as f32 - 3.0),
+                Some(200.0),
+            ] {
+                assert_eq!(biggest_fit(1.0, 101.0, guess, fits), cold, "{best} {guess:?}");
+            }
+            tries.set(0);
+            biggest_fit(1.0, 101.0, Some(best as f32), fits);
+            assert!(tries.get() <= 2, "{best}: {}", tries.get());
+        }
     }
 
     fn gui(tree: &mut InstanceTree, class: ClassKind, parent: InstanceId, name: &str) -> InstanceId {
