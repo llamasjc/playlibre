@@ -543,6 +543,7 @@ addEventListener('keydown', (e) => {
 });
 
 async function main() {
+  navigator.serviceWorker?.register('/play/sw.js').catch(() => {});
   const gameId = new URLSearchParams(location.search).get('game') || '';
   if (!gameId) {
     say('No game was chosen. Pick one on PlayLibre and press Play in browser.', true);
