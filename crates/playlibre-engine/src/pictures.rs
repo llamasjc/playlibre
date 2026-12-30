@@ -1153,14 +1153,18 @@ fn pick_pack(phone: bool, astc: bool, formats: CompressedImageFormats) -> u8 {
 }
 
 #[cfg(feature = "view")]
-pub fn use_gpu_formats(formats: CompressedImageFormats) {
-    let phone = cfg!(any(target_os = "android", target_os = "ios"));
+pub fn use_gpu_formats(formats: CompressedImageFormats, phone: bool) {
+    let phone = phone || cfg!(any(target_os = "android", target_os = "ios"));
     PACK.store(pick_pack(phone, HAS_ASTC, formats), Ordering::Relaxed);
 }
 
 #[cfg(feature = "view")]
-pub fn note_gpu_formats(support: Option<bevy::prelude::Res<bevy::image::CompressedImageFormatSupport>>) {
-    use_gpu_formats(support.map_or(CompressedImageFormats::NONE, |s| s.0));
+pub fn note_gpu_formats(
+    support: Option<bevy::prelude::Res<bevy::image::CompressedImageFormatSupport>>,
+    quality: Option<bevy::prelude::Res<crate::view::GraphicsQuality>>,
+) {
+    let phone = quality.is_some_and(|q| q.is_phone());
+    use_gpu_formats(support.map_or(CompressedImageFormats::NONE, |s| s.0), phone);
 }
 
 #[cfg(feature = "view")]
@@ -1465,7 +1469,7 @@ mod tests {
 
     #[test]
     fn only_phones_pack_pictures() {
-        use_gpu_formats(CompressedImageFormats::NONE);
+        use_gpu_formats(CompressedImageFormats::NONE, true);
         assert_eq!(PACK.load(Ordering::Relaxed), PLAIN);
         let both = CompressedImageFormats::ETC2 | CompressedImageFormats::ASTC_LDR;
         assert_eq!(pick_pack(false, true, both), PLAIN);
@@ -1476,7 +1480,7 @@ mod tests {
         if cfg!(any(target_os = "android", target_os = "ios")) {
             return;
         }
-        use_gpu_formats(both);
+        use_gpu_formats(both, false);
         assert_eq!(PACK.load(Ordering::Relaxed), PLAIN);
     }
 
