@@ -207,6 +207,8 @@ pub struct BlurLook {
     pub widest: f32,
 }
 
+const PHONE_BLUR: f32 = 16.0;
+
 pub fn blur_look(tree: &InstanceTree) -> Option<BlurLook> {
     let blur = kept_effects(tree, ClassKind::BlurEffect)
         .iter()
@@ -288,8 +290,13 @@ fn sync_screen_effects(
     let next = coming.as_ref().and_then(|c| c.0.as_ref()).map(|(quality, _)| glow(Some(quality)));
     let grade = grading(&tree);
     let tone = tonemapping(&tree);
+    let lean = quality.as_deref().is_some_and(|q| q.lean());
     let blur = blur_look(&tree)
-        .filter(|_| !cfg!(target_arch = "wasm32") && quality.as_deref().is_none_or(|q| q.screen_effects()));
+        .filter(|_| !cfg!(target_arch = "wasm32") && quality.as_deref().is_none_or(|q| q.screen_effects()))
+        .map(|look| {
+            let phone = quality.as_deref().is_some_and(|q| q.is_phone());
+            BlurLook { widest: if phone { look.widest.min(PHONE_BLUR) } else { look.widest }, ..look }
+        });
     for (entity, bloom, current, current_tone, dof, rig) in &cameras {
         let wanted = if rig { now } else { next.unwrap_or(now) };
         if blur != *blurred || blur.is_some() != dof.is_some() {
@@ -317,7 +324,7 @@ fn sync_screen_effects(
                         } else {
                             BloomCompositeMode::EnergyConserving
                         },
-                        max_mip_dimension: 256,
+                        max_mip_dimension: if lean { 128 } else { 256 },
                         ..Bloom::NATURAL
                     });
                 }

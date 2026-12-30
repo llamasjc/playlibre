@@ -166,6 +166,7 @@ impl SpecializedRenderPipeline for RaysPipeline {
             vertex: self.fullscreen.to_vertex_state(),
             fragment: Some(FragmentState {
                 shader: self.shader.clone(),
+                constants: if crate::bevy_shaders::LEAN { vec![("STEPS".into(), 16.0)] } else { Vec::new() },
                 targets: vec![Some(ColorTargetState { format, blend: None, write_mask: ColorWrites::ALL })],
                 ..default()
             }),

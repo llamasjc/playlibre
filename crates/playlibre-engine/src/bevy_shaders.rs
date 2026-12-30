@@ -11,12 +11,12 @@ const SURFACE_MARK: &str = "let out = deferred_output(in, pbr_input);";
 const SURFACE_ONLY: &str = "const RELIEF: bool = ";
 
 const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
-const LEAN: bool = PHONE || cfg!(target_arch = "wasm32");
+pub(crate) const LEAN: bool = PHONE || cfg!(target_arch = "wasm32");
 
 const FULL: &str = "alias half = f32;\nalias half3 = vec3<f32>;\n";
 const HALF: &str = "enable f16;\nalias half = f16;\nalias half3 = vec3<f16>;\n";
 
-const PHONE_SURFACE: [(&str, &str); 4] = [
+const PHONE_SURFACE: [(&str, &str); 5] = [
     (
         "let burley = (1.0 + f90 * pow5(1.0 - NdotL)) * (1.0 + f90 * pow5(1.0 - on.NdotV));",
         "let burley = 1.0;",
@@ -31,6 +31,7 @@ const PHONE_SURFACE: [(&str, &str); 4] = [
         "return on.diffuse * (saturate(dot(on.N, L)) * strength / PI) * colour.rgb;",
     ),
     ("const RELIEF: bool = true;", "const RELIEF: bool = false;"),
+    ("for (var i = 0u; i < 4u; i++) {", "for (var i = 0u; i < select(4u, 2u, fine < 0.25); i++) {"),
 ];
 
 fn surface(phone: bool) -> String {
@@ -80,9 +81,21 @@ const PATCHES: [Patch; 3] = [
     },
 ];
 
+const LEAN_BLOOM: (&str, &str) = (
+    "    return vec4<f32>(sample_input_13_tap(uv), 1.0);\n",
+    "    let h = uniforms.scale / vec2<f32>(textureDimensions(input_texture));\n    \
+     var sum = textureSample(input_texture, s, uv).rgb * 4.0;\n    \
+     sum += textureSample(input_texture, s, uv + h).rgb;\n    \
+     sum += textureSample(input_texture, s, uv - h).rgb;\n    \
+     sum += textureSample(input_texture, s, uv + vec2<f32>(h.x, -h.y)).rgb;\n    \
+     sum += textureSample(input_texture, s, uv + vec2<f32>(-h.x, h.y)).rgb;\n    \
+     return vec4<f32>(sum * 0.125, 1.0);\n",
+);
+
 fn patched(text: &str, patch: &Patch) -> String {
     let text = text.replace("\r\n", "\n");
-    patch.swaps.iter().fold(text, |text, (from, to)| text.replace(from, to))
+    let text = patch.swaps.iter().fold(text, |text, (from, to)| text.replace(from, to));
+    if LEAN && patch.mark == PATCHES[2].mark { text.replace(LEAN_BLOOM.0, LEAN_BLOOM.1) } else { text }
 }
 
 pub(crate) fn build(app: &mut App) {
@@ -189,6 +202,12 @@ mod tests {
             assert_eq!(super::SURFACE.matches(from).count(), 1, "{from}");
             assert!(super::surface(true).contains(to));
         }
+    }
+
+    #[test]
+    fn lean_bloom_swaps_the_downsample() {
+        let text = include_str!("../../../vendor/bevy_post_process/src/bloom/bloom.wesl");
+        assert_eq!(text.matches(super::LEAN_BLOOM.0).count(), 1);
     }
 
     #[test]

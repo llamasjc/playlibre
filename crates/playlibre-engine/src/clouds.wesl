@@ -48,6 +48,12 @@ fn density(p: vec3<f32>) -> f32 {
     return soft(p) * look.shape.y;
 }
 
+fn rough_density(p: vec3<f32>) -> f32 {
+    let n = textureSampleLevel(noise, noise_sampler, (p + wind()) / BASE_SCALE, 0.0).r;
+    let lo = 1.0 - look.shape.x * 0.85 - 0.05;
+    return smoothstep(lo, lo + 0.3, n) * look.shape.y;
+}
+
 fn layer_at(eye: vec3<f32>, dir: vec3<f32>, height: f32) -> f32 {
     return (height - eye.y) / dir.y;
 }
@@ -71,6 +77,9 @@ fn flat_layer(eye: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
     }
     let sun = look.light.xyz;
     let toward = normalize(vec3<f32>(sun.x, max(sun.y, 0.15), sun.z)) * 700.0;
+@if(LEAN)
+    let ahead = rough_density(p + toward);
+@else
     let ahead = density(p + toward);
     let shade = clamp(exp(-ahead * 1.6) * 1.15, 0.3, 1.0);
     let powder = 1.0 - exp(-d * 4.0);

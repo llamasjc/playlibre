@@ -97,6 +97,20 @@ impl Material for CloudMaterial {
     fn enable_shadows() -> bool {
         false
     }
+
+    fn specialize(
+        _: &bevy::pbr::MaterialPipeline,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        _: &bevy::mesh::MeshVertexBufferLayoutRef,
+        _: bevy::pbr::MaterialPipelineKey<Self>,
+    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        if crate::bevy_shaders::LEAN
+            && let Some(fragment) = descriptor.fragment.as_mut()
+        {
+            fragment.shader_defs.push("LEAN".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Component)]

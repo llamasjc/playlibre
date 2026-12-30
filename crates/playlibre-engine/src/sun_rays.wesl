@@ -8,7 +8,7 @@ struct SunRays {
 @group(0) @binding(1) var screen_sampler: sampler;
 @group(0) @binding(2) var<uniform> rays: SunRays;
 
-const STEPS: i32 = 32;
+override STEPS: i32 = 32;
 
 @fragment
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
