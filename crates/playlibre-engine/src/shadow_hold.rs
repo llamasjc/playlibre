@@ -35,6 +35,7 @@ const CHANGED: f32 = 0.05;
 /// The same when things only wait to go into it.
 const WAITS: f32 = 0.25;
 const OLD: f32 = 1.0;
+const LEAN_OLD: f32 = 3.0;
 const PAD: f32 = 4.0;
 
 pub(crate) struct ShadowHoldPlugin;
@@ -314,9 +315,17 @@ fn longest(texel: f32) -> f32 {
     (HALF_BIAS * texel / SPEED).min(LONGEST)
 }
 
+fn room(size: usize) -> f32 {
+    match size {
+        ..=1024 => 1.5,
+        ..=2048 if cfg!(target_arch = "wasm32") => 1.25,
+        _ => ROOM,
+    }
+}
+
 /// The size of the maps, with room for the view to move.
 fn map_size(size: usize) -> usize {
-    ((size as f32 * ROOM) as usize).min(BIGGEST.max(size))
+    ((size as f32 * room(size)) as usize).min(BIGGEST.max(size))
 }
 
 /// (Bevy only takes powers of two in the main world.)
@@ -331,13 +340,14 @@ fn roomy(mut cascade: Cascade, size: usize) -> Cascade {
     if !x.is_finite() || x <= 0.0 {
         return cascade;
     }
-    let texel = cascade.texel_size * (ROOM * size as f32 / map_size(size) as f32);
+    let room = room(size);
+    let texel = cascade.texel_size * (room * size as f32 / map_size(size) as f32);
     let center = cascade.clip_from_world.w_axis.xy() / -x;
     let snapped = (center / texel).floor() * texel;
     let shift = snapped - center;
     let turn = &mut cascade.world_from_cascade;
     turn.w_axis += turn.x_axis * shift.x + turn.y_axis * shift.y;
-    let share = 1.0 / ROOM;
+    let share = 1.0 / room;
     let clip = &mut cascade.clip_from_world;
     for column in [&mut clip.x_axis, &mut clip.y_axis, &mut clip.z_axis] {
         column.x *= share;
@@ -397,8 +407,11 @@ pub(crate) fn hold(
     mut casters: ResMut<Casters>,
     mut kept: ResMut<Kept>,
     motion: Res<Motion>,
+    quality: Option<Res<crate::view::GraphicsQuality>>,
 ) {
     let size = map.size;
+    let lean = cfg!(target_arch = "wasm32") || quality.is_some_and(|q| q.is_phone());
+    let old_limit = if lean { LEAN_OLD } else { OLD };
     kept.0.clear();
     let mut before = std::mem::take(&mut held.maps);
     let aged = std::mem::replace(&mut held.aged, motion.since());
@@ -437,7 +450,7 @@ pub(crate) fn hold(
                     match state(i) {
                         (true, _) => CHANGED.max(short),
                         (_, true) => WAITS,
-                        _ => OLD,
+                        _ => old_limit,
                     }
                 }
             };
@@ -619,7 +632,9 @@ mod tests {
 
     #[test]
     fn a_roomy_map_is_wider_and_stays_on_its_texels() {
-        for (n, (size, texel)) in (0..80).map(|n| (n, [(2048, 0.125), (4096, 0.0703125)][n % 2])) {
+        for (n, (size, texel)) in
+            (0..90).map(|n| (n, [(1024, 0.25), (2048, 0.125), (4096, 0.0703125)][n % 3]))
+        {
             let mut plain = cascade(Vec3::new(4.0 + n as f32 * 0.37, 30.0, -7.0), 0.125);
             plain.texel_size = 256.0 / size as f32;
             let roomy = roomy(plain.clone(), size);
@@ -633,7 +648,7 @@ mod tests {
                 assert!(roomy.clip_from_world.transform_point3(p).xy().abs().max_element() < 0.9);
             }
         }
-        assert_eq!([1024, 2048, 4096].map(map_size), [1152, 2304, 4096]);
+        assert_eq!([1024, 2048, 4096].map(map_size), [1536, 2304, 4096]);
     }
 
     #[test]
