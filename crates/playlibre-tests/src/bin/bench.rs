@@ -169,6 +169,12 @@ const WORKLOADS: &[Workload] = &[
         about: "frames at 500 FPS: 1,000 loose parts alone, then a host and a player with 8 players walking",
         run: Run::Parts(fast_frames),
     },
+    Workload {
+        name: "npcs",
+        about: "120 dressed humanoids walking where a script sends them",
+        run: Run::Parts(npcs),
+    },
+    Workload { name: "npcs_lean", about: "the same, seen from a phone's camera", run: Run::Parts(npcs_lean) },
     Workload { name: "corpus_play", about: "playing the whole golden corpus", run: Run::One(corpus_play) },
     Workload {
         name: "heavy_place",
@@ -967,6 +973,74 @@ fn fast_frames() -> Times {
         ("solo", solo),
         ("host", on_host / 1500),
         ("guest", on_guest / 1500),
+    ]
+}
+
+const NPC_SCRIPT: &str = r#"
+local rng = Random.new(7)
+local walkers = {}
+for _, model in workspace:GetChildren() do
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    if humanoid and model.Name:sub(1, 3) == "Npc" then
+        table.insert(walkers, humanoid)
+    end
+end
+while true do
+    for _, humanoid in walkers do
+        if rng:NextNumber() < 0.3 then
+            humanoid:MoveTo(Vector3.new(rng:NextNumber(-80, 80), 3, rng:NextNumber(-80, 80)))
+        end
+        if humanoid.MoveDirection.Magnitude > 0 and humanoid.Health > 0 then
+            humanoid.WalkSpeed = 12 + rng:NextNumber() * 6
+        end
+    end
+    task.wait(0.5)
+end
+"#;
+
+fn npcs() -> Times {
+    npcs_seen(None)
+}
+
+fn npcs_lean() -> Times {
+    npcs_seen(Some(playlibre_engine::thin::Eye::new(Vec3::new(0.0, 8.0, 90.0), Vec3::new(0.0, -0.1, -1.0))))
+}
+
+fn npcs_seen(eye: Option<playlibre_engine::thin::Eye>) -> Times {
+    let mut tree = baseplate();
+    for i in 0..120 {
+        let c = playlibre_engine::Character::spawn_named(&mut tree, &format!("Npc{i}"));
+        let at = Vec3::new((i % 12) as f32 * 12.0 - 66.0, 4.0, (i / 12) as f32 * 12.0 - 54.0);
+        tree.set(c.root, Property::Position, PropertyValue::Vec3(at)).unwrap();
+        tree.set(c.root, Property::Anchored, PropertyValue::Bool(false)).unwrap();
+    }
+    let script = tree.create(ClassKind::Script, "Wander").unwrap();
+    tree.set(script, Property::Source, PropertyValue::String(NPC_SCRIPT.into())).unwrap();
+    let sss = tree.service(ClassKind::ServerScriptService).unwrap();
+    tree.set_parent(script, Some(sss)).unwrap();
+    let mut session = start(tree);
+    session.set_thin(eye);
+    for step in 0..30 {
+        session.step(DT, walk(step));
+    }
+    session.take_frame_times();
+    let mut frames = Vec::with_capacity(300);
+    for step in 30..330 {
+        let began = Instant::now();
+        session.step(DT, walk(step));
+        frames.push(began.elapsed());
+    }
+    let errors: Vec<_> =
+        session.take_log().into_iter().filter(|l| l.level == LogLevel::Error).map(|l| l.text).collect();
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+    let parts = session.take_frame_times();
+    let secs = Duration::from_secs_f64;
+    vec![
+        ("", frames.iter().sum()),
+        ("p95", p95(&frames)),
+        ("scripts", secs(parts.scripts)),
+        ("physics", secs(parts.physics)),
+        ("other", secs(parts.other)),
     ]
 }
 

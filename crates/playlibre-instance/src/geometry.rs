@@ -242,6 +242,8 @@ struct NearScratch {
     spans: Vec<((i32, i32, i32), (i32, i32, i32))>,
     cells: Vec<(i32, i32, i32)>,
     marked: Vec<bool>,
+    seen: Vec<u64>,
+    stamp: u32,
 }
 
 #[cfg(test)]
@@ -971,7 +973,7 @@ impl PartIndex {
         boxes: &[(Vec3, Vec3)],
         reach: Option<&[(Vec3, Vec3)]>,
     ) -> Vec<InstanceId> {
-        let NearScratch { spans, cells, marked } = scratch;
+        let NearScratch { spans, cells, marked, seen, stamp } = scratch;
         spans.clear();
         cells.clear();
         let (mut lo_all, mut hi_all) = ((i32::MAX, i32::MAX, i32::MAX), (i32::MIN, i32::MIN, i32::MIN));
@@ -1046,10 +1048,33 @@ impl PartIndex {
                 .collect(),
             None => self.huge.iter().copied().collect(),
         };
+        *stamp = stamp.wrapping_add(1);
+        if *stamp == 0 {
+            seen.fill(0);
+            *stamp = 1;
+        }
+        let stamp = u64::from(*stamp) << 32;
+        let mut first = |id: InstanceId| {
+            let bits = id.to_bits();
+            let at = bits as u32 as usize;
+            if seen.len() <= at {
+                seen.resize(at + 1, 0);
+            }
+            let key = stamp | (bits >> 32);
+            let new = seen[at] != key;
+            seen[at] = key;
+            new
+        };
+        for &id in out.iter() {
+            first(id);
+        }
         for cell in cells.iter() {
             if let Some(list) = self.cells.get(cell) {
-                out.extend_from_slice(list);
+                out.extend(list.iter().copied().filter(|id| first(*id)));
             }
+        }
+        if seen.len() > 1 << 20 {
+            *seen = Vec::new();
         }
         out.sort_unstable_by_key(|id| id.to_bits());
         out.dedup();

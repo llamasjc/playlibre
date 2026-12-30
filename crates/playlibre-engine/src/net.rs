@@ -4381,7 +4381,7 @@ impl Joined {
             models.extend(up);
         }
         for model in models {
-            crate::character::stick_to_head(tree, model);
+            crate::character::put_on_head(tree, model);
         }
     }
 

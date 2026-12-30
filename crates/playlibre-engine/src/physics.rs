@@ -113,31 +113,32 @@ const GENTLE: f32 = 0.7;
 /// The steepest slope anyone's legs reach the ground on, in degrees.
 const STEEPEST: f32 = 65.0;
 
-fn max_slope(tree: &InstanceTree, root: InstanceId) -> f32 {
-    let Some(model) = tree.parent(root).ok().flatten() else { return GENTLE };
-    let Some(humanoid) = tree.find_first_child_of_class(model, ClassKind::Humanoid).ok().flatten() else {
-        return GENTLE;
-    };
+fn humanoid_of(tree: &InstanceTree, root: InstanceId) -> Option<(InstanceId, InstanceId)> {
+    let model = tree.parent(root).ok()??;
+    Some((model, tree.find_first_child_of_class(model, ClassKind::Humanoid).ok()??))
+}
+
+fn max_slope(tree: &InstanceTree, humanoid: Option<InstanceId>) -> f32 {
+    let Some(humanoid) = humanoid else { return GENTLE };
     tree.extra_number(humanoid, "MaxSlopeAngle")
         .map_or(STEEPEST.to_radians().cos(), |n| (n as f32).clamp(0.0, STEEPEST).to_radians().cos())
 }
 
 /// Whether a living humanoid moves `root`.
-fn walks(tree: &InstanceTree, root: InstanceId) -> bool {
-    tree.parent(root)
-        .ok()
-        .flatten()
-        .and_then(|model| tree.find_first_child_of_class(model, ClassKind::Humanoid).ok().flatten())
-        .is_some_and(|h| tree.get_number(h, Property::Health).is_some_and(|hp| hp > 0.0))
+fn walks(tree: &InstanceTree, humanoid: Option<InstanceId>) -> bool {
+    humanoid.is_some_and(|h| tree.get_number(h, Property::Health).is_some_and(|hp| hp > 0.0))
 }
 
 /// How much higher than its legs reach a script made the engine's own body
 /// stand, by its humanoid's `HipHeight`. (That body's root part is a box
 /// round all of it, legs too.)
 fn hip_raised(tree: &InstanceTree, root: InstanceId, size: Vec3) -> f32 {
+    hip_raised_by(tree, humanoid_of(tree, root), size)
+}
+
+fn hip_raised_by(tree: &InstanceTree, found: Option<(InstanceId, InstanceId)>, size: Vec3) -> f32 {
     let raised = || {
-        let model = tree.parent(root).ok()??;
-        let humanoid = tree.find_first_child_of_class(model, ClassKind::Humanoid).ok()??;
+        let (model, humanoid) = found?;
         let Ok(Some(PropertyValue::Number(hip))) = tree.get_extra(humanoid, "HipHeight") else {
             return None;
         };
@@ -152,10 +153,11 @@ fn hip_raised(tree: &InstanceTree, root: InstanceId, size: Vec3) -> f32 {
 /// How far a humanoid's legs reach below its root part: the reference platform's
 /// `HipHeight` for an R15 rig, else the lowest of the rig's other parts.
 fn hip_height(tree: &InstanceTree, root: InstanceId) -> f32 {
-    let Some(model) = tree.parent(root).ok().flatten() else { return 0.0 };
-    let Some(humanoid) = tree.find_first_child_of_class(model, ClassKind::Humanoid).ok().flatten() else {
-        return 0.0;
-    };
+    hip_height_by(tree, root, humanoid_of(tree, root))
+}
+
+fn hip_height_by(tree: &InstanceTree, root: InstanceId, found: Option<(InstanceId, InstanceId)>) -> f32 {
+    let Some((model, humanoid)) = found else { return 0.0 };
     let number = |name: &str| tree.extra_number(humanoid, name).map(|n| n as f32);
     let (Some(pos), Some(size)) =
         (tree.get_vec3(root, Property::Position), tree.get_vec3(root, Property::Size))
@@ -2021,10 +2023,11 @@ impl Physics {
             };
             // A humanoid stands on its legs even when its root doesn't
             // collide (the reference platform floats it at its hip height).
+            let found = if character { humanoid_of(tree, id) } else { None };
             let hip = if character && !anchored && !can_collide && !held {
-                self.hips.get(&id).copied().unwrap_or_else(|| hip_height(tree, id))
+                self.hips.get(&id).copied().unwrap_or_else(|| hip_height_by(tree, id, found))
             } else if character && !anchored && !held {
-                hip_raised(tree, id, size)
+                hip_raised_by(tree, found, size)
             } else {
                 0.0
             };
@@ -2046,8 +2049,8 @@ impl Physics {
                 sim,
                 asleep,
                 hip,
-                slope: if character { max_slope(tree, id) } else { GENTLE },
-                walks: character && !anchored && !held && walks(tree, id),
+                slope: max_slope(tree, found.map(|f| f.1)),
+                walks: !anchored && !held && walks(tree, found.map(|f| f.1)),
             });
         }
         out

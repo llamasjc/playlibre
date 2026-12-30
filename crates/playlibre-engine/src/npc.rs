@@ -89,6 +89,7 @@ struct Move<'a> {
 }
 
 const SHARED_RIGS: usize = 16;
+const BODY_EVERY: u64 = 3;
 
 fn plan_rigs(tree: &InstanceTree, mut moves: &mut [Move]) -> Vec<Option<crate::character::Plan>> {
     let plan = |m: &mut Move| {
@@ -274,9 +275,8 @@ impl Npcs {
         self.frame = self.frame.wrapping_add(1);
         for pose in poses {
             let Some(new_pos) = tree.get_vec3(pose.root, Property::Position) else { continue };
-            let due = self
-                .eye
-                .is_none_or(|e| crate::thin::due(self.frame, pose.humanoid.to_bits(), e.every(new_pos, 3.0)));
+            let every = self.eye.map_or(1, |e| e.every(new_pos, 3.0));
+            let due = crate::thin::due(self.frame, pose.humanoid.to_bits(), every);
             let new_yaw = if (pose.dir.x != 0.0 || pose.dir.z != 0.0)
                 && crate::character::auto_rotates(tree, pose.humanoid)
             {
@@ -309,6 +309,7 @@ impl Npcs {
                 let body = crate::character::Pose { swing, anim: posed, ..Default::default() };
                 (head, limbs, body)
             });
+            let rig = rig.filter(|_| due || every < BODY_EVERY || !walker.body.posed(pose.root));
             let body = std::mem::take(&mut walker.body);
             moves.push(Move { pose, new_pos, new_yaw, yaw, rig, body });
         }

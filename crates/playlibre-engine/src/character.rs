@@ -618,6 +618,10 @@ pub struct Body {
 }
 
 impl Body {
+    pub fn posed(&self, root: InstanceId) -> bool {
+        self.root == Some(root) && self.last.is_some()
+    }
+
     fn pose(&self, root: InstanceId) -> Pose {
         self.last.filter(|_| self.root == Some(root)).map_or(Pose::default(), |l| l.2)
     }
@@ -927,21 +931,26 @@ fn rig_scale(tree: &InstanceTree, head: InstanceId) -> f32 {
     if k.is_finite() && k > 0.0 { k } else { 1.0 }
 }
 
-/// Puts the eyes and hats of the body `model` back on its head, and
-/// returns them.
-pub fn stick_to_head(tree: &mut InstanceTree, model: InstanceId) -> Vec<InstanceId> {
-    let Some((head, limbs)) = find_rig(tree, model) else { return Vec::new() };
-    let Some(head_cf) = tree.part_cframe(head) else { return Vec::new() };
+pub fn put_on_head(tree: &mut InstanceTree, model: InstanceId) -> Option<Limbs> {
+    let (head, limbs) = find_rig(tree, model)?;
+    let head_cf = tree.part_cframe(head)?;
     let mut plan = Plan::default();
     place_eyes(tree, &mut plan, head, head_cf, &limbs);
     dress(tree, &mut Vec::new(), &mut None, model, head, &limbs, &mut plan);
     plan.apply(tree);
+    Some(limbs)
+}
+
+/// Puts the eyes and hats of the body `model` back on its head, and
+/// returns them.
+pub fn stick_to_head(tree: &mut InstanceTree, model: InstanceId) -> Vec<InstanceId> {
+    let Some(limbs) = put_on_head(tree, model) else { return Vec::new() };
     let mut on_head = vec![limbs.left_eye, limbs.right_eye];
-    for accessory in tree.children(model).map(<[InstanceId]>::to_vec).unwrap_or_default() {
+    for &accessory in tree.children(model).unwrap_or(&[]) {
         if tree.class(accessory) != Ok(ClassKind::Accessory) {
             continue;
         }
-        for part in tree.children(accessory).map(<[InstanceId]>::to_vec).unwrap_or_default() {
+        for &part in tree.children(accessory).unwrap_or(&[]) {
             if matches!(tree.get_attribute(part, names::HEAD_OFFSET), Ok(Some(PropertyValue::Vec3(_)))) {
                 on_head.push(part);
             }
