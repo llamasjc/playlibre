@@ -64,6 +64,8 @@ pub(crate) struct Members {
     lists: RefCell<Lists>,
     /// The one handed out last, and how far a script got through it.
     walk: RefCell<Option<Walk>>,
+    signals: RefCell<foldhash::HashSet<InstanceId>>,
+    signal_meta: Cell<usize>,
 }
 
 struct PlainMember {
@@ -436,6 +438,9 @@ const ENUM_ITEM: ffi::lua_Integer = 7;
 const WAIT_FOR_CHILD: ffi::lua_Integer = 8;
 /// Where the layer's methods for each instance are (`L.bound` in lenient.luau).
 const BOUND: ffi::lua_Integer = 9;
+const SIGNALS: ffi::lua_Integer = 10;
+
+const SIGNALS_KEY: &str = "playlibre.kept_signals";
 
 type Method = (&'static std::ffi::CStr, ffi::lua_CFunction);
 
@@ -469,9 +474,17 @@ pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
     types.raw_set(WAIT_FOR_CHILD, wait)?;
     let layer: mlua::Table = lua.named_registry_value(crate::lenient::LAYER_KEY)?;
     types.raw_set(BOUND, layer.get::<mlua::Table>("bound")?)?;
+    let signals = lua.create_table()?;
+    lua.set_named_registry_value(SIGNALS_KEY, &signals)?;
+    types.raw_set(SIGNALS, signals)?;
+    let signal = lua.create_userdata(crate::bindings::Signal(crate::bindings::SignalKind::Heartbeat))?;
     let enums = crate::bindings::enum_items(lua)?;
     let item = crate::bindings::enum_item(lua, EnumValue::Shape(PartShape::Block))?;
     unsafe {
+        lua.exec_raw::<()>(signal, |state| {
+            let meta = ffi::lua_getmetatablepointer(state, 1) as usize;
+            (*(host as *const Host)).fast.signal_meta.set(meta);
+        })?;
         let (mut meta, mut cframe_meta) = (std::ptr::null_mut(), std::ptr::null_mut());
         lua.exec_raw::<()>((probe, types, enums, item), |state| {
             ffi::lua_getmetatable(state, 4);
@@ -955,6 +968,9 @@ unsafe extern "C-unwind" fn index(state: *mut ffi::lua_State) -> c_int {
         {
             return 1;
         }
+        if push_kept(state, SIGNALS) {
+            return 1;
+        }
         if key(state).is_some_and(|k| host.fast.is_method(k)) {
             ffi::lua_settop(state, 2);
             ffi::lua_pushvalue(state, 2);
@@ -979,9 +995,75 @@ unsafe extern "C-unwind" fn index(state: *mut ffi::lua_State) -> c_int {
             return 1;
         }
         ffi::lua_pushvalue(state, ffi::lua_upvalueindex(1));
-        ffi::lua_insert(state, 1);
+        ffi::lua_pushvalue(state, 1);
+        ffi::lua_pushvalue(state, 2);
         ffi::lua_call(state, 2, 1);
+        if ffi::lua_type(state, 3) == ffi::LUA_TUSERDATA
+            && ffi::lua_getmetatablepointer(state, 3) as usize == host.fast.signal_meta.get()
+        {
+            keep_signal(state, host);
+        }
         1
+    }
+}
+
+unsafe fn keep_signal(state: *mut ffi::lua_State, host: &Host) {
+    unsafe {
+        let Some(id) = instance_at(state, 1, META) else { return };
+        if key(state).is_none() {
+            return;
+        }
+        ffi::lua_rawgeti(state, TYPES, SIGNALS);
+        ffi::lua_pushnumber(state, id.to_bits() as f64);
+        if ffi::lua_rawget(state, 4) != ffi::LUA_TTABLE {
+            ffi::lua_pop(state, 1);
+            ffi::lua_createtable(state, 0, 2);
+            ffi::lua_pushnumber(state, id.to_bits() as f64);
+            ffi::lua_pushvalue(state, -2);
+            ffi::lua_rawset(state, 4);
+            host.fast.signals.borrow_mut().insert(id);
+        }
+        ffi::lua_pushvalue(state, 2);
+        ffi::lua_pushvalue(state, 3);
+        ffi::lua_rawset(state, 5);
+        ffi::lua_settop(state, 3);
+    }
+}
+
+unsafe fn push_kept(state: *mut ffi::lua_State, at: ffi::lua_Integer) -> bool {
+    unsafe {
+        let Some((id, host)) = instance(state) else { return false };
+        if !host.fast.signals.borrow().contains(&id) || key(state).is_none() {
+            return false;
+        }
+        ffi::lua_rawgeti(state, TYPES, at);
+        ffi::lua_pushnumber(state, id.to_bits() as f64);
+        if ffi::lua_rawget(state, 3) == ffi::LUA_TTABLE {
+            ffi::lua_pushvalue(state, 2);
+            if ffi::lua_rawget(state, 4) != ffi::LUA_TNIL {
+                return true;
+            }
+        }
+        ffi::lua_settop(state, 2);
+        false
+    }
+}
+
+pub(crate) fn forget_signals(lua: &Lua, dead: &[InstanceId]) {
+    let host = host(lua);
+    let gone: Vec<InstanceId> = {
+        let mut kept = host.fast.signals.borrow_mut();
+        if kept.is_empty() {
+            return;
+        }
+        dead.iter().copied().filter(|id| kept.remove(id)).collect()
+    };
+    if gone.is_empty() {
+        return;
+    }
+    let Ok(signals) = lua.named_registry_value::<mlua::Table>(SIGNALS_KEY) else { return };
+    for id in gone {
+        let _ = signals.raw_set(id.to_bits() as f64, mlua::Value::Nil);
     }
 }
 
@@ -1674,21 +1756,38 @@ unsafe extern "C-unwind" fn move_parts(state: *mut ffi::lua_State) -> c_int {
     }
 }
 
+#[inline]
+fn plain_value(tree: &InstanceTree, id: InstanceId, given: Given) -> Option<(Property, PropertyValue)> {
+    let Some((class, StandIn::NONE)) = tree.kind(id) else { return None };
+    if !matches!(
+        class,
+        ClassKind::IntValue | ClassKind::NumberValue | ClassKind::BoolValue | ClassKind::StringValue
+    ) {
+        return None;
+    }
+    let property = names::property_from_name(class, "Value")?;
+    Some((property, incoming(property, class.starting_value(property), given)?))
+}
+
 fn write_value(host: &Host, id: InstanceId, given: Given) -> bool {
     if crate::parallel::active() {
         return false;
     }
     let Ok(mut tree) = host.tree.try_borrow_mut() else { return false };
-    let Some((class, StandIn::NONE)) = tree.kind(id) else { return false };
-    if !matches!(
-        class,
-        ClassKind::IntValue | ClassKind::NumberValue | ClassKind::BoolValue | ClassKind::StringValue
-    ) {
+    let Some((property, value)) = plain_value(&tree, id, given) else { return false };
+    crate::bindings::set_value_unheard(host, &mut tree, id, property, value)
+}
+
+unsafe fn write_value_heard(state: *mut ffi::lua_State, host: &Host, id: InstanceId, given: Given) -> bool {
+    if crate::parallel::active() {
         return false;
     }
-    let Some(property) = names::property_from_name(class, "Value") else { return false };
-    let Some(value) = incoming(property, class.starting_value(property), given) else { return false };
-    crate::bindings::set_value_unheard(host, &mut tree, id, property, value)
+    let Some((property, value)) = host.tree.try_borrow().ok().and_then(|tree| plain_value(&tree, id, given))
+    else {
+        return false;
+    };
+    let lua = unsafe { Lua::get_or_init_from_ptr(state) };
+    crate::bindings::set_value_heard(lua, id, property, value)
 }
 
 fn write_health(host: &Host, id: InstanceId, health: f64) -> bool {
@@ -1747,7 +1846,9 @@ unsafe extern "C-unwind" fn new_index(state: *mut ffi::lua_State) -> c_int {
         {
             let value = given(state, host);
             let given = Given { type_: ffi::lua_type(state, 3), value: &value };
-            if write_quick(host, id, atom_at(state, 2), key, given) {
+            if write_quick(host, id, atom_at(state, 2), key, given)
+                || key == b"Value" && write_value_heard(state, host, id, given)
+            {
                 return 0;
             }
         }

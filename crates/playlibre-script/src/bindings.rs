@@ -154,6 +154,7 @@ struct Connection {
     handler: RegistryKey,
     /// Disconnect after the first time it fires.
     once: bool,
+    resume: bool,
     /// How many changes the tree had recorded when it connected: it doesn't
     /// hear those.
     since: u64,
@@ -178,15 +179,24 @@ pub(crate) struct Connections {
     ancestry: usize,
     /// The handlers of signals fired lately, until their connections change.
     ready: foldhash::HashMap<SignalKind, Ready>,
+    waiting: foldhash::HashMap<SignalKind, usize>,
 }
 
 /// How many signals' handlers are kept ready to run.
 const MOST_READY: usize = 1024;
 
 impl Connections {
-    fn count(&mut self, signal: SignalKind, owner: Option<InstanceId>, by: isize) {
-        self.ready.remove(&signal);
+    fn count(&mut self, signal: SignalKind, owner: Option<InstanceId>, by: isize, resume: bool) {
         let bump = |n: &mut usize| *n = n.saturating_add_signed(by);
+        if resume {
+            let n = self.waiting.entry(signal).or_default();
+            bump(n);
+            if *n == 0 {
+                self.waiting.remove(&signal);
+            }
+        } else {
+            self.ready.remove(&signal);
+        }
         if let Some(owner) = owner {
             let n = self.owners.entry(owner).or_default();
             bump(n);
@@ -228,7 +238,7 @@ impl Connections {
     }
 
     fn push(&mut self, conn: Connection) {
-        self.count(conn.signal, conn.owner, 1);
+        self.count(conn.signal, conn.owner, 1, conn.resume);
         self.signal_of.insert(conn.id, conn.signal);
         self.by_signal.entry(conn.signal).or_default().push(conn);
     }
@@ -245,7 +255,7 @@ impl Connections {
         if list.is_empty() {
             self.by_signal.remove(&signal);
         }
-        self.count(signal, conn.owner, -1);
+        self.count(signal, conn.owner, -1, conn.resume);
         Some(conn)
     }
 
@@ -266,7 +276,7 @@ impl Connections {
         self.by_signal.retain(|_, l| !l.is_empty());
         for c in &out {
             self.signal_of.remove(&c.id);
-            self.count(c.signal, c.owner, -1);
+            self.count(c.signal, c.owner, -1, c.resume);
         }
         out
     }
@@ -276,7 +286,7 @@ impl Connections {
         for signal in self.targets.get(&target).cloned().unwrap_or_default() {
             for c in self.by_signal.remove(&signal).unwrap_or_default() {
                 self.signal_of.remove(&c.id);
-                self.count(signal, c.owner, -1);
+                self.count(signal, c.owner, -1, c.resume);
                 out.push(c);
             }
         }
@@ -284,19 +294,29 @@ impl Connections {
 
     /// Takes out a signal's one-shot connections that hear the change `at`.
     fn take_once(&mut self, signal: SignalKind, at: u64) -> Vec<Connection> {
-        let Some(list) = self.by_signal.get_mut(&signal) else { return Vec::new() };
-        if !list.iter().any(|c| c.once && c.since <= at) {
+        self.take(signal, |c| c.once && !c.resume && c.since <= at)
+    }
+
+    fn take_waiting(&mut self, signal: SignalKind, at: u64) -> Vec<Connection> {
+        if self.waiting.is_empty() || !self.waiting.contains_key(&signal) {
             return Vec::new();
         }
-        let (once, kept): (Vec<_>, Vec<_>) =
-            std::mem::take(list).into_iter().partition(|c| c.once && c.since <= at);
+        self.take(signal, |c| c.resume && c.since <= at)
+    }
+
+    fn take(&mut self, signal: SignalKind, taken: impl Fn(&Connection) -> bool) -> Vec<Connection> {
+        let Some(list) = self.by_signal.get_mut(&signal) else { return Vec::new() };
+        if !list.iter().any(&taken) {
+            return Vec::new();
+        }
+        let (once, kept): (Vec<_>, Vec<_>) = std::mem::take(list).into_iter().partition(taken);
         *list = kept;
         if list.is_empty() {
             self.by_signal.remove(&signal);
         }
         for c in &once {
             self.signal_of.remove(&c.id);
-            self.count(c.signal, c.owner, -1);
+            self.count(c.signal, c.owner, -1, c.resume);
         }
         once
     }
@@ -2821,6 +2841,33 @@ pub(crate) fn set_value_unheard(
     true
 }
 
+pub(crate) fn set_value_heard(lua: &Lua, id: InstanceId, property: Property, value: PropertyValue) -> bool {
+    let now = {
+        let host = host(lua);
+        let Ok(mut tree) = host.tree.try_borrow_mut() else { return false };
+        let before = tree.get(id, property).ok();
+        if tree.set(id, property, value).is_err() {
+            return false;
+        }
+        let now = tree.get(id, property).ok();
+        if now == before {
+            return true;
+        }
+        *host.values_heard.borrow_mut().entry(id).or_default() += 1;
+        now
+    };
+    fire(lua, SignalKind::Changed(id), || {
+        Ok(std::iter::once(match &now {
+            Some(PropertyValue::Number(n)) => Value::Number(*n),
+            Some(PropertyValue::Bool(b)) => Value::Boolean(*b),
+            Some(PropertyValue::String(s)) => Value::String(lua.create_string(s)?),
+            _ => push_instance(lua, id)?.get::<Value>("Value")?,
+        })
+        .collect())
+    });
+    true
+}
+
 /// Whether `class` is a value object (IntValue, NumberValue and the rest).
 fn is_value_object(class: ClassKind) -> bool {
     names::is_a_family(class, "ValueBase") == Some(true)
@@ -3183,6 +3230,7 @@ impl UserData for Signal {
                     owner: host.current_owner.get(),
                     handler,
                     once: false,
+                    resume: false,
                     since: host.tree.borrow().changes_made(),
                 });
                 Ok(ConnectionHandle(id))
@@ -3201,6 +3249,7 @@ impl UserData for Signal {
                 owner: host.current_owner.get(),
                 handler,
                 once: true,
+                resume: false,
                 since: host.tree.borrow().changes_made(),
             });
             Ok(ConnectionHandle(id))
@@ -3213,6 +3262,56 @@ impl UserData for Signal {
             Err(mlua::Error::runtime(format!("{key} is not a valid member of a signal")))
         });
     }
+}
+
+#[allow(unsafe_code)]
+fn install_signal_methods(lua: &Lua, wait: Function) -> mlua::Result<()> {
+    use mlua::ffi;
+    let probe = lua.create_userdata(Signal(SignalKind::Heartbeat))?;
+    unsafe {
+        lua.exec_raw::<()>((probe, wait), |state| {
+            ffi::lua_getmetatable(state, 1);
+            if ffi::lua_rawgetfield(state, 3, c"__mlua_methods".as_ptr()) != ffi::LUA_TTABLE {
+                return;
+            }
+            ffi::lua_createtable(state, 0, 16);
+            ffi::lua_pushnil(state);
+            while ffi::lua_next(state, 4) != 0 {
+                ffi::lua_pushvalue(state, -2);
+                ffi::lua_insert(state, -2);
+                ffi::lua_rawset(state, 5);
+            }
+            for name in [c"Wait", c"wait"] {
+                ffi::lua_pushvalue(state, 2);
+                ffi::lua_rawsetfield(state, 5, name.as_ptr());
+            }
+            ffi::lua_setreadonly(state, 5, 1);
+            let readonly = ffi::lua_getreadonly(state, 3);
+            ffi::lua_setreadonly(state, 3, 0);
+            ffi::lua_pushvalue(state, 5);
+            ffi::lua_setfield(state, 3, c"__namecall".as_ptr());
+            ffi::lua_setreadonly(state, 3, readonly);
+        })
+    }
+}
+
+fn add_waiter(lua: &Lua, (signal, thread): (mlua::UserDataRef<Signal>, Thread)) -> mlua::Result<()> {
+    let handler = lua.create_registry_value(thread)?;
+    let host = host(lua);
+    let id = host.next_connection.get();
+    host.next_connection.set(id + 1);
+    let script = host.current_script.borrow().clone();
+    host.connections.borrow_mut().push(Connection {
+        id,
+        signal: signal.0,
+        script,
+        owner: host.current_owner.get(),
+        handler,
+        once: true,
+        resume: true,
+        since: host.tree.borrow().changes_made(),
+    });
+    Ok(())
 }
 
 struct ConnectionHandle(u64);
@@ -3326,9 +3425,9 @@ fn handlers_of(host: &Host, lua: &Lua, signal: SignalKind) -> Option<(Rc<[Handle
         return Some((r.handlers.clone(), r.once));
     }
     let list = connections.of(signal);
-    let once = list.iter().any(|c| c.once);
+    let once = list.iter().any(|c| c.once && !c.resume);
     let mut handlers = Vec::with_capacity(list.len());
-    for c in list.iter().filter(|c| owner_alive(&tree, c.owner)) {
+    for c in list.iter().filter(|c| !c.resume && owner_alive(&tree, c.owner)) {
         match lua.registry_value::<Function>(&c.handler) {
             Ok(func) => handlers.push(Handler {
                 script: c.script.clone(),
@@ -3436,6 +3535,10 @@ pub(crate) fn fire(lua: &Lua, signal: SignalKind, args: impl Fn() -> mlua::Resul
 fn fire_change(lua: &Lua, at: u64, signal: SignalKind, args: impl Fn() -> mlua::Result<MultiValue>) {
     // Snapshot handlers first: a handler may connect or disconnect others.
     let host = host(lua);
+    let waiting = host.connections.borrow_mut().take_waiting(signal, at);
+    if !waiting.is_empty() {
+        return fire_and_resume(lua, at, signal, args, waiting);
+    }
     let Some((mut handlers, once)) = handlers_of(host, lua, signal) else { return };
     if handlers.iter().any(|h| h.since > at) {
         handlers = handlers.iter().filter(|h| h.since <= at).cloned().collect();
@@ -3461,6 +3564,49 @@ fn fire_change(lua: &Lua, at: u64, signal: SignalKind, args: impl Fn() -> mlua::
     run_handlers(lua, host, &handlers, &args);
 }
 
+#[cold]
+fn fire_and_resume(
+    lua: &Lua,
+    at: u64,
+    signal: SignalKind,
+    args: impl Fn() -> mlua::Result<MultiValue>,
+    waiting: Vec<Connection>,
+) {
+    let host = host(lua);
+    let handlers = handlers_of(host, lua, signal).map(|(handlers, once)| {
+        if once {
+            for conn in host.connections.borrow_mut().take_once(signal, at) {
+                let _ = lua.remove_registry_value(conn.handler);
+            }
+        }
+        handlers.iter().filter(|h| h.since <= at).cloned().collect::<Vec<_>>()
+    });
+    let args = match args() {
+        Ok(a) => a,
+        Err(err) => {
+            host.errors.borrow_mut().push(ScriptError { script: String::new(), message: err.to_string() });
+            for conn in waiting {
+                let _ = lua.remove_registry_value(conn.handler);
+            }
+            return;
+        }
+    };
+    if let Some(handlers) = handlers.filter(|h| !h.is_empty()) {
+        run_handlers(lua, host, &handlers, &args);
+    }
+    for conn in waiting {
+        let thread = lua.registry_value::<Thread>(&conn.handler);
+        let _ = lua.remove_registry_value(conn.handler);
+        let Ok(thread) = thread else { continue };
+        if !thread.is_resumable() || !owner_alive(&host.tree.borrow(), conn.owner) {
+            continue;
+        }
+        if let Some(err) = resume(lua, thread, args.clone(), &conn.script, conn.owner) {
+            host.errors.borrow_mut().push(err);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Installation and host entry points
 // ---------------------------------------------------------------------------
@@ -3482,7 +3628,7 @@ fn prelude() -> String {
     format!(
         r#"
         local yield = coroutine.yield
-        local lib, load_module, side, mark, desync_mark, sync_mark, message_mark, can_desync, in_parallel = ...
+        local lib, load_module, side, mark, desync_mark, sync_mark, message_mark, can_desync, in_parallel, add_waiter = ...
         lib["{wait}"] = function(seconds) return yield(mark, seconds or 0) end
         -- Parallel Luau: under an Actor, the rest of the thread runs in the
         -- next parallel phase (desynchronize), or serially right after it
@@ -3539,15 +3685,13 @@ fn prelude() -> String {
             results[module] = {{ value = out[2] }}
             return out[2]
         end
+        local running = coroutine.running
         local signal_wait = function(self)
-            local result
-            self:{once}(function(...) result = table.pack(...) end)
-            while not result do wait() end
-            return table.unpack(result, 1, result.n)
+            add_waiter(self, running())
+            return yield()
         end
         return wait, wait_for_child, require, signal_wait
         "#,
-        once = names::signal::ONCE,
         wait = task::WAIT,
         find = instance::FIND_FIRST_CHILD,
     )
@@ -3926,10 +4070,20 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
     task_lib.set(
         names::task::CANCEL,
         lua.create_function(|lua, thread: Thread| {
-            host(lua)
-                .waiting
-                .borrow_mut()
-                .retain(|w| !matches!(&w.thread, Waiter::Thread(t) if *t == thread));
+            let host = host(lua);
+            host.waiting.borrow_mut().retain(|w| !matches!(&w.thread, Waiter::Thread(t) if *t == thread));
+            let gone = {
+                let mut connections = host.connections.borrow_mut();
+                if connections.waiting.is_empty() {
+                    return Ok(());
+                }
+                connections.take_where(|c| {
+                    c.resume && lua.registry_value::<Thread>(&c.handler).is_ok_and(|t| t == thread)
+                })
+            };
+            for conn in gone {
+                lua.remove_registry_value(conn.handler)?;
+            }
             Ok(())
         })?,
     )?;
@@ -3985,8 +4139,10 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
                 Ok(!cfg!(target_arch = "wasm32") && host(lua).lanes.is_lane() && !crate::parallel::active())
             })?,
             lua.create_function(|_, ()| Ok(crate::parallel::active()))?,
+            lua.create_function(add_waiter)?,
         ))?;
-    lua.set_named_registry_value(SIGNAL_WAIT_FN, signal_wait)?;
+    lua.set_named_registry_value(SIGNAL_WAIT_FN, &signal_wait)?;
+    install_signal_methods(lua, signal_wait)?;
     crate::types::install(lua)?;
     install_tween_info(lua)?;
     crate::services::install(lua)?;
@@ -4991,6 +5147,7 @@ fn forget_destroyed(lua: &Lua, changes: &[Change]) {
     }
     forget_tweens(lua);
     crate::lenient::forget(lua, &dead);
+    crate::fast::forget_signals(lua, &dead);
 }
 
 fn fire_heard_changes(lua: &Lua, changes: &[Change]) -> Vec<ScriptError> {

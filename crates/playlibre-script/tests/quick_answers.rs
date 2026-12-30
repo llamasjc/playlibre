@@ -341,10 +341,14 @@ fn the_newer_frame_events_come_in_order_with_the_frame_time() {
     let expected = ["PreAnimation 1 false", "Stepped 1 true", "PreSimulation 1 false", "once true"];
     let out = frame(&rt);
     assert_eq!(out[..4], expected, "{out:?}");
-    assert_eq!(out[4..7], ["PostSimulation 1 false", "Heartbeat 1 false", "PreRender 1 false"], "{out:?}");
+    assert_eq!(
+        out[4..],
+        ["PostSimulation 1 false", "Heartbeat 1 false", "PreRender 1 false", "waited true"],
+        "{out:?}"
+    );
     let later: Vec<String> = (0..2).flat_map(|_| frame(&rt)).collect();
     assert!(!later.contains(&"once true".to_owned()), "{later:?}");
-    assert!(later.contains(&"waited true".to_owned()), "{later:?}");
+    assert!(!later.contains(&"waited true".to_owned()), "{later:?}");
 }
 
 #[test]
@@ -1342,4 +1346,81 @@ fn maths_answered_quickly_match_the_long_way() {
     assert!(out[1].starts_with("false"), "{out:?}");
     assert!(out[2].starts_with("false"), "{out:?}");
     assert!(out[3].starts_with("false") && out[3].contains("Nope"), "{out:?}");
+}
+
+#[test]
+fn events_read_again_are_the_same_event() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local part = Instance.new("Part")
+        part.Parent = workspace
+        print(part.Touched == part.Touched, part.Changed == part.Touched, typeof(part.Changed))
+        local event = Instance.new("BindableEvent")
+        local heard = 0
+        for _ = 1, 3 do event.Event:Connect(function(n) heard += n end) end
+        event:Fire(2)
+        print(heard)
+        part:Destroy()
+        event:Destroy()
+        print(typeof(part.Changed), part.Changed == part.Changed)
+        "#,
+    );
+    assert_eq!(out, ["true false RBXScriptSignal", "6", "RBXScriptSignal true"], "{out:?}");
+}
+
+#[test]
+fn value_objects_tell_their_handlers_the_new_value() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        for _, class in { "IntValue", "NumberValue", "BoolValue", "StringValue" } do
+            local v = Instance.new(class)
+            v.Changed:Connect(function(value) print(class, value, v.Value == value) end)
+            if class == "BoolValue" then v.Value = true v.Value = true
+            elseif class == "StringValue" then v.Value = "hi" v.Value = "hi"
+            else v.Value = 3 v.Value = 3 end
+            print("set", class)
+        end
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "IntValue 3 true",
+            "set IntValue",
+            "NumberValue 3 true",
+            "set NumberValue",
+            "BoolValue true true",
+            "set BoolValue",
+            "StringValue hi true",
+            "set StringValue",
+        ],
+        "{out:?}"
+    );
+    assert!(frame(&rt).is_empty());
+}
+
+#[test]
+fn waiting_for_an_event_gives_what_it_fired_with() {
+    let rt = runtime();
+    let out = run(
+        &rt,
+        r#"
+        local event = Instance.new("BindableEvent")
+        task.spawn(function() print("got", event.Event:Wait()) end)
+        local cancelled = task.spawn(function() event.Event:Wait() print("never") end)
+        task.cancel(cancelled)
+        local wrapped = coroutine.wrap(function() print("wrapped", event.Event:Wait()) end)
+        wrapped()
+        print("before")
+        event:Fire(1, "two")
+        print("after")
+        event:Fire(3)
+        "#,
+    );
+    assert_eq!(out, ["before", "got 1 two", "wrapped 1 two", "after"], "{out:?}");
+    assert!(frame(&rt).is_empty());
 }
