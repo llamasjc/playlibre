@@ -8,6 +8,8 @@
 #[cfg(feature = "view")]
 pub mod again;
 #[cfg(feature = "view")]
+mod ahead;
+#[cfg(feature = "view")]
 mod along;
 pub mod animate;
 #[cfg(feature = "view")]

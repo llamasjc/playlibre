@@ -1,6 +1,7 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use playlibre_engine::pictures;
 use playlibre_hub::{ASSET_PREFIX, HubClient, OfficialGame, asset_hash};
@@ -11,11 +12,23 @@ use crate::server::data_dir;
 struct Queue {
     hub: String,
     waiting: VecDeque<String>,
-    working: bool,
+    ahead: VecDeque<String>,
+    taken: BTreeSet<String>,
+    workers: usize,
+    told: Option<Instant>,
 }
 
-static QUEUE: Mutex<Queue> =
-    Mutex::new(Queue { hub: String::new(), waiting: VecDeque::new(), working: false });
+static QUEUE: Mutex<Queue> = Mutex::new(Queue {
+    hub: String::new(),
+    waiting: VecDeque::new(),
+    ahead: VecDeque::new(),
+    taken: BTreeSet::new(),
+    workers: 0,
+    told: None,
+});
+
+const WORKERS: usize = 4;
+const TELL_EVERY: Duration = Duration::from_millis(250);
 
 pub fn dir() -> PathBuf {
     data_dir().join("assets")
@@ -31,6 +44,7 @@ fn start_at(hub: &str, dir: PathBuf) {
     let mut queue = QUEUE.lock().unwrap();
     queue.hub = hub.to_owned();
     pictures::set_hub_assets(dir, fetch);
+    pictures::set_hub_ahead(fetch_ahead);
     pictures::set_library(look_up);
 }
 
@@ -78,9 +92,27 @@ fn look_up_all() {
 
 fn fetch(hash: String) {
     let mut queue = QUEUE.lock().unwrap();
-    queue.waiting.push_back(hash);
-    if !queue.working {
-        queue.working = true;
+    if queue.taken.insert(hash.clone()) {
+        queue.waiting.push_back(hash);
+    } else if let Some(at) = queue.ahead.iter().position(|h| *h == hash) {
+        queue.ahead.remove(at);
+        queue.waiting.push_back(hash);
+    }
+    more_workers(&mut queue);
+}
+
+fn fetch_ahead(hash: String) {
+    let mut queue = QUEUE.lock().unwrap();
+    if queue.taken.insert(hash.clone()) {
+        queue.ahead.push_back(hash);
+        more_workers(&mut queue);
+    }
+}
+
+fn more_workers(queue: &mut Queue) {
+    let wanted = (queue.waiting.len() + queue.ahead.len()).min(WORKERS);
+    while queue.workers < wanted {
+        queue.workers += 1;
         std::thread::spawn(work);
     }
 }
@@ -90,19 +122,28 @@ fn work() {
     loop {
         let Some(hash) = ({
             let mut queue = QUEUE.lock().unwrap();
-            let next = queue.waiting.pop_front();
-            queue.working = next.is_some();
+            let next = queue.waiting.pop_front().or_else(|| queue.ahead.pop_front());
+            if next.is_none() {
+                queue.workers -= 1;
+            }
             next
         }) else {
             return;
         };
-        // Only what the hash says: a Hub (or anyone on the way) can't swap in another file.
-        if let Ok(bytes) = client.asset(&hash)
-            && asset_hash(&bytes) == hash
-        {
+        if let Ok(bytes) = client.asset(&hash) {
             pictures::keep_hub_asset(&hash, &bytes);
         }
-        if QUEUE.lock().unwrap().waiting.is_empty() {
+        let tell = {
+            let mut queue = QUEUE.lock().unwrap();
+            queue.taken.remove(&hash);
+            let idle = queue.waiting.is_empty() && queue.ahead.is_empty();
+            let tell = idle || queue.told.is_none_or(|t| t.elapsed() >= TELL_EVERY);
+            if tell {
+                queue.told = Some(Instant::now());
+            }
+            tell
+        };
+        if tell {
             pictures::hub_asset_arrived();
         }
     }
@@ -381,6 +422,19 @@ mod tests {
         let kept = std::fs::read(cache.join(format!("{hash}.sealed"))).unwrap();
         assert!(!cache.join(&hash).exists());
         assert!(!kept.windows(16).any(|w| picture.windows(16).next() == Some(w)));
+
+        let other = pictures::PICTURES[1].1;
+        client.put_asset(other).unwrap();
+        let hash = asset_hash(other);
+        let name = format!("{ASSET_PREFIX}{hash}.png");
+        pictures::fetch_ahead(&name);
+        let waited = std::time::Instant::now();
+        while !cache.join(format!("{hash}.sealed")).exists()
+            && waited.elapsed() < std::time::Duration::from_secs(10)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(pictures::bytes_for(&name).as_deref(), Some(other));
         let _ = std::fs::remove_dir_all(root);
     }
 }

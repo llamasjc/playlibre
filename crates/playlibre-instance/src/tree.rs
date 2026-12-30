@@ -1219,6 +1219,22 @@ impl InstanceTree {
         }
     }
 
+    /// Calls `visit` with every text property and extra of the live
+    /// instances in some of the tree's places.
+    pub fn visit_strings_in(&self, places: std::ops::Range<usize>, mut visit: impl FnMut(&str)) {
+        let end = places.end.min(self.slots.len());
+        let start = places.start.min(end);
+        for slot in &self.slots[start..end] {
+            let Some(data) = slot.data.as_ref().filter(|d| !d.destroyed) else { continue };
+            let extras = data.rare().extras.iter().map(|(_, value)| value);
+            for value in data.values.list().iter().chain(extras) {
+                if let PropertyValue::String(s) = value {
+                    visit(s);
+                }
+            }
+        }
+    }
+
     /// How many places for instances the tree has, taken or free.
     pub fn len_slots(&self) -> usize {
         self.slots.len()

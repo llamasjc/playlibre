@@ -215,7 +215,9 @@ pub const ENDINGS: &[&str] = &["png", "jpg", "jpeg", "mesh", "obj", "ogg", "wav"
 struct HubAssets {
     dir: PathBuf,
     fetch: fn(String),
+    ahead: Option<fn(String)>,
     asked: std::collections::HashSet<String>,
+    asked_ahead: std::collections::HashSet<String>,
     /// Seals the files kept from the Hub (see [`keep_hub_asset`]).
     key: Option<[u8; 32]>,
     /// Files from the Hub kept in memory instead, where there is no disk to
@@ -230,8 +232,48 @@ static HUB_ASSETS: Mutex<Option<HubAssets>> = Mutex::new(None);
 
 pub fn set_hub_assets(dir: PathBuf, fetch: fn(String)) {
     let key = if IN_MEMORY { None } else { cache_key(&dir) };
-    *HUB_ASSETS.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(HubAssets { dir, fetch, asked: Default::default(), key, memory: Default::default() });
+    *HUB_ASSETS.lock().unwrap_or_else(|e| e.into_inner()) = Some(HubAssets {
+        dir,
+        fetch,
+        ahead: None,
+        asked: Default::default(),
+        asked_ahead: Default::default(),
+        key,
+        memory: Default::default(),
+    });
+}
+
+/// Fetches Hub files a game names before anything asks for them, with
+/// `fetch` (see [`fetch_ahead`]).
+pub fn set_hub_ahead(fetch: fn(String)) {
+    if let Some(assets) = HUB_ASSETS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        assets.ahead = Some(fetch);
+    }
+}
+
+/// Starts fetching the Hub file `name` names, if it is one not here yet.
+pub fn fetch_ahead(name: &str) {
+    let Some(hash) = name.trim().strip_prefix(HUB_ASSET).and_then(hub_hash) else { return };
+    let (dir, fetch) = {
+        let mut assets = HUB_ASSETS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(assets) = assets.as_mut() else { return };
+        let Some(fetch) = assets.ahead else { return };
+        if assets.memory.contains_key(&hash)
+            || assets.asked.contains(&hash)
+            || !assets.asked_ahead.insert(hash.clone())
+        {
+            return;
+        }
+        (assets.dir.clone(), fetch)
+    };
+    if IN_MEMORY || !dir.join(format!("{hash}.{SEALED}")).is_file() {
+        fetch(hash);
+    }
+}
+
+fn hub_hash(rest: &str) -> Option<String> {
+    let hash = rest.split('.').next().unwrap_or_default();
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hash.to_ascii_lowercase())
 }
 
 /// Files came from the Hub: names that couldn't be read may be readable
@@ -362,29 +404,33 @@ fn keep_sealed(dir: &Path, key: Option<&[u8; 32]>, hash: &str, bytes: &[u8]) {
 }
 
 fn hub_asset(rest: &str) -> Option<Vec<u8>> {
-    let hash = rest.split('.').next().unwrap_or_default();
-    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let hash = hash.to_ascii_lowercase();
-    let mut assets = HUB_ASSETS.lock().unwrap_or_else(|e| e.into_inner());
-    let assets = assets.as_mut()?;
-    if let Some(bytes) = assets.memory.get(&hash) {
-        return Some(bytes.to_vec());
-    }
-    if let Some(key) = &assets.key {
+    let hash = hub_hash(rest)?;
+    let (dir, key) = {
+        let assets = HUB_ASSETS.lock().unwrap_or_else(|e| e.into_inner());
+        let assets = assets.as_ref()?;
+        if let Some(bytes) = assets.memory.get(&hash) {
+            return Some(bytes.to_vec());
+        }
+        (assets.dir.clone(), assets.key)
+    };
+    if let Some(key) = &key {
         if let Some(bytes) =
-            read_file(&assets.dir.join(format!("{hash}.{SEALED}"))).and_then(|s| open(key, &hash, &s))
+            read_file(&dir.join(format!("{hash}.{SEALED}"))).and_then(|s| open(key, &hash, &s))
         {
             return Some(bytes);
         }
         // Kept open by an older copy of the app: seal it now.
-        let old = assets.dir.join(&hash);
+        let old = dir.join(&hash);
         if let Some(bytes) = read_file(&old) {
-            keep_sealed(&assets.dir, Some(key), &hash, &bytes);
+            keep_sealed(&dir, Some(key), &hash, &bytes);
             let _ = std::fs::remove_file(&old);
             return Some(bytes);
         }
+    }
+    let mut assets = HUB_ASSETS.lock().unwrap_or_else(|e| e.into_inner());
+    let assets = assets.as_mut()?;
+    if let Some(bytes) = assets.memory.get(&hash) {
+        return Some(bytes.to_vec());
     }
     if assets.asked.insert(hash.clone()) {
         (assets.fetch)(hash);

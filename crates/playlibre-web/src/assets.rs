@@ -2,6 +2,7 @@
 //! kept in memory for this visit.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 
 use sha2::{Digest, Sha256};
@@ -14,7 +15,11 @@ thread_local! {
     static FONT: Cell<u8> = const { Cell::new(0) };
     static EMOJI: Cell<bool> = const { Cell::new(false) };
     static TOLD: Cell<bool> = const { Cell::new(false) };
+    static AHEAD: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
+    static WARMING: Cell<usize> = const { Cell::new(0) };
 }
+
+const WARM_AT_ONCE: usize = 4;
 
 const ARRIVAL_MS: i32 = 250;
 
@@ -62,6 +67,7 @@ pub fn start(hub: &str) {
     HUB.with_borrow_mut(|h| *h = hub.trim_end_matches('/').to_owned());
     // The folder is never used: a web page keeps them in memory.
     playlibre_engine::pictures::set_hub_assets(std::path::PathBuf::new(), fetch);
+    playlibre_engine::pictures::set_hub_ahead(fetch_ahead);
     playlibre_engine::pictures::set_library(look_up);
 }
 
@@ -73,9 +79,14 @@ fn fetch(hash: String) {
     ask(Ask::Asset(hash));
 }
 
+fn fetch_ahead(hash: String) {
+    ask(Ask::Ahead(hash));
+}
+
 enum Ask {
     Library(String),
     Asset(String),
+    Ahead(String),
 }
 
 static ASKED: Mutex<Vec<Ask>> = Mutex::new(Vec::new());
@@ -91,8 +102,22 @@ pub fn pump() {
         match ask {
             Ask::Library(number) => look_up_now(number),
             Ask::Asset(hash) => fetch_now(hash),
+            Ask::Ahead(hash) => AHEAD.with_borrow_mut(|a| a.push_back(hash)),
         }
     }
+    while FETCHING.get() == 0 && WARMING.get() < WARM_AT_ONCE {
+        let Some(hash) = AHEAD.with_borrow_mut(VecDeque::pop_front) else { break };
+        warm(hash);
+    }
+}
+
+fn warm(hash: String) {
+    let url = HUB.with_borrow(|hub| format!("{hub}/assets/{hash}"));
+    WARMING.set(WARMING.get() + 1);
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = get_buffer(&url).await;
+        WARMING.set(WARMING.get() - 1);
+    });
 }
 
 /// Asks the Hub which of its files a creators' library number is.

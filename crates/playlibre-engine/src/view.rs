@@ -1507,6 +1507,7 @@ impl Plugin for RenderPlugin {
         crate::bevy_shaders::build(app);
         crate::occlusion::build(app);
         crate::grass::build(app);
+        crate::ahead::build(app);
     }
 
     fn finish(&self, app: &mut App) {
