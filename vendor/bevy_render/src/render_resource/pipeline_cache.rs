@@ -100,6 +100,15 @@ wgpu_wrapper! {
     struct WgpuPipelineCache(wgpu::PipelineCache);
 }
 
+#[cfg(all(feature = "webgl", target_arch = "wasm32"))]
+mod linking {
+    use crate::renderer::wgpu_wrapper;
+
+    wgpu_wrapper! {
+        pub(super) struct Linking(wgpu::hal::gles::Linking);
+    }
+}
+
 #[derive(Default)]
 struct LayoutCache {
     layouts: HashMap<LayoutCacheKey, Arc<WgpuPipelineLayout>>,
@@ -234,6 +243,8 @@ pub struct PipelineCache {
     /// If `true`, the shader cache needs to be repopulated from the main world's `Assets<Shader>`.
     needs_shader_reload: bool,
     wgpu_cache: Option<WgpuPipelineCache>,
+    #[cfg(all(feature = "webgl", target_arch = "wasm32"))]
+    linking: HashMap<CachedPipelineId, (Pipeline, linking::Linking)>,
 }
 
 impl PipelineCache {
@@ -288,6 +299,8 @@ impl PipelineCache {
             synchronous_pipeline_compilation,
             needs_shader_reload: true,
             wgpu_cache: None,
+            #[cfg(all(feature = "webgl", target_arch = "wasm32"))]
+            linking: default(),
         }
     }
 
@@ -403,6 +416,11 @@ impl PipelineCache {
             self.process_queue();
         }
 
+        #[cfg(all(feature = "webgl", target_arch = "wasm32"))]
+        if let Some((pipeline, _)) = self.linking.remove(&id.id()) {
+            self.pipelines[id.id()].state = CachedPipelineState::Ok(pipeline);
+            return;
+        }
         let state = &mut self.pipelines[id.id()].state;
         if let CachedPipelineState::Creating(task) = state {
             *state = match bevy_tasks::block_on(task) {
@@ -912,6 +930,8 @@ impl PipelineCache {
     fn process_pipeline(&mut self, cached_pipeline: &mut CachedPipeline, id: usize) {
         match &mut cached_pipeline.state {
             CachedPipelineState::Queued => {
+                #[cfg(all(feature = "webgl", target_arch = "wasm32"))]
+                let _ = wgpu::hal::gles::made();
                 cached_pipeline.state = match &cached_pipeline.descriptor {
                     PipelineDescriptor::RenderPipelineDescriptor(descriptor) => {
                         self.start_create_render_pipeline(id, *descriptor.clone())
@@ -923,6 +943,18 @@ impl PipelineCache {
                         self.start_create_mesh_pipeline(id, *descriptor.clone())
                     }
                 };
+                #[cfg(all(feature = "webgl", target_arch = "wasm32"))]
+                self.wait_for_link(cached_pipeline, id);
+            }
+
+            #[cfg(all(feature = "webgl", target_arch = "wasm32"))]
+            CachedPipelineState::Creating(_) if self.linking.contains_key(&id) => {
+                if self.linking.get(&id).is_some_and(|(_, linking)| linking.done()) {
+                    if let Some((pipeline, _)) = self.linking.remove(&id) {
+                        cached_pipeline.state = CachedPipelineState::Ok(pipeline);
+                        return;
+                    }
+                }
             }
 
             CachedPipelineState::Creating(task) => match bevy_tasks::futures::check_ready(task) {
@@ -964,6 +996,24 @@ impl PipelineCache {
 
         // Retry
         self.waiting_pipelines.insert(id);
+    }
+
+    #[cfg(all(feature = "webgl", target_arch = "wasm32"))]
+    fn wait_for_link(&mut self, cached_pipeline: &mut CachedPipeline, id: usize) {
+        let made = wgpu::hal::gles::made();
+        if !matches!(cached_pipeline.state, CachedPipelineState::Ok(_)) {
+            return;
+        }
+        let Some(linking) = made.filter(|linking| !linking.done()) else {
+            return;
+        };
+        let pending = bevy_tasks::AsyncComputeTaskPool::get().spawn(core::future::pending());
+        if let CachedPipelineState::Ok(pipeline) =
+            mem::replace(&mut cached_pipeline.state, CachedPipelineState::Creating(pending))
+        {
+            self.linking.insert(id, (pipeline, linking::Linking::new(linking)));
+            LINKS_IN_BACKGROUND.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn process_pipeline_queue_system(mut cache: ResMut<Self>) {
@@ -1155,6 +1205,13 @@ fn create_pipeline_task(
         Ok(pipeline) => CachedPipelineState::Ok(pipeline),
         Err(err) => CachedPipelineState::Err(err),
     }
+}
+
+static LINKS_IN_BACKGROUND: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+pub fn links_in_background() -> bool {
+    LINKS_IN_BACKGROUND.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 static COMPILING_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);

@@ -1590,6 +1590,10 @@ impl crate::Device for super::Device {
         let inner = unsafe {
             self.create_pipeline(gl, shaders, desc.layout, desc.label, desc.multiview_mask)
         }?;
+        #[cfg(webgl)]
+        {
+            *super::MADE.lock() = Some(super::Linking(Arc::downgrade(&inner)));
+        }
 
         let (vertex_buffers, vertex_attributes) = {
             let mut buffers = Vec::new();

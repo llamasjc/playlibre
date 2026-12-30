@@ -798,6 +798,38 @@ impl PipelineInner {
     }
 }
 
+#[cfg(webgl)]
+static MADE: Mutex<Option<Linking>> = Mutex::new(None);
+
+#[cfg(webgl)]
+#[derive(Debug)]
+pub struct Linking(alloc::sync::Weak<PipelineInner>);
+
+#[cfg(webgl)]
+unsafe impl Send for Linking {}
+#[cfg(webgl)]
+unsafe impl Sync for Linking {}
+
+#[cfg(webgl)]
+impl Linking {
+    pub fn done(&self) -> bool {
+        let Some(inner) = self.0.upgrade() else { return true };
+        if inner.linked.uniforms.get().is_some() {
+            return true;
+        }
+        let shared = inner.linked.linking.borrow().as_ref().and_then(|(s, _)| s.upgrade());
+        let Some(shared) = shared else { return true };
+        let gl = shared.context.lock();
+        !gl.supported_extensions().contains("KHR_parallel_shader_compile")
+            || unsafe { gl.get_program_completion_status(inner.program) }
+    }
+}
+
+#[cfg(webgl)]
+pub fn made() -> Option<Linking> {
+    MADE.lock().take()
+}
+
 #[cfg(send_sync)]
 unsafe impl Sync for PipelineInner {}
 #[cfg(send_sync)]
