@@ -976,7 +976,7 @@ pub(crate) fn step_debris(lua: &Lua, now: f64) {
 
 #[derive(Clone, Default)]
 struct RaycastParams {
-    filter: Vec<InstanceId>,
+    filter: FilterList,
     filter_type: RaycastFilterType,
     more: QueryOptions,
 }
@@ -1073,9 +1073,9 @@ macro_rules! add_to_filter {
         $methods.add_method_mut("AddToFilter", |_, this, value: Value| {
             match &value {
                 Value::Table(list) => this.filter.extend(instance_list(list.clone())?),
-                other => this
-                    .filter
-                    .push(as_instance(other).ok_or_else(|| runtime_err("AddToFilter expects Instances"))?),
+                other => this.filter.extend([
+                    as_instance(other).ok_or_else(|| runtime_err("AddToFilter expects Instances"))?
+                ]),
             }
             Ok(())
         });
@@ -1085,16 +1085,10 @@ macro_rules! add_to_filter {
 impl UserData for RaycastParams {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_field_method_get(raycast::FILTER_DESCENDANTS_INSTANCES, |lua, this| {
-            this.filter.iter().map(|id| push_instance(lua, *id)).collect::<mlua::Result<Vec<_>>>()
+            this.filter.ids.iter().map(|id| push_instance(lua, *id)).collect::<mlua::Result<Vec<_>>>()
         });
         fields.add_field_method_set(raycast::FILTER_DESCENDANTS_INSTANCES, |_, this, list: Table| {
-            this.filter = list
-                .sequence_values::<Value>()
-                .map(|v| v.map(|v| as_instance(&v)))
-                .collect::<mlua::Result<Vec<_>>>()?
-                .into_iter()
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| runtime_err("FilterDescendantsInstances must be a list of Instances"))?;
+            this.filter = FilterList::new(instance_list(list)?);
             Ok(())
         });
         fields.add_field_method_get(raycast::FILTER_TYPE, |lua, this| {
@@ -1132,7 +1126,7 @@ impl UserData for RaycastParams {
 /// the most parts to return (0 for no limit).
 #[derive(Clone, Default)]
 struct OverlapParams {
-    filter: Vec<InstanceId>,
+    filter: FilterList,
     filter_type: RaycastFilterType,
     max_parts: usize,
     more: QueryOptions,
@@ -1141,10 +1135,10 @@ struct OverlapParams {
 impl UserData for OverlapParams {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_field_method_get(raycast::FILTER_DESCENDANTS_INSTANCES, |lua, this| {
-            this.filter.iter().map(|id| push_instance(lua, *id)).collect::<mlua::Result<Vec<_>>>()
+            this.filter.ids.iter().map(|id| push_instance(lua, *id)).collect::<mlua::Result<Vec<_>>>()
         });
         fields.add_field_method_set(raycast::FILTER_DESCENDANTS_INSTANCES, |_, this, list: Table| {
-            this.filter = instance_list(list)?;
+            this.filter = FilterList::new(instance_list(list)?);
             Ok(())
         });
         fields.add_field_method_get(raycast::FILTER_TYPE, |lua, this| {
@@ -1187,16 +1181,20 @@ fn instance_list(list: Table) -> mlua::Result<Vec<InstanceId>> {
         .ok_or_else(|| runtime_err("FilterDescendantsInstances must be a list of Instances"))
 }
 
-/// Reads overlap parameters (raycast ones work too).
-fn overlap_params(params: Option<Value>, member: &str) -> mlua::Result<OverlapParams> {
+/// Runs `with` with overlap parameters (raycast ones work too), which may be left out.
+fn with_overlap_params<T>(
+    params: Option<Value>,
+    member: &str,
+    with: impl FnOnce(&OverlapParams) -> mlua::Result<T>,
+) -> mlua::Result<T> {
     match &params {
-        None | Some(Value::Nil) => Ok(OverlapParams::default()),
+        None | Some(Value::Nil) => with(&OverlapParams::default()),
         Some(Value::UserData(ud)) => {
             if let Ok(p) = ud.borrow::<OverlapParams>() {
-                return Ok(p.clone());
+                return with(&p);
             }
             if let Ok(p) = ud.borrow::<RaycastParams>() {
-                return Ok(OverlapParams {
+                return with(&OverlapParams {
                     filter: p.filter.clone(),
                     filter_type: p.filter_type,
                     max_parts: 0,
@@ -1209,15 +1207,39 @@ fn overlap_params(params: Option<Value>, member: &str) -> mlua::Result<OverlapPa
     }
 }
 
-fn filtered(tree: &playlibre_instance::InstanceTree, filter: &[InstanceId], part: InstanceId) -> bool {
-    let mut current = Some(part);
-    while let Some(id) = current {
-        if filter.contains(&id) {
-            return true;
-        }
-        current = tree.parent(id).ok().flatten();
+/// A query's filter list, with a set of it for long lists.
+#[derive(Clone, Default)]
+struct FilterList {
+    ids: Vec<InstanceId>,
+    set: std::cell::OnceCell<foldhash::HashSet<InstanceId>>,
+}
+
+impl FilterList {
+    fn new(ids: Vec<InstanceId>) -> Self {
+        Self { ids, set: Default::default() }
     }
-    false
+
+    fn extend(&mut self, more: impl IntoIterator<Item = InstanceId>) {
+        self.ids.extend(more);
+        self.set = Default::default();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// Whether `part` or anything it is in is in the list.
+    fn holds(&self, tree: &playlibre_instance::InstanceTree, part: InstanceId) -> bool {
+        let set = (self.ids.len() > 8).then(|| self.set.get_or_init(|| self.ids.iter().copied().collect()));
+        let mut current = Some(part);
+        while let Some(id) = current {
+            if set.map_or_else(|| self.ids.contains(&id), |set| set.contains(&id)) {
+                return true;
+            }
+            current = tree.parent(id).ok().flatten();
+        }
+        false
+    }
 }
 
 /// The parts overlapping `region` that `params` lets through, leaving out `skip`.
@@ -1231,7 +1253,7 @@ fn query(
     let found = {
         let host = host(lua);
         let tree = host.tree.borrow();
-        let listed = |part: InstanceId| !params.filter.is_empty() && filtered(&tree, &params.filter, part);
+        let listed = |part: InstanceId| !params.filter.is_empty() && params.filter.holds(&tree, part);
         let limit = if params.max_parts == 0 { usize::MAX } else { params.max_parts };
         let keep = |part: InstanceId| {
             Some(part) != skip
@@ -1321,7 +1343,7 @@ impl RaycastParams {
 
     /// Whether the filter lets `part` through.
     fn keeps(&self, tree: &playlibre_instance::InstanceTree, part: InstanceId) -> bool {
-        let listed = !self.filter.is_empty() && filtered(tree, &self.filter, part);
+        let listed = !self.filter.is_empty() && self.filter.holds(tree, part);
         let wanted = match self.filter_type {
             RaycastFilterType::Exclude => !listed,
             RaycastFilterType::Include => listed,
@@ -1602,7 +1624,7 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
             let size =
                 as_vector3(&size).ok_or_else(|| runtime_err(format!("{member} expects a Vector3 size")))?;
             let region = geometry::Region::Box { center: cframe.pos, rot: cframe.rot, half: size / 2.0 };
-            query(lua, scope, region, &overlap_params(params, member)?, None)
+            with_overlap_params(params, member, |params| query(lua, scope, region, params, None))
         },
     );
     m.add_method(
@@ -1613,7 +1635,7 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
             let center = as_vector3(&center)
                 .ok_or_else(|| runtime_err(format!("{member} expects a Vector3 position")))?;
             let region = geometry::Region::Ball { center, radius: radius.max(0.0) };
-            query(lua, scope, region, &overlap_params(params, member)?, None)
+            with_overlap_params(params, member, |params| query(lua, scope, region, params, None))
         },
     );
     m.add_method(methods::GET_PARTS_IN_PART, |lua, this, (part, params): (Value, Option<Value>)| {
@@ -1622,7 +1644,7 @@ pub(crate) fn add_instance_methods<M: UserDataMethods<LuaInstance>>(m: &mut M) {
         let part = as_instance(&part).ok_or_else(|| runtime_err(format!("{member} expects a part")))?;
         let region = geometry::Region::of_part(&host(lua).tree.borrow(), part)
             .ok_or_else(|| runtime_err(format!("{member} expects a part")))?;
-        query(lua, scope, region, &overlap_params(params, member)?, Some(part))
+        with_overlap_params(params, member, |params| query(lua, scope, region, params, Some(part)))
     });
     m.add_method(methods::GET_TOUCHING_PARTS, |lua, this, ()| {
         require_class(lua, this.0, ClassKind::Part, methods::GET_TOUCHING_PARTS)?;
