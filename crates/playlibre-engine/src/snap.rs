@@ -137,6 +137,7 @@ pub(crate) struct Written {
 }
 
 impl Snapshots {
+    #[cfg(test)]
     pub(crate) fn write(
         &self,
         step: u64,
@@ -144,14 +145,26 @@ impl Snapshots {
         moves: &[(u64, [f32; 6])],
         room: Option<usize>,
     ) -> Written {
-        let mut written = Written { bodies: Vec::new(), step, parts: Vec::new() };
-        let mut order: Vec<&(u64, [f32; 6])> = moves.iter().collect();
+        let mut order: Vec<(u64, Values)> =
+            moves.iter().filter_map(|(bits, v)| Some((*bits, quantize(*v)?))).collect();
         order.sort_unstable_by_key(|(bits, _)| bits & 0xFFFF_FFFF);
+        self.write_quantized(step, clock, &order, room)
+    }
+
+    /// [`write`](Self::write) for moves already quantized and in order of index.
+    pub(crate) fn write_quantized(
+        &self,
+        step: u64,
+        clock: f64,
+        moves: &[(u64, Values)],
+        room: Option<usize>,
+    ) -> Written {
+        let mut written = Written { bodies: Vec::new(), step, parts: Vec::new() };
         let mut entry = Vec::with_capacity(48);
         let mut last = Last::default();
         let mut seq = self.seq;
-        for (bits, v) in order {
-            let Some(q) = quantize(*v) else { continue };
+        for (bits, q) in moves {
+            let q = *q;
             let base = self.acked.get(bits).filter(|(_, at, _)| *at < step && step - at < REACH);
             let (back, d) = match base {
                 Some((_, at, base)) => (step - at, diff(q, *base)),

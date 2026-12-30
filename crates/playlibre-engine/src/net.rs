@@ -2570,13 +2570,15 @@ struct StepChanges {
     /// The `rep` line without the moves.
     fast: Option<Option<std::sync::Arc<[u8]>>>,
     at: Option<Option<std::sync::Arc<[u8]>>>,
+    /// `motion` quantized, by index, with where each is in `motion`.
+    quantized: Option<Vec<(usize, u64, snap::Values)>>,
 }
 
 impl StepChanges {
     fn new(replicator: &mut Replicator, ops: Vec<Op>, clock: f64) -> Self {
         let (motion, settled) = replicator.take_motion(clock);
         let step = replicator.step();
-        Self { step, clock, ops, motion, settled, fast: None, at: None }
+        Self { step, clock, ops, motion, settled, fast: None, at: None, quantized: None }
     }
 
     fn fast_line(&mut self) -> Option<std::sync::Arc<[u8]>> {
@@ -2607,21 +2609,33 @@ impl StepChanges {
         if behind {
             return;
         }
-        let moves: Vec<(u64, [f32; 6])> = self
-            .motion
+        let motion = &self.motion;
+        let quantized = self.quantized.get_or_insert_with(|| {
+            let mut all: Vec<(usize, u64, snap::Values)> = motion
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| {
+                    let (p, o) = (m.position, m.orientation);
+                    Some((i, m.id.to_bits(), snap::quantize([p.x, p.y, p.z, o.x, o.y, o.z])?))
+                })
+                .collect();
+            all.sort_unstable_by_key(|(_, bits, _)| bits & 0xFFFF_FFFF);
+            all
+        });
+        let moves: Vec<(u64, snap::Values)> = quantized
             .iter()
-            .filter(|m| !theirs(m.id) && near.is_none_or(|at| nearby(step, m, at, peer.near)))
-            .map(|m| {
-                let (p, o) = (m.position, m.orientation);
-                (m.id.to_bits(), [p.x, p.y, p.z, o.x, o.y, o.z])
+            .filter(|(i, ..)| {
+                let m = &motion[*i];
+                !theirs(m.id) && near.is_none_or(|at| nearby(step, m, at, peer.near))
             })
+            .map(|(_, bits, q)| (*bits, *q))
             .collect();
         if moves.is_empty() {
             return;
         }
         let clock = clock_json(self.clock);
         if peer.lane_ready(udp, now) {
-            let written = peer.snaps.write(step, clock, &moves, Some(lane::ROOM));
+            let written = peer.snaps.write_quantized(step, clock, &moves, Some(lane::ROOM));
             if written.bodies.len() <= MOTION_DATAGRAMS {
                 for body in &written.bodies {
                     peer.send_fast(udp, body, now);
@@ -2630,7 +2644,7 @@ impl StepChanges {
                 return;
             }
         }
-        let written = peer.snaps.write(step, clock, &moves, None);
+        let written = peer.snaps.write_quantized(step, clock, &moves, None);
         for body in &written.bodies {
             if let Some(packed) = deflate(body) {
                 let bytes = packed.len();
@@ -2929,9 +2943,10 @@ impl Replicator {
         self.delta(tree).iter().map(Op::json).collect()
     }
 
-    /// How many parts this player's computer has.
-    pub(crate) fn held(&self, chunks: &Chunks) -> usize {
-        self.sent.keys().filter(|id| chunks.role(**id) == Some(Role::Part)).count()
+    /// Whether this player's computer has more than `most` parts.
+    pub(crate) fn holds_over(&self, chunks: &Chunks, most: usize) -> bool {
+        self.sent.len() > most
+            && self.sent.keys().filter(|id| chunks.role(**id) == Some(Role::Part)).count() > most
     }
 
     /// [`delta`](Self::delta) for a player whose computer is streamed to:
@@ -3570,15 +3585,11 @@ impl Focus<'_> {
             wanted.insert(id, 1);
         }
         let mut parts = HashSet::new();
-        chunks.near(
-            &self.points,
-            if self.keep.is_finite() { self.radius.max(self.keep) } else { self.radius },
-            &mut parts,
-        );
-        if !self.keep.is_finite() {
-            parts.extend(sent.keys().copied().filter(|id| chunks.role(*id) == Some(Role::Part)));
-        }
-        for id in parts.into_iter().chain(chunks.whole.iter().copied()) {
+        let kept = !self.keep.is_finite();
+        chunks.near(&self.points, if kept { self.radius } else { self.radius.max(self.keep) }, &mut parts);
+        let held = sent.keys().copied().filter(|id| kept && chunks.role(*id) == Some(Role::Part));
+        let near = parts.into_iter().filter(|id| !kept || !sent.contains_key(id));
+        for id in near.chain(held).chain(chunks.whole.iter().copied()) {
             match self.turn(tree, id, sent) {
                 Turn::Now(every) => Self::all(tree, id, every, &mut wanted),
                 Turn::Waits(distance) => waiting.push((distance, id)),
@@ -6046,7 +6057,11 @@ impl PlaySession {
                 points,
                 radius: far,
                 near: radius,
-                keep: if opportunistic || peer.stream.held(&host.chunks) > HOLD { far * 1.5 } else { keep },
+                keep: if opportunistic || peer.stream.holds_over(&host.chunks, HOLD) {
+                    far * 1.5
+                } else {
+                    keep
+                },
                 always: always.clone(),
                 persistent: peer.persistent.clone(),
                 budget: if peer.fresh { STREAM_FIRST } else { STREAM_STEP },

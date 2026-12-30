@@ -47,20 +47,19 @@ impl Rewind {
     }
 
     pub(crate) fn record(&mut self, tree: &InstanceTree, at: f64) {
-        let mut poses = Vec::new();
+        let mut poses = Vec::with_capacity(self.frames.back().map_or(0, |f| f.poses.len()));
         for humanoid in tree.descendants_of_class(tree.workspace(), ClassKind::Humanoid) {
             let Some(model) = tree.parent(humanoid).ok().flatten() else { continue };
             if tree.class(model) != Ok(ClassKind::Model) {
                 continue;
             }
-            for part in tree.descendants(model).unwrap_or_default() {
-                if !tree.class(part).is_ok_and(|c| c.is_physical()) {
-                    continue;
-                }
-                if let Some((pos, turn)) = place(tree, part) {
+            let _ = tree.visit_descendants(model, |part| {
+                if tree.class(part).is_ok_and(|c| c.is_physical())
+                    && let Some((pos, turn)) = tree.pose(part)
+                {
                     poses.push(Pose { model, part, pos, turn });
                 }
-            }
+            });
         }
         if self.frames.back().is_some_and(|f| f.at >= at) {
             self.frames.pop_back();

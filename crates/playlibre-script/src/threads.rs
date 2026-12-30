@@ -59,5 +59,8 @@ pub fn cores() -> usize {
     #[cfg(target_arch = "wasm32")]
     return PAGE.get().map_or(1, |page| page.cores);
     #[cfg(not(target_arch = "wasm32"))]
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    {
+        static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    }
 }
