@@ -85,6 +85,40 @@ impl Clip {
         }
         Some(Clip { bytes, rate, channels, length: length?, samples })
     }
+
+    /// Loads it on a worker, or here when there is none.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn load_away(bytes: Vec<u8>) -> Option<Clip> {
+        if let Some(out) = crate::offload::call(crate::offload::SOUND, bytes.clone()).await {
+            return sound_done(bytes, &out);
+        }
+        Clip::load(bytes)
+    }
+}
+
+pub(crate) fn sound_work(job: &[u8]) -> Vec<u8> {
+    let Some(clip) = Clip::load(job.to_vec()) else { return Vec::new() };
+    let mut w = crate::offload::Writer::default();
+    w.u32(clip.rate);
+    w.u32(clip.channels as u32);
+    w.u64(clip.length.to_bits());
+    if let Some(samples) = &clip.samples {
+        w.0.reserve(samples.len() * 2);
+        for s in samples.iter() {
+            w.0.extend_from_slice(&s.to_le_bytes());
+        }
+    }
+    w.0
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn sound_done(bytes: Vec<u8>, out: &[u8]) -> Option<Clip> {
+    let mut r = crate::offload::Reader(out);
+    let (rate, channels, length) = (r.u32()?, r.u32()? as usize, f64::from_bits(r.u64()?));
+    (rate > 0 && channels > 0).then_some(())?;
+    let samples = (!r.0.is_empty())
+        .then(|| r.0.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect::<Arc<[i16]>>());
+    Some(Clip { bytes: bytes.into(), rate, channels, length, samples })
 }
 
 enum Reader {
@@ -846,6 +880,17 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sounds_load_the_same_on_a_worker() {
+        let samples: Vec<f32> = (0..4800).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        let bytes = crate::sounds::wav(&samples);
+        let here = Clip::load(bytes.clone()).unwrap();
+        let away = sound_done(bytes.clone(), &sound_work(&bytes)).unwrap();
+        assert_eq!((away.rate, away.channels, away.length), (here.rate, here.channels, here.length));
+        assert_eq!(away.samples, here.samples);
+        assert!(sound_done(Vec::new(), &sound_work(b"not a sound")).is_none());
+    }
 
     const RATE: u32 = 48_000;
 

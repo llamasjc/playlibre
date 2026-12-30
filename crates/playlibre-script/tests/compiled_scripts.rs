@@ -44,3 +44,14 @@ fn enum_defaults_stay_enum_items() {
     let lines: Vec<String> = rt.take_output().into_iter().map(|l| l.text).collect();
     assert_eq!(lines, vec!["true true"; 3]);
 }
+
+#[test]
+fn scripts_compiled_elsewhere_run() {
+    let rt = ScriptRuntime::new_with_tree(Default::default()).expect("runtime starts");
+    let source: std::sync::Arc<str> = "print(6 * 7)".into();
+    let code = playlibre_script::precompile::compile(source.as_bytes()).expect("compiles");
+    playlibre_script::precompile::made(&source, code);
+    rt.run("Made", &source).expect("runs");
+    let lines: Vec<String> = rt.take_output().into_iter().map(|l| l.text).collect();
+    assert_eq!(lines, vec!["42"]);
+}

@@ -1,6 +1,8 @@
 //! Compiles a place's scripts on other threads before they run, so the
 //! main thread finds their bytecode, and their machine code, already made.
 
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -112,6 +114,14 @@ impl Drop for Precompiled {
 impl Precompiled {
     /// Has `sources` compiled too, after those before them.
     pub fn add(&mut self, sources: Vec<Arc<str>>) {
+        #[cfg(target_arch = "wasm32")]
+        ask(sources);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.start(sources);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start(&mut self, sources: Vec<Arc<str>>) {
         let waiting = {
             let mut work = lock(&self.shared.work);
             let new = sources.into_iter().filter(|s| !s.trim().is_empty() && self.seen.insert(key(s)));
@@ -167,4 +177,32 @@ fn run(shared: &Shared) {
         }
         keep(&source, code);
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+static ASKED: Mutex<(Vec<Arc<str>>, Option<HashSet<u64>>)> = Mutex::new((Vec::new(), None));
+
+/// Has `sources` compiled on a page's workers (see [`asked`]).
+#[cfg(target_arch = "wasm32")]
+pub fn ask(sources: Vec<Arc<str>>) {
+    let mut asked = lock(&ASKED);
+    let (queue, seen) = &mut *asked;
+    let seen = seen.get_or_insert_with(HashSet::new);
+    queue.extend(sources.into_iter().filter(|s| !s.trim().is_empty() && seen.insert(key(s))));
+}
+
+/// The sources asked for since the last time.
+#[cfg(target_arch = "wasm32")]
+pub fn asked() -> Vec<Arc<str>> {
+    std::mem::take(&mut lock(&ASKED).0)
+}
+
+/// Bytecode for `source`, or `None` if it doesn't compile.
+pub fn compile(source: &[u8]) -> Option<Vec<u8>> {
+    crate::compiler().compile(std::str::from_utf8(source).ok()?).ok()
+}
+
+/// Keeps bytecode made elsewhere for `source`.
+pub fn made(source: &Arc<str>, code: Vec<u8>) {
+    keep(source, code.into());
 }

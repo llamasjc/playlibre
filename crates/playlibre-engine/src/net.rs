@@ -554,9 +554,7 @@ impl Parser {
             for job in inbox {
                 let Job::Parse(line) = job else { continue };
                 let message = parse_line(&line, limit, typed);
-                if !cfg!(target_arch = "wasm32")
-                    && let Some(Unpacked::Rep(ops, _)) = &message
-                {
+                if let Some(Unpacked::Rep(ops, _)) = &message {
                     compile_ahead(ops, &mut compiling);
                 }
                 if outbox.send(message).is_err() {
@@ -1044,6 +1042,9 @@ impl Conn {
                 }
                 Some(Unpacked::Rep(ops, size)) => {
                     parsed += size;
+                    if cfg!(target_arch = "wasm32") {
+                        compile_ahead(&ops, &mut None);
+                    }
                     messages.push(Incoming::Rep(ops));
                 }
                 Some(Unpacked::Moves(body)) => {

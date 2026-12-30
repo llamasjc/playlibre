@@ -173,5 +173,6 @@ pub fn setup() {
 
 #[wasm_bindgen]
 pub fn work(kind: u8, job: &[u8]) -> Vec<u8> {
+    crate::wasi::setup();
     offload::work(kind, job)
 }

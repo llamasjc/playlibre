@@ -206,6 +206,7 @@ fn pump() {
     crate::socket::pump();
     #[cfg(target_feature = "atomics")]
     crate::threads::pump();
+    playlibre_engine::offload::compile_scripts();
 }
 
 fn step() {

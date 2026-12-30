@@ -779,7 +779,12 @@ impl Files {
         }
         if !self.loading.contains_key(name) {
             let own = name.to_owned();
-            self.loading.insert(own.clone(), spawn(move || Clip::load(bytes_for(&own)?)));
+            #[cfg(target_arch = "wasm32")]
+            let task = AsyncComputeTaskPool::get_or_init(TaskPool::default)
+                .spawn(async move { Clip::load_away(bytes_for(&own)?).await });
+            #[cfg(not(target_arch = "wasm32"))]
+            let task = spawn(move || Clip::load(bytes_for(&own)?));
+            self.loading.insert(name.to_owned(), task);
         }
         None
     }

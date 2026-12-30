@@ -4,6 +4,8 @@ use std::rc::Rc;
 pub const TERRAIN: u8 = 0;
 pub const PICTURE: u8 = 1;
 pub const MODEL: u8 = 2;
+pub const SOUND: u8 = 3;
+pub const SCRIPT: u8 = 4;
 
 pub type Reply = std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>>>>;
 
@@ -32,11 +34,30 @@ pub(crate) async fn call(kind: u8, job: Vec<u8>) -> Option<Vec<u8>> {
     reply.await
 }
 
+/// Has the scripts asked for ahead compiled on the workers.
+#[cfg(target_arch = "wasm32")]
+pub fn compile_scripts() {
+    let asked = playlibre_script::precompile::asked();
+    let Some(worker) = worker().filter(|_| !asked.is_empty()) else { return };
+    let pool = bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+    for source in asked {
+        let Some(reply) = worker.call(SCRIPT, source.as_bytes().to_vec()) else { return };
+        pool.spawn(async move {
+            if let Some(code) = reply.await.filter(|c| !c.is_empty()) {
+                playlibre_script::precompile::made(&source, code);
+            }
+        })
+        .detach();
+    }
+}
+
 pub fn work(kind: u8, job: &[u8]) -> Vec<u8> {
     match kind {
         TERRAIN => crate::terrain_view::work(job),
         PICTURE => crate::pictures::picture_work(job),
         MODEL => crate::mesh_files::model_work(job),
+        SOUND => crate::mixer::sound_work(job),
+        SCRIPT => playlibre_script::precompile::compile(job).unwrap_or_default(),
         _ => Vec::new(),
     }
 }
