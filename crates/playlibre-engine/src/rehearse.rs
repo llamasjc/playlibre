@@ -12,14 +12,18 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use bevy::camera::visibility::VisibleEntities;
+use bevy::camera::visibility::{RenderLayers, VisibleEntities};
 use bevy::camera::{ImageRenderTarget, RenderTarget};
+use bevy::light::NotShadowCaster;
+use bevy::mesh::skinning::SkinnedMesh;
 use bevy::prelude::*;
 use bevy::render::render_resource::{PipelineCache, TextureFormat};
 use bevy::render::view::ExtractedWindow;
 use bevy::render::{Render, RenderApp, RenderSystems};
 
-use crate::view::{CameraRig, GraphicsQuality, LOADING_SCREEN};
+use playlibre_instance::Material;
+
+use crate::view::{CameraRig, GraphicsQuality, LOADING_SCREEN, MaterialTextures, PartAppearance};
 
 /// Pipelines asked for and not made yet, as of the last frame drawn.
 static COMING: AtomicUsize = AtomicUsize::new(0);
@@ -49,12 +53,38 @@ const AROUND: [(Vec3, Vec3); 6] = [
     (Vec3::NEG_Y, Vec3::Z),
 ];
 
+const LOOKS: [(Material, f32); 9] = [
+    (Material::Plastic, 0.0),
+    (Material::Metal, 0.0),
+    (Material::Wood, 0.0),
+    (Material::Neon, 0.0),
+    (Material::Glass, 0.0),
+    (Material::Plastic, 0.5),
+    (Material::Wood, 0.5),
+    (Material::Neon, 0.5),
+    (Material::ForceField, 0.0),
+];
+const LAYOUTS: usize = 3;
+const SEARCHED: usize = 4096;
+const SPECIMENS: usize = 3;
+const WARM_LAYER: usize = 3;
+
 /// The second camera.
 #[derive(Component)]
 pub(crate) struct Understudy;
 
 #[derive(Component)]
 pub(crate) struct LookingAround(u32);
+
+#[derive(Component)]
+struct Specimen;
+
+type Parts<'w, 's> = Query<
+    'w,
+    's,
+    &'static Mesh3d,
+    (With<MeshMaterial3d<StandardMaterial>>, Without<SkinnedMesh>, Without<Specimen>),
+>;
 
 /// The graphics being got ready, if any.
 #[derive(Resource, Default)]
@@ -131,10 +161,15 @@ pub(crate) fn looking_around() -> bool {
     LOOKING.load(Ordering::Relaxed)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn look_around(
     mut commands: Commands,
-    main: Query<(Entity, &GlobalTransform, &Projection), With<CameraRig>>,
+    main: Query<(Entity, &GlobalTransform, &Projection, Option<&RenderLayers>), With<CameraRig>>,
     mut around: Query<(Entity, &mut LookingAround, &mut Transform)>,
+    parts: Parts,
+    meshes: Res<Assets<Mesh>>,
+    textures: Option<Res<MaterialTextures>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut was_loading: Local<bool>,
 ) {
@@ -154,10 +189,10 @@ fn look_around(
         looking = true;
     }
     if came
-        && !cfg!(target_arch = "wasm32")
+        && (!cfg!(target_arch = "wasm32") || bevy::render::render_resource::links_in_background())
         && !crate::view::view_hidden()
         && around.is_empty()
-        && let Ok((id, eye, projection)) = main.single()
+        && let Ok((id, eye, projection, layers)) = main.single()
     {
         let far = match projection {
             Projection::Perspective(p) => p.far,
@@ -175,10 +210,68 @@ fn look_around(
                 ..default()
             }),
             Transform::from_translation(eye.translation()).looking_to(to, up),
+            layers.cloned().unwrap_or_default().with(WARM_LAYER),
         ));
+        if let Some(textures) = textures {
+            specimens(&mut commands, copy, layouts(&parts, &meshes), &textures, &mut materials);
+        }
         looking = true;
     }
     LOOKING.store(looking, Ordering::Relaxed);
+}
+
+fn layouts(parts: &Parts, meshes: &Assets<Mesh>) -> Vec<Handle<Mesh>> {
+    let mut seen = Vec::new();
+    let mut found = Vec::new();
+    for handle in parts.iter().take(SEARCHED) {
+        let Some(mesh) = meshes.get(&handle.0) else { continue };
+        let layout = (mesh.primitive_topology(), mesh.attributes().map(|(a, _)| a.id).collect::<Vec<_>>());
+        if !seen.contains(&layout) {
+            seen.push(layout);
+            found.push(handle.0.clone());
+            if found.len() == LAYOUTS {
+                break;
+            }
+        }
+    }
+    found
+}
+
+fn specimens(
+    commands: &mut Commands,
+    camera: Entity,
+    layouts: Vec<Handle<Mesh>>,
+    textures: &MaterialTextures,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    let looks = LOOKS.map(|(material, transparency)| {
+        let look = PartAppearance {
+            color: Color::srgb(0.6, 0.6, 0.6),
+            transparency,
+            material,
+            texture_repeat: 0.0,
+            reflectance: 0.0,
+            shadow: false,
+        };
+        materials.add(crate::tint::material(&crate::tint::plain(&look), textures))
+    });
+    let mut at = 0;
+    for mesh in layouts {
+        for look in &looks {
+            let (x, y) = ((at % SPECIMENS) as f32, (at / SPECIMENS) as f32);
+            at += 1;
+            let place = Vec3::new(x * 0.3 - 0.3, y * 0.15 - 0.6, -1.5);
+            commands.spawn((
+                Specimen,
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(look.clone()),
+                Transform::from_translation(place).with_scale(Vec3::splat(0.05)),
+                RenderLayers::layer(WARM_LAYER),
+                NotShadowCaster,
+                ChildOf(camera),
+            ));
+        }
+    }
 }
 
 fn count(pipelines: Res<PipelineCache>, windows: Query<&ExtractedWindow>) {
@@ -219,6 +312,24 @@ mod tests {
         assert!(!copy.contains::<CameraRig>());
         assert!(!copy.get::<Camera>().unwrap().is_active);
         assert!(matches!(copy.get::<RenderTarget>(), Some(RenderTarget::Image(_))));
+    }
+
+    #[test]
+    fn every_look_is_tried_on_each_kind_of_mesh() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>();
+        let world = app.world_mut();
+        let mut meshes = world.resource_mut::<Assets<Mesh>>();
+        let plain = meshes.add(Cuboid::default());
+        let bare = meshes.add(Mesh::from(Cuboid::default()).with_removed_attribute(Mesh::ATTRIBUTE_UV_0));
+        let material = MeshMaterial3d::<StandardMaterial>(Handle::default());
+        for mesh in [&plain, &plain, &bare, &plain] {
+            world.spawn((Mesh3d(mesh.clone()), material.clone()));
+        }
+        let found = world
+            .run_system_once(|parts: Parts, meshes: Res<Assets<Mesh>>| layouts(&parts, &meshes))
+            .unwrap();
+        assert_eq!(found.len(), 2);
     }
 
     #[test]
