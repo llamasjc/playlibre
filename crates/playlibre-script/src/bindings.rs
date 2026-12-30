@@ -600,6 +600,9 @@ pub(crate) struct Host {
     /// LocalScript has changed it.
     pub(crate) server_voxels: RefCell<Option<playlibre_instance::voxels::Voxels>>,
     pub(crate) server_poses: RefCell<foldhash::HashMap<InstanceId, CFrame>>,
+    /// On one computer, `Anchored` as the server's scripts see it, for parts
+    /// a LocalScript anchored or let go.
+    pub(crate) server_anchors: RefCell<foldhash::HashMap<InstanceId, bool>>,
     /// Parallel Luau (see [`crate::lanes`]): what this VM shares with the
     /// others, its own queues, and (in the main VM) the lanes.
     pub(crate) lanes: crate::lanes::HostLanes,
@@ -1760,12 +1763,50 @@ pub(crate) fn server_pose(
     (side_of(host, tree) == Some(Side::Server)).then_some(cf)
 }
 
+/// Whether a script's `Anchored` write reaches the part. A LocalScript's
+/// change on a computer that is the server too stays its own: the server's
+/// scripts keep reading what they had, and setting that again changes nothing.
+pub(crate) fn note_anchor(
+    host: &Host,
+    tree: &playlibre_instance::InstanceTree,
+    id: InstanceId,
+    anchored: bool,
+) -> bool {
+    if host.net.borrow().role == crate::net::NetRole::Client {
+        return true;
+    }
+    let Ok(mut kept) = host.server_anchors.try_borrow_mut() else { return true };
+    match side_of(host, tree) {
+        Some(Side::Client) => {
+            let server = *kept.entry(id).or_insert(tree.get_bool(id, Property::Anchored) == Some(true));
+            if server == anchored {
+                kept.remove(&id);
+            }
+            true
+        }
+        Some(Side::Server) => match kept.get(&id) {
+            Some(&server) if server == anchored => false,
+            Some(_) => {
+                kept.remove(&id);
+                true
+            }
+            None => true,
+        },
+        None => true,
+    }
+}
+
 pub(crate) fn server_value(
     host: &Host,
     tree: &playlibre_instance::InstanceTree,
     id: InstanceId,
     property: Property,
 ) -> Option<PropertyValue> {
+    if property == Property::Anchored {
+        let kept = host.server_anchors.try_borrow().ok()?;
+        let server = *kept.get(&id)?;
+        return (side_of(host, tree) == Some(Side::Server)).then_some(PropertyValue::Bool(server));
+    }
     if !matches!(property, Property::Position | Property::Orientation)
         || host.server_poses.try_borrow().ok()?.is_empty()
     {
@@ -2800,6 +2841,11 @@ fn set_heard_now(
     if matches!(property, Property::Position | Property::Orientation) {
         note_move(host(lua), &host(lua).tree.borrow(), id);
     }
+    if let (Property::Anchored, PropertyValue::Bool(anchored)) = (property, &value)
+        && !note_anchor(host(lua), &host(lua).tree.borrow(), id, *anchored)
+    {
+        return Ok(());
+    }
     host(lua).tree.borrow_mut().set(id, property, value).map_err(tree_err)?;
     if !heard_now || host(lua).tree.borrow().get(id, property).ok() == before {
         return Ok(());
@@ -3649,6 +3695,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         part_index: shares.part_index,
         server_voxels: RefCell::new(None),
         server_poses: RefCell::default(),
+        server_anchors: RefCell::default(),
         tweens: RefCell::default(),
         playback_states: RefCell::default(),
         memory_limit: Cell::new(crate::device_memory_limit()),
@@ -4864,6 +4911,12 @@ fn forget_destroyed(lua: &Lua, changes: &[Change]) {
         if !poses.is_empty() {
             for id in &dead {
                 poses.remove(id);
+            }
+        }
+        let mut anchors = host(lua).server_anchors.borrow_mut();
+        if !anchors.is_empty() {
+            for id in &dead {
+                anchors.remove(id);
             }
         }
     }

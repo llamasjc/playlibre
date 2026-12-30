@@ -772,8 +772,10 @@ fn read(host: &Host, id: InstanceId, key: &[u8]) -> Option<Read> {
     if property == Property::Padding && names::differs(property, tree.extras(id).ok()?.get(names::STAND_IN)) {
         return None;
     }
-    if let Some(PropertyValue::Vec3(v)) = crate::bindings::server_value(host, &tree, id, property) {
-        return Some(Read::Vector(v));
+    match crate::bindings::server_value(host, &tree, id, property) {
+        Some(PropertyValue::Vec3(v)) => return Some(Read::Vector(v)),
+        Some(PropertyValue::Bool(b)) => return Some(Read::Bool(b)),
+        _ => {}
     }
     Some(match tree.get(id, property).ok()? {
         PropertyValue::Bool(b) => Read::Bool(b),
@@ -838,8 +840,10 @@ fn read_known(host: &Host, id: InstanceId, atom: usize) -> Option<Read> {
         _ => {}
     }
     let property = Members::known(&host.fast.known, class as usize, atom)?;
-    if let Some(PropertyValue::Vec3(v)) = crate::bindings::server_value(host, &tree, id, property) {
-        return Some(Read::Vector(v));
+    match crate::bindings::server_value(host, &tree, id, property) {
+        Some(PropertyValue::Vec3(v)) => return Some(Read::Vector(v)),
+        Some(PropertyValue::Bool(b)) => return Some(Read::Bool(b)),
+        _ => {}
     }
     Some(match tree.value(id, property)? {
         PropertyValue::Bool(b) => Read::Bool(*b),
@@ -1503,6 +1507,11 @@ fn write(host: &Host, id: InstanceId, atom: Option<usize>, key: &[u8], given: Gi
     let Some(value) = incoming(property, class.starting_value(property), given) else { return false };
     if matches!(property, Property::Position | Property::Orientation) {
         crate::bindings::note_move(host, &tree, id);
+    }
+    if let (Property::Anchored, PropertyValue::Bool(anchored)) = (property, &value)
+        && !crate::bindings::note_anchor(host, &tree, id, *anchored)
+    {
+        return true;
     }
     tree.set(id, property, value).is_ok()
 }

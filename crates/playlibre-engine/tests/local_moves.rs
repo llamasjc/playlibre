@@ -94,3 +94,46 @@ fn the_server_keeps_its_own_spot_for_a_part_a_local_script_moves() {
     let jump = xs[60..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
     assert!(jump < 1.0, "no jumps: {jump}");
 }
+
+#[test]
+fn the_server_does_not_see_a_local_script_anchor_its_character() {
+    let mut tree = InstanceTree::new();
+    let ws = Some(tree.workspace());
+    let floor = add(&mut tree, ClassKind::Part, ws, "Floor");
+    tree.set(floor, Property::Position, PropertyValue::Vec3(Vec3::new(0.0, -0.5, 0.0))).unwrap();
+    tree.set(floor, Property::Size, PropertyValue::Vec3(Vec3::new(200.0, 1.0, 200.0))).unwrap();
+    tree.set(floor, Property::Anchored, PropertyValue::Bool(true)).unwrap();
+    let scripts = tree.service(ClassKind::ServerScriptService);
+    let server = add(&mut tree, ClassKind::Script, scripts, "Guard");
+    let source = r#"
+local player = game.Players.PlayerAdded:Wait()
+local char = player.Character or player.CharacterAdded:Wait()
+local root = char:WaitForChild("HumanoidRootPart")
+while not workspace:GetAttribute("Held") do task.wait() end
+workspace:SetAttribute("ServerSaw", root.Anchored)
+if root.Anchored then root.Anchored = false end
+root.Anchored = false
+"#;
+    tree.set(server, Property::Source, PropertyValue::String(source.into())).unwrap();
+    let folder = tree.starter_scripts(ClassKind::StarterPlayerScripts);
+    let client = add(&mut tree, ClassKind::LocalScript, folder, "Hold");
+    let source = r#"
+local player = game.Players.LocalPlayer
+local char = player.Character or player.CharacterAdded:Wait()
+local root = char:WaitForChild("HumanoidRootPart")
+root.Anchored = true
+workspace:SetAttribute("Held", true)
+"#;
+    tree.set(client, Property::Source, PropertyValue::String(source.into())).unwrap();
+
+    let mut session = start_on(tree, true).unwrap();
+    for _ in 0..120 {
+        session.step(1.0 / 60.0, CharacterInput::default());
+    }
+    let log = session.take_log();
+    assert!(log.iter().all(|l| l.level != LogLevel::Error), "{log:?}");
+    let root = session.character().unwrap().root;
+    let tree = session.runtime().tree().borrow();
+    assert_eq!(tree.get_attribute(tree.workspace(), "ServerSaw").unwrap(), Some(PropertyValue::Bool(false)));
+    assert_eq!(tree.get_bool(root, Property::Anchored), Some(true), "still held on this screen");
+}
