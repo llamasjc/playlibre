@@ -2505,8 +2505,30 @@ const MOTION_DATAGRAMS: usize = 8;
 /// are stamped with, so a joined computer can draw them at the pace they
 /// were made (see [`crate::smooth`]).
 fn host_clock() -> f64 {
+    began().elapsed().as_secs_f64()
+}
+
+fn began() -> Instant {
     static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    BEGAN.get_or_init(Instant::now).elapsed().as_secs_f64()
+    *BEGAN.get_or_init(Instant::now)
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static FRAME_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn set_frame_at(at: Option<Instant>) {
+    FRAME_AT.set(at);
+}
+
+fn frame_clock() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(at) = FRAME_AT.get() {
+        return at.saturating_duration_since(began()).as_secs_f64();
+    }
+    host_clock()
 }
 
 /// How far behind the host's clock a step's stamp may fall.
@@ -4305,7 +4327,7 @@ impl Joined {
         if self.glide.is_empty() {
             return;
         }
-        let Some(moment) = self.timeline.advance(host_clock()) else { return };
+        let Some(moment) = self.timeline.advance(frame_clock()) else { return };
         let delay = self.timeline.delay();
         let mut moved = Vec::new();
         let (eye, frame) = (self.eye, self.clock.frames);

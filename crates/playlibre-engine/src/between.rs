@@ -443,6 +443,36 @@ fn draw_between(world: &mut World, pace: &mut Pace) {
     world.run_schedule(Between);
 }
 
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static SHOW_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn show_at(ago: f64) {
+    let now = Instant::now();
+    let at = if ago >= 0.0 {
+        now.checked_sub(Duration::from_secs_f64(ago))
+    } else {
+        now.checked_add(Duration::from_secs_f64(-ago))
+    };
+    SHOW_AT.set(at);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn on_screen_clock(world: &mut World) -> bool {
+    crate::net::set_frame_at(None);
+    let Some(at) = SHOW_AT.take() else { return false };
+    if !matches!(world.get_resource(), None | Some(TimeUpdateStrategy::Automatic)) {
+        return false;
+    }
+    let last = world.get_resource::<Time<Real>>().and_then(|t| t.last_update());
+    let at = last.map_or(at, |last| at.max(last));
+    world.insert_resource(TimeUpdateStrategy::ManualInstant(at));
+    crate::net::set_frame_at(Some(at));
+    true
+}
+
 fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
     pace.was_between = false;
     if let Some(mut moved) = world.get_resource_mut::<MovedOnly>() {
@@ -487,6 +517,8 @@ fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
         }
         pace.stepped_to = now;
     }
+    #[cfg(target_arch = "wasm32")]
+    let on_screen = on_screen_clock(world);
     #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     world.run_schedule(bevy::app::Main);
     #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
@@ -500,6 +532,10 @@ fn game_frame(world: &mut World, pace: &mut Pace, now: Instant, since: f32) {
             synced: synced(world, pace),
         };
         crate::overlap::run(world, lately);
+    }
+    #[cfg(target_arch = "wasm32")]
+    if on_screen {
+        world.insert_resource(TimeUpdateStrategy::Automatic);
     }
     let took = world.resource::<StepTime>().0;
     pace.busy += (now.elapsed().as_secs_f32().min(0.1) - pace.busy) * 0.1;

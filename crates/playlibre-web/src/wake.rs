@@ -31,6 +31,8 @@ const ASK: i32 = 2;
 /// How much each frame moves the averages.
 const AVERAGE: f64 = 0.15;
 const CAP: f64 = 1000.0 / 60.0;
+const PULL: f64 = 0.1;
+const EVEN: f64 = 8.0;
 
 /// How the frames handed to the graphics card are getting on. All times are
 /// in milliseconds.
@@ -90,6 +92,7 @@ thread_local! {
     static STEPPED: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
     static SEEN: Cell<(f64, f64)> = const { Cell::new((0.0, 1000.0 / 60.0)) };
     static OPENED: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
+    static SHOWN: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
 }
 
 pub fn timings() -> (f64, f64) {
@@ -235,7 +238,7 @@ fn frames() {
     let again = next.clone();
     let start = Closure::<dyn FnMut()>::new(|| {
         if WAITING.replace(false) {
-            frame(now());
+            frame(now(), OPENED.get());
         }
     });
     *next.borrow_mut() = Some(Closure::new(move |at: f64| {
@@ -258,11 +261,11 @@ fn frames() {
                 WAITING.get()
             }
             Some(_) => {
-                frame(now);
+                frame(now, at);
                 true
             }
             None if since >= LONGEST_WAIT => {
-                frame(now);
+                frame(now, at);
                 true
             }
             None => false,
@@ -274,10 +277,25 @@ fn frames() {
     request(&next);
 }
 
-fn frame(now: f64) {
+fn frame(now: f64, at: f64) {
     card(|card| card.began = Some(now));
     STEPPED.set(now);
+    playlibre_engine::between::show_at((now - shown(at)) / 1000.0);
     step();
+}
+
+fn shown(at: f64) -> f64 {
+    let last = SHOWN.get();
+    let screen = screen();
+    let gap = at - last;
+    let next = if gap.is_finite() && gap > 0.0 && gap < screen * EVEN {
+        let even = last + (gap / screen).round().max(1.0) * screen;
+        even + (at - even) * PULL
+    } else {
+        at.max(last)
+    };
+    SHOWN.set(next);
+    next
 }
 
 fn later(what: &Closure<dyn FnMut()>, wait: i32) -> bool {
