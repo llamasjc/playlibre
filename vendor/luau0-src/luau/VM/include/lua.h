@@ -336,6 +336,7 @@ enum lua_GCOp
 };
 
 LUA_API int lua_gc(lua_State* L, int what, int data);
+LUA_API ptrdiff_t lua_gccredit(lua_State* L, size_t* assisted);
 
 typedef const char* (*lua_CategoryName)(lua_State* L, uint8_t memcat);
 

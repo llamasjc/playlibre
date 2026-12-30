@@ -486,6 +486,7 @@ pub(crate) struct Host {
     pub(crate) objects: Rc<Objects>,
     /// Instances destroyed since the collector last caught up with them.
     destroyed_since: Cell<usize>,
+    gc_ahead: Cell<usize>,
     pub(crate) gui_layout: RefCell<crate::gui_layout::Kept>,
     /// Value objects whose Changed already fired when the value was set,
     /// with how many times: their next batch of changes skips that many.
@@ -3702,6 +3703,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         collect_at: Cell::new(None),
         leftovers: Cell::default(),
         destroyed_since: Cell::new(0),
+        gc_ahead: Cell::new(GC_AHEAD_LEAST),
         tween_drops: Rc::new(RefCell::new(Vec::new())),
         next_tween: Cell::new(1),
         inputs_down: shares.inputs_down,
@@ -4644,6 +4646,60 @@ fn collect_destroyed(lua: &Lua) {
     }
 }
 
+#[allow(unsafe_code)]
+unsafe extern "C-unwind" {
+    fn lua_gccredit(state: *mut mlua::ffi::lua_State, assisted: *mut usize) -> isize;
+}
+
+#[allow(unsafe_code)]
+fn gc_credit(lua: &Lua) -> (isize, usize) {
+    let mut out = (0, 0);
+    unsafe {
+        let _ = lua.exec_raw::<()>((), |state| {
+            out.0 = lua_gccredit(state, &mut out.1);
+        });
+    }
+    out
+}
+
+const GC_PACE_LEAST: Duration = Duration::from_micros(500);
+const GC_PACE_SHARE: f32 = 0.08;
+const GC_PACE_LOADING_SHARE: f32 = 0.25;
+const GC_AHEAD_LEAST: usize = 64 * 1024;
+const GC_AHEAD_MOST: usize = 8 * 1024 * 1024;
+const GC_PACE_STEP: std::ffi::c_int = 16;
+const GC_STEP_MUL: std::ffi::c_int = 100;
+
+#[allow(unsafe_code)]
+pub(crate) fn set_gc_pace(lua: &Lua) {
+    unsafe {
+        let _ = lua.exec_raw::<()>((), |state| {
+            mlua::ffi::lua_gc(state, mlua::ffi::LUA_GCSETSTEPMUL, GC_STEP_MUL);
+        });
+    }
+}
+
+#[allow(unsafe_code)]
+fn pace_collector(lua: &Lua, frame: Duration, loading: bool) {
+    let host = host(lua);
+    let (mut credit, assisted) = gc_credit(lua);
+    let ahead = host.gc_ahead.get();
+    let ahead = if assisted > 0 { ahead / 2 * 3 + assisted } else { ahead - ahead / 64 };
+    let ahead = ahead.clamp(GC_AHEAD_LEAST, (lua.used_memory() / 8).clamp(GC_AHEAD_LEAST, GC_AHEAD_MOST));
+    host.gc_ahead.set(ahead);
+    let share = if loading { GC_PACE_LOADING_SHARE } else { GC_PACE_SHARE };
+    let budget = GC_PACE_LEAST.max(frame.mul_f32(share));
+    let started = Instant::now();
+    while credit < ahead as isize && started.elapsed() < budget {
+        unsafe {
+            let _ = lua.exec_raw::<()>((), |state| {
+                mlua::ffi::lua_gc(state, mlua::ffi::LUA_GCSTEP, GC_PACE_STEP);
+            });
+        }
+        credit = gc_credit(lua).0;
+    }
+}
+
 pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
     keep_in_limit(lua);
     clear_leftovers(lua);
@@ -4714,6 +4770,7 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
         .last_step
         .replace(Some(budget_start))
         .map_or(Duration::ZERO, |last| budget_start.duration_since(last).min(Duration::from_millis(100)));
+    let frame_len = frame;
     let share = if loading {
         LOADING_BUDGET.max(frame.mul_f32(LOADING_SHARE))
     } else {
@@ -4844,6 +4901,7 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
     fire(lua, SignalKind::PreSimulation, frame);
     fire(lua, SignalKind::PostSimulation, frame);
     fire(lua, SignalKind::Heartbeat, frame);
+    pace_collector(lua, frame_len, loading);
     take_errors(lua)
 }
 

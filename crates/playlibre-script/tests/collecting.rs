@@ -625,3 +625,26 @@ fn leftovers_go_while_a_quiet_game_plays() {
     assert!(after < kept + 8 * MB, "that is gone: {after}, {kept} kept");
     rt.run("Check", "for i = 1, 300000 do assert(_G.kept[i][2] == i) end").unwrap();
 }
+
+#[test]
+fn garbage_made_every_frame_is_collected_between_frames() {
+    let rt = runtime();
+    rt.run(
+        "Churn",
+        r#"
+        game:GetService("RunService").Heartbeat:Connect(function()
+            for i = 1, 20000 do
+                local t = { i, tostring(i) }
+            end
+        end)
+        "#,
+    )
+    .unwrap();
+    let mut peak = 0;
+    for _ in 0..600 {
+        let errors = rt.step(1.0 / 60.0);
+        assert!(errors.is_empty(), "{errors:?}");
+        peak = peak.max(rt.used_memory());
+    }
+    assert!(peak < 64 * 1024 * 1024, "{peak}");
+}

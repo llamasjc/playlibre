@@ -459,6 +459,7 @@ pub(crate) fn new_vm(shares: bindings::Shares) -> mlua::Result<Lua> {
     lua.sandbox(true)?;
     lenient::after_sandbox(&lua)?;
     lua.set_memory_limit(device_memory_limit())?;
+    bindings::set_gc_pace(&lua);
     Ok(lua)
 }
 

@@ -1653,6 +1653,9 @@ size_t luaC_step(lua_State* L, bool assist)
 
     size_t actualstepsize = work * 100 / g->gcstepmul;
 
+    if (assist)
+        g->gcassisted += work;
+
     // at the end of the last cycle
     if (g->gcstate == GCSpause)
     {

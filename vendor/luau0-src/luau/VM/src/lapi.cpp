@@ -1412,6 +1412,14 @@ void lua_setthreaddata(lua_State* L, void* data)
 ** Garbage-collection function
 */
 
+ptrdiff_t lua_gccredit(lua_State* L, size_t* assisted)
+{
+    global_State* g = L->global;
+    *assisted = g->gcassisted;
+    g->gcassisted = 0;
+    return ptrdiff_t(g->GCthreshold) - ptrdiff_t(g->totalbytes);
+}
+
 int lua_gc(lua_State* L, int what, int data)
 {
     int res = 0;

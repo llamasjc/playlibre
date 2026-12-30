@@ -247,6 +247,7 @@ lua_State* lua_newstate(lua_Alloc allocator, void* ud)
         g->gcgoal = LUAI_GCGOAL;
         g->gcstepmul = LUAI_GCSTEPMUL;
         g->gcstepsize = LUAI_GCSTEPSIZE << 10;
+        g->gcassisted = 0;
 
         g->cb = lua_Callbacks();
         g->ecb = lua_ExecutionCallbacks();
@@ -320,6 +321,7 @@ lua_State* lua_newstate(lua_Alloc allocator, void* ud)
         g->gcgoal = LUAI_GCGOAL;
         g->gcstepmul = LUAI_GCSTEPMUL;
         g->gcstepsize = LUAI_GCSTEPSIZE << 10;
+        g->gcassisted = 0;
 
         for (i = 0; i < LUA_SIZECLASSES; i++)
         {
