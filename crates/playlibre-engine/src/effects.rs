@@ -844,13 +844,13 @@ fn update_particles(
     let eye_turn = camera.map_or(Quat::IDENTITY, |t| t.rotation());
     let ahead = eye_turn * Vec3::NEG_Z;
     let reach = quality.as_ref().map_or(500.0, |q| q.particle_reach());
-    let thin = eye.filter(|_| quality.as_ref().is_some_and(|q| q.is_phone())).map(|e| {
+    let thin = eye.filter(|_| quality.as_ref().is_some_and(|q| q.lean())).map(|e| {
         crate::thin::Eye::new(
             playlibre_instance::Vec3::new(e.x, e.y, e.z),
             playlibre_instance::Vec3::new(ahead.x, ahead.y, ahead.z),
         )
     });
-    let phone = quality.as_ref().is_some_and(|q| q.is_phone());
+    let phone = quality.as_ref().is_some_and(|q| q.lean());
     let each = quality.as_ref().map_or(MAX_PARTICLES, |q| q.particles_each());
     let crowd = match quality.as_ref().and_then(|q| q.particle_budget()) {
         Some(budget) if emitters.wanted > budget as f32 => budget as f32 / emitters.wanted,

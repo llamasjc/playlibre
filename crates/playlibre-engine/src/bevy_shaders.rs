@@ -10,6 +10,7 @@ const SURFACE_PATH: &str = "bevy_pbr/render/pbr.wesl";
 const SURFACE_MARK: &str = "let out = deferred_output(in, pbr_input);";
 
 const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+const LEAN: bool = PHONE || cfg!(target_arch = "wasm32");
 
 const FULL: &str = "alias half = f32;\nalias half3 = vec3<f32>;\n";
 const HALF: &str = "enable f16;\nalias half = f16;\nalias half3 = vec3<f16>;\n";
@@ -91,7 +92,7 @@ pub(crate) fn build(app: &mut App) {
         embedded.insert_asset(
             std::path::PathBuf::new(),
             std::path::Path::new(SURFACE_PATH),
-            surface(PHONE).into_bytes(),
+            surface(LEAN).into_bytes(),
         );
     }
     app.add_systems(Update, swap);
@@ -134,7 +135,7 @@ fn swap(
             new.source = Source::Wesl(changed.into());
             new
         } else if text.contains(SURFACE_MARK) {
-            Shader::from_wesl(surface(PHONE), shader.path.clone())
+            Shader::from_wesl(surface(LEAN), shader.path.clone())
         } else if let Some(patch) = PATCHES.iter().find(|p| text.contains(p.mark)) {
             let changed = patched(text, patch);
             if changed == **text {

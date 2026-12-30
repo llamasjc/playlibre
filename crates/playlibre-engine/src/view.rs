@@ -787,7 +787,7 @@ fn step_session(
     };
     if let Some(q) = &quality {
         session.set_graphics_level((!q.auto).then_some(q.level));
-        let eye = cameras.iter().next().filter(|_| q.is_phone()).map(|t| {
+        let eye = cameras.iter().next().filter(|_| q.lean()).map(|t| {
             let (at, ahead) = (t.translation(), t.forward());
             crate::thin::Eye::new(
                 playlibre_instance::Vec3::new(at.x, at.y, at.z),
@@ -2758,6 +2758,10 @@ impl GraphicsQuality {
         self.phone
     }
 
+    pub fn lean(&self) -> bool {
+        self.phone || self.browser
+    }
+
     /// How shadow edges are softened. A phone or tablet takes one blended
     /// look at the shadow map for each pixel instead of nine below level
     /// 8: shadow edges are a little harder, and the 3D view much cheaper.
@@ -2798,7 +2802,11 @@ impl GraphicsQuality {
 
     /// Casters smaller than this many texels of a shadow map are left out of it.
     pub fn smallest_caster(&self) -> f32 {
-        if self.phone && self.look() < 8 { 2.0 } else { 0.0 }
+        match (self.phone, self.browser, self.look()) {
+            (true, _, 0..=7) => 2.0,
+            (false, true, 0..=7) => 1.0,
+            _ => 0.0,
+        }
     }
 
     pub fn light_shadows(&self) -> usize {
@@ -2826,9 +2834,11 @@ impl GraphicsQuality {
     /// the usual distance: a phone or tablet at the lower levels leaves
     /// them out sooner, where they are only a few pixels anyway.
     pub fn small_part_reach(&self) -> f32 {
-        match (self.phone, self.look()) {
-            (true, 0..=3) => 0.5,
-            (true, 4..=6) => 0.7,
+        match (self.phone, self.browser, self.look()) {
+            (true, _, 0..=3) => 0.5,
+            (true, _, 4..=6) => 0.7,
+            (false, true, 0..=3) => 0.7,
+            (false, true, 4..=6) => 0.85,
             _ => 1.0,
         }
     }
@@ -2836,7 +2846,11 @@ impl GraphicsQuality {
     /// How many pixels a rough copy may be out (see [`detail_scale`]): more
     /// on a phone or tablet below level 8.
     pub fn detail_pixels(&self) -> f32 {
-        if self.phone && self.look() < 8 { 1.6 } else { 1.0 }
+        match (self.phone, self.browser, self.look()) {
+            (true, _, 0..=7) => 1.6,
+            (false, true, 0..=7) => 1.3,
+            _ => 1.0,
+        }
     }
 
     /// Whether edges are smoothed. On a computer automatic never goes below
@@ -2894,7 +2908,7 @@ impl GraphicsQuality {
     }
 
     pub fn small_colours(&self) -> bool {
-        self.phone || self.weak && self.look() <= Self::LOOK_PLAIN
+        self.phone || (self.weak || self.browser) && self.look() <= Self::LOOK_PLAIN
     }
 
     /// Whether sun rays and depth of field are drawn.
@@ -2929,12 +2943,17 @@ impl GraphicsQuality {
 
     /// Most particles in the air at once across all emitters, on a phone or tablet.
     pub fn particle_budget(&self) -> Option<usize> {
-        self.phone.then(|| Self::PHONE_PARTICLES[self.index()])
+        let most = Self::PHONE_PARTICLES[self.index()];
+        if self.phone { Some(most) } else { self.browser.then_some(most * 2) }
     }
 
     /// Most particles one emitter keeps in the air at once.
     pub fn particles_each(&self) -> usize {
-        if self.phone && self.look() < 8 { 200 } else { 400 }
+        match (self.phone, self.browser, self.look()) {
+            (true, _, 0..=7) => 200,
+            (false, true, 0..=7) => 300,
+            _ => 400,
+        }
     }
 
     /// How far away emitters still send out particles, in studs.
@@ -2944,9 +2963,10 @@ impl GraphicsQuality {
 
     /// How far past its range a light is still drawn, in studs.
     pub fn light_reach(&self) -> f32 {
-        let most = match (self.phone, self.look()) {
-            (true, 0..=7) => 160.0,
-            (true, _) => 400.0,
+        let most = match (self.phone, self.browser, self.look()) {
+            (true, _, 0..=7) => 160.0,
+            (true, _, _) => 400.0,
+            (false, true, 0..=7) => 300.0,
             _ => 800.0,
         };
         self.view_distance().min(most)
@@ -5798,7 +5818,7 @@ fn sync_lights(
     let changed = lamps.refresh(&engine.tree.borrow());
     let phone = quality.is_phone();
     let eye = cameras.iter().next().map(|t| t.translation());
-    let ahead = cameras.iter().next().filter(|_| phone).map(|t| *t.forward());
+    let ahead = cameras.iter().next().filter(|_| quality.lean()).map(|t| *t.forward());
     let (most, reach, shadowed) = (quality.lights(), quality.light_reach(), quality.light_shadows());
     let picked = lamps.picked.is_some_and(|(at, facing, m, r, s)| {
         let near = match (at, eye) {
@@ -7017,6 +7037,21 @@ mod tests {
             fast.frame(1.0 / 60.0);
         }
         assert!(fast.level > 4);
+    }
+
+    #[test]
+    fn browsers_draw_leaner_below_level_8() {
+        let q = GraphicsQuality::new(false, 5).browser();
+        let pc = GraphicsQuality::new(false, 5);
+        assert!(q.lean() && !pc.lean());
+        assert_eq!(q.light_reach(), 300.0);
+        assert_eq!(q.particle_budget(), Some(2000));
+        assert!(q.small_colours() && !pc.small_colours());
+        assert!(q.detail_pixels() > pc.detail_pixels());
+        let good = GraphicsQuality::new(false, 8).browser();
+        assert_eq!(good.particles_each(), 400);
+        assert_eq!(good.smallest_caster(), 0.0);
+        assert!(!good.small_colours());
     }
 
     #[test]

@@ -402,7 +402,7 @@ pub(crate) fn draw_skins(
     let eye = cameras
         .iter()
         .next()
-        .filter(|_| quality.as_ref().is_some_and(|q| q.is_phone()))
+        .filter(|_| quality.as_ref().is_some_and(|q| q.lean()))
         .map(|t| crate::thin::Eye::new(iv(t.translation()), iv(*t.forward())));
     let structure = tree.workspace_structure();
     let turn = skins.frame % 60;
