@@ -28,7 +28,7 @@ use bevy_ecs::{
     query::{Has, Or, With, Without},
     resource::Resource,
     schedule::{common_conditions::any_match_filter, IntoScheduleConfigs as _},
-    system::{Commands, Query, Res, ResMut},
+    system::{Commands, Local, Query, Res, ResMut},
     world::{FromWorld, World},
 };
 use bevy_log::warn_once;
@@ -53,12 +53,12 @@ use bevy_render::{
     render_resource::{
         binding_types::{storage_buffer, storage_buffer_read_only, texture_2d, uniform_buffer},
         BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
-        BindingResource, Buffer, BufferBinding, BufferVec, CachedComputePipelineId,
-        ComputePassDescriptor, ComputePipelineDescriptor, DynamicBindGroupLayoutEntries,
-        PartialBufferVec, PipelineCache, RawBufferVec, ShaderStages, ShaderType,
-        SparseBufferUpdateBindGroups, SparseBufferUpdateJobs, SparseBufferUpdatePipelines,
-        SpecializedComputePipeline, SpecializedComputePipelines, TextureSampleType,
-        UninitBufferVec,
+        BindGroupLayoutId, BindingResource, Buffer, BufferBinding, BufferId, BufferVec,
+        CachedComputePipelineId, ComputePassDescriptor, ComputePipelineDescriptor,
+        DynamicBindGroupLayoutEntries, PartialBufferVec, PipelineCache, RawBufferVec,
+        ShaderStages, ShaderType, SparseBufferUpdateBindGroups, SparseBufferUpdateJobs,
+        SparseBufferUpdatePipelines, SpecializedComputePipeline, SpecializedComputePipelines,
+        TextureSampleType, UninitBufferVec,
     },
     renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
     settings::WgpuFeatures,
@@ -773,10 +773,10 @@ pub fn unpack_bins(
                     .iter()
                     .chain(phase_bin_unpacking_bind_groups.non_indexed.iter())
                 {
-                    compute_pass.set_bind_group(0, &bin_unpacking_bind_group.bind_group, &[]);
                     let workgroup_count = (bin_unpacking_bind_group.mesh_instance_count as usize)
                         .div_ceil(WORKGROUP_SIZE);
                     if workgroup_count > 0 {
+                        compute_pass.set_bind_group(0, &bin_unpacking_bind_group.bind_group, &[]);
                         compute_pass.dispatch_workgroups(workgroup_count as u32, 1, 1);
                     }
                 }
@@ -822,7 +822,7 @@ pub fn early_gpu_preprocess(
     let all_views =
         gather_shadow_cascades_for_view(view_entity, shadow_cascade_views, &light_query);
 
-    // Run the compute passes.
+    let mut pipeline_set = None;
     for view_entity in all_views {
         let Ok((view, bind_groups, view_uniform_offset, no_indirect_drawing, occlusion_culling)) =
             view_query.get(view_entity)
@@ -863,7 +863,10 @@ pub fn early_gpu_preprocess(
             continue;
         };
 
-        compute_pass.set_pipeline(preprocess_pipeline);
+        if pipeline_set != Some(preprocess_pipeline_id) {
+            compute_pass.set_pipeline(preprocess_pipeline);
+            pipeline_set = Some(preprocess_pipeline_id);
+        }
 
         // Loop over each render phase.
         for (phase_type_id, batched_phase_instance_buffers) in
@@ -2207,8 +2210,12 @@ pub fn prepare_preprocess_bind_groups(
     previous_view_uniforms: Res<PreviousViewUniforms>,
     pipelines: Res<PreprocessPipelines>,
     mut bin_unpacking_bind_groups: ResMut<BinUnpackingBindGroups>,
-    mut uniform_allocation_bind_groups: ResMut<UniformAllocationBindGroups>,
+    (mut uniform_allocation_bind_groups, mut kept_direct): (
+        ResMut<UniformAllocationBindGroups>,
+        Local<HashMap<(RetainedViewEntity, core::any::TypeId), (DirectKey, BindGroup)>>,
+    ),
 ) {
+    let mut still_direct = HashMap::default();
     // Grab the `BatchedInstanceBuffers`.
     let BatchedInstanceBuffers {
         current_input_buffer: current_input_buffer_vec,
@@ -2276,11 +2283,33 @@ pub fn prepare_preprocess_bind_groups(
             // Depending on the type of work items we have, construct the
             // appropriate bind groups.
             let (was_indirect, bind_group) = match *work_item_buffers {
-                PreprocessWorkItemBuffers::Direct(ref work_item_buffer) => (
-                    false,
-                    preprocess_bind_group_builder
-                        .create_direct_preprocess_bind_groups(work_item_buffer),
-                ),
+                PreprocessWorkItemBuffers::Direct(ref work_item_buffer) => {
+                    let slot = (view.retained_view_entity, *phase_type_id);
+                    let key = (
+                        pipeline_cache
+                            .get_bind_group_layout(&pipelines.direct_preprocess.bind_group_layout)
+                            .id(),
+                        view_uniforms.uniforms.buffer().map(Buffer::id),
+                        current_input_buffer.id(),
+                        previous_input_buffer.id(),
+                        work_item_buffer.buffer().map(Buffer::id),
+                        work_item_buffer.len(),
+                        data_buffer.id(),
+                    );
+                    let bind_group = match kept_direct.remove(&slot) {
+                        Some((was, bind_group)) if was == key => Some(bind_group),
+                        _ => preprocess_bind_group_builder
+                            .create_direct_preprocess_bind_groups(work_item_buffer)
+                            .and_then(|groups| match groups {
+                                PhasePreprocessBindGroups::Direct(bind_group) => Some(bind_group),
+                                _ => None,
+                            }),
+                    };
+                    if let Some(bind_group) = &bind_group {
+                        still_direct.insert(slot, (key, bind_group.clone()));
+                    }
+                    (false, bind_group.map(PhasePreprocessBindGroups::Direct))
+                }
 
                 PreprocessWorkItemBuffers::Indirect {
                     indexed: ref indexed_work_item_buffer,
@@ -2324,6 +2353,8 @@ pub fn prepare_preprocess_bind_groups(
             .insert(PreprocessBindGroups(bind_groups));
     }
 
+    *kept_direct = still_direct;
+
     // Now, if there were any indirect draw commands, create the bind groups for
     // the indirect parameters building shader.
     if any_indirect {
@@ -2362,6 +2393,16 @@ pub fn prepare_preprocess_bind_groups(
         );
     }
 }
+
+type DirectKey = (
+    BindGroupLayoutId,
+    Option<BufferId>,
+    BufferId,
+    BufferId,
+    Option<BufferId>,
+    usize,
+    BufferId,
+);
 
 /// A temporary structure that stores all the information needed to construct
 /// bind groups for the mesh preprocessing shader.

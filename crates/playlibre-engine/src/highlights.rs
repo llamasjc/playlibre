@@ -26,14 +26,14 @@ use bevy::render::render_resource::Face;
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, uniform_buffer};
 use bevy::render::render_resource::{
     BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BlendComponent,
-    BlendFactor, BlendOperation, BlendState, CachedRenderPipelineId, ColorTargetState, ColorWrites,
-    CompareFunction, DepthStencilState, DynamicUniformBuffer, Extent3d, FilterMode, FragmentState,
-    IndexFormat, LoadOp, MultisampleState, Operations, PipelineCache, PrimitiveState, PrimitiveTopology,
-    RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler, SamplerBindingType,
-    SamplerDescriptor, ShaderStages, ShaderType, SpecializedMeshPipeline, SpecializedMeshPipelineError,
-    SpecializedMeshPipelines, SpecializedRenderPipeline, SpecializedRenderPipelines, StoreOp,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages, UniformBuffer,
-    VertexState,
+    BlendFactor, BlendOperation, BlendState, Buffer, BufferId, CachedRenderPipelineId, ColorTargetState,
+    ColorWrites, CompareFunction, DepthStencilState, DynamicUniformBuffer, Extent3d, FilterMode,
+    FragmentState, IndexFormat, LoadOp, MultisampleState, Operations, PipelineCache, PrimitiveState,
+    PrimitiveTopology, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler,
+    SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType, SpecializedMeshPipeline,
+    SpecializedMeshPipelineError, SpecializedMeshPipelines, SpecializedRenderPipeline,
+    SpecializedRenderPipelines, StoreOp, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureSampleType, TextureUsages, TextureViewId, UniformBuffer, VertexState,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::sync_world::RenderEntity;
@@ -940,6 +940,7 @@ fn prepare_pieces(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     views: Query<(Entity, &ExtractedView, &Msaa)>,
+    mut kept: Local<Option<(BufferId, BindGroup)>>,
 ) {
     if !looks.shown {
         return;
@@ -994,12 +995,21 @@ fn prepare_pieces(
         lists.push((entity, draws));
     }
     uniform.0.write_buffer(&device, &queue);
-    let Some(binding) = uniform.0.binding() else { return };
-    let bind_group = device.create_bind_group(
-        Some("highlight mask"),
-        &cache.get_bind_group_layout(&pipeline.layout),
-        &BindGroupEntries::single(binding),
-    );
+    let (Some(binding), Some(buffer)) = (uniform.0.binding(), uniform.0.buffer().map(Buffer::id)) else {
+        return;
+    };
+    let bind_group = match &*kept {
+        Some((was, bind_group)) if *was == buffer => bind_group.clone(),
+        _ => {
+            let bind_group = device.create_bind_group(
+                Some("highlight mask"),
+                &cache.get_bind_group_layout(&pipeline.layout),
+                &BindGroupEntries::single(binding),
+            );
+            *kept = Some((buffer, bind_group.clone()));
+            bind_group
+        }
+    };
     for (entity, draws) in lists {
         commands.entity(entity).insert(MaskDraws { bind_group: bind_group.clone(), draws });
     }
@@ -1061,11 +1071,14 @@ fn draw_mask(
     }
 }
 
+type PaintKey = (TextureViewId, TextureViewId, BufferId);
+
 fn paint(
     view: ViewQuery<(&ViewTarget, &Mask, &Area, &PaintPipelineId, Has<TonemappingToOutput>)>,
     pipeline: Res<PaintPipeline>,
     cache: Res<PipelineCache>,
     uniform: Res<PaintUniform>,
+    mut kept: Local<Option<(PaintKey, BindGroup, BindGroup)>>,
     mut ctx: RenderContext,
 ) {
     let (target, mask, area, id, on_output) = view.into_inner();
@@ -1076,21 +1089,30 @@ fn paint(
     let Some(binding) = uniform.0.binding() else { return };
     let output = on_output.then(|| target.out_texture_color_attachment(None)).flatten();
     let attachment = output.unwrap_or_else(|| target.get_unsampled_color_attachment());
-    let bind_group = ctx.render_device().create_bind_group(
-        Some("highlight"),
-        &cache.get_bind_group_layout(&pipeline.layout),
-        &BindGroupEntries::sequential((
-            &mask.resolved.default_view,
-            &pipeline.sampler,
-            binding,
-            &mask.tiles.default_view,
-        )),
-    );
-    let tiles_group = ctx.render_device().create_bind_group(
-        Some("highlight tiles"),
-        &cache.get_bind_group_layout(&pipeline.tiles_layout),
-        &BindGroupEntries::sequential((&mask.resolved.default_view, &pipeline.sampler)),
-    );
+    let Some(buffer) = uniform.0.buffer().map(Buffer::id) else { return };
+    let key = (mask.resolved.default_view.id(), mask.tiles.default_view.id(), buffer);
+    let (bind_group, tiles_group) = match &*kept {
+        Some((was, bind_group, tiles_group)) if *was == key => (bind_group.clone(), tiles_group.clone()),
+        _ => {
+            let bind_group = ctx.render_device().create_bind_group(
+                Some("highlight"),
+                &cache.get_bind_group_layout(&pipeline.layout),
+                &BindGroupEntries::sequential((
+                    &mask.resolved.default_view,
+                    &pipeline.sampler,
+                    binding,
+                    &mask.tiles.default_view,
+                )),
+            );
+            let tiles_group = ctx.render_device().create_bind_group(
+                Some("highlight tiles"),
+                &cache.get_bind_group_layout(&pipeline.tiles_layout),
+                &BindGroupEntries::sequential((&mask.resolved.default_view, &pipeline.sampler)),
+            );
+            *kept = Some((key, bind_group.clone(), tiles_group.clone()));
+            (bind_group, tiles_group)
+        }
+    };
     {
         let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
             label: Some("highlight tiles"),

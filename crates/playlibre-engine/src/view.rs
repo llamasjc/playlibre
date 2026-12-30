@@ -2742,7 +2742,7 @@ impl GraphicsQuality {
         if self.phone {
             return if self.look() >= 8 { (2, 2048) } else { (1, 1024) };
         }
-        if WEBGL {
+        if WEBGL || WEB && self.look() < 8 {
             return (1, if self.look() >= 6 { 4096 } else { 2048 });
         }
         match self.look() {
@@ -2787,7 +2787,7 @@ impl GraphicsQuality {
     /// parts near the player, where shadows show most.
     pub fn shadow_distance(&self) -> f32 {
         let far = self.view_distance().min(800.0);
-        if WEBGL && !self.phone {
+        if (WEBGL || WEB && self.look() < 8) && !self.phone {
             return far.min(if self.look() >= 6 { 300.0 } else { 200.0 });
         }
         match (self.phone, self.look()) {

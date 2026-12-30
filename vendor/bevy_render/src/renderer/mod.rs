@@ -6,6 +6,8 @@ mod render_context;
 mod render_device;
 #[cfg(not(target_arch = "wasm32"))]
 mod submit;
+#[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+mod uploads;
 mod wgpu_wrapper;
 
 pub use render_context::{
@@ -17,6 +19,8 @@ pub use render_device::*;
 pub use backlog::HoldBack;
 #[cfg(not(target_arch = "wasm32"))]
 pub use submit::{RenderQueue, SubmitAside};
+#[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+pub use uploads::RenderQueue;
 
 pub(crate) use wgpu_wrapper::wgpu_wrapper;
 
@@ -210,14 +214,14 @@ pub fn render_system(
     crate::view::screenshot::collect_screenshots(world);
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "webgpu")))]
 wgpu_wrapper! {
     /// This queue is used to enqueue tasks for the GPU to execute asynchronously.
     #[derive(Resource, Clone)]
     pub struct RenderQueue(wgpu::Queue);
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "webgpu")))]
 impl RenderQueue {
     pub fn finish_submitting(&self) {}
 
@@ -461,9 +465,17 @@ pub async fn initialize_renderer(
     debug!("Configured wgpu adapter Limits: {:#?}", device.limits());
     debug!("Configured wgpu adapter Features: {:#?}", device.features());
 
+    #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+    let queue = RenderQueue::new(
+        queue,
+        device.clone(),
+        adapter_info.backend == wgpu::Backend::BrowserWebGpu,
+    );
+    #[cfg(not(all(target_arch = "wasm32", feature = "webgpu")))]
+    let queue = RenderQueue::new(queue);
     RenderResources(
         RenderDevice::from(device),
-        RenderQueue::new(queue),
+        queue,
         RenderAdapterInfo::new(adapter_info),
         RenderAdapter::new(adapter),
         RenderInstance::new(instance),

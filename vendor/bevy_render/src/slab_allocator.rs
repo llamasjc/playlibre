@@ -1022,6 +1022,20 @@ where
                 // round up size to a multiple of the slot size to satisfy wgpu
                 // alignment requirements
                 if let Some(size) = BufferSize::new((len as u64).next_multiple_of(slot_size)) {
+                    #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+                    if render_queue.waits() {
+                        let mut bytes = vec![0; size.get() as usize];
+                        fill_data(WriteOnly::from_mut(&mut bytes[..len]));
+                        render_queue.write_buffer(
+                            buffer,
+                            allocated_range.allocation.offset as u64 * slot_size,
+                            &bytes,
+                        );
+                        general_slab
+                            .resident_allocations
+                            .insert(key.clone(), allocated_range);
+                        return;
+                    }
                     // Write the data in.
                     if let Some(mut buffer) = render_queue.write_buffer_with(
                         buffer,
