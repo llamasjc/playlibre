@@ -70,7 +70,9 @@ pub const DEFAULT_PORT: u16 = 7420;
 /// 18: a player's computer moves the vehicle they drive, and loose parts
 ///     that joints hold together.
 /// 19: the parts a player's computer moves go as binary datagrams.
-pub const PROTOCOL: u64 = 19;
+/// 20: moves can go as changes from where two acked ones put them, and a
+///     player's own moves go as binary datagrams.
+pub const PROTOCOL: u64 = 20;
 /// Messages longer than this many bytes are sent compressed.
 const PACK_OVER: usize = 256;
 pub(crate) const COMPRESS_OVER: usize = 4096;
@@ -5362,6 +5364,21 @@ impl PlaySession {
                         })
                         .collect();
                     peer.fast_in.push(json!({ "t": "pm", "n": n, "p": p }));
+                } else if let Some(m) = snap::read_move(&body) {
+                    peer.fast_in.push(json!({
+                        "t": "move",
+                        "part": m.part,
+                        "at": m.at,
+                        "m": m.model,
+                        "seq": m.seq,
+                        "n": m.n,
+                        "w": m.warps,
+                        "pos": m.pos,
+                        "yaw": m.yaw,
+                        "vel": m.vel,
+                        "on": m.on,
+                        "warp": false,
+                    }));
                 } else if let Ok(message) = serde_json::from_slice::<Json>(&body) {
                     peer.fast_in.push(message);
                 }
@@ -7364,7 +7381,25 @@ impl PlaySession {
         }
         let at = joined.on.and_then(|part| crate::ride::spot_on(&tree.borrow(), part, pos));
         joined.on = joined.on.filter(|_| at.is_some());
-        let part = joined.on.and_then(|part| joined.back.get(&part));
+        let part = joined.on.and_then(|part| joined.back.get(&part)).copied();
+        if !warped && fast {
+            let body = snap::write_move(&snap::Move {
+                model,
+                seq: joined.teleports,
+                n: joined.moves,
+                warps: joined.warps,
+                pos: [pos.x, pos.y, pos.z],
+                yaw,
+                vel: [v.x, v.y, v.z],
+                on,
+                part,
+                at: at.map(|p| [p.x, p.y, p.z]),
+            });
+            if body.is_some_and(|body| joined.send_fast_bytes(&body, now)) {
+                joined.fast_move = Some((now, row));
+                return;
+            }
+        }
         let message = json!({
             "t": "move",
             "part": part,
@@ -8011,7 +8046,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (19, 16103249109964775563),
+            (20, 16103249109964775563),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }

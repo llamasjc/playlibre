@@ -86,15 +86,28 @@ fn undiff(d: [i64; 6], base: Values) -> Values {
     })
 }
 
+fn predict(base: Values, at: u64, prior: Values, prior_at: u64, step: u64) -> Values {
+    let span = i128::from(at.saturating_sub(prior_at).max(1));
+    let gap = i128::from(step.saturating_sub(at));
+    std::array::from_fn(|i| {
+        let v = if i < 3 { base[i].wrapping_sub(prior[i]) } else { wrap(base[i].wrapping_sub(prior[i])) };
+        let ahead = (i128::from(v).saturating_mul(gap).saturating_mul(2).saturating_add(span))
+            .div_euclid(2 * span)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        if i < 3 { base[i].wrapping_add(ahead) } else { wrap(base[i].wrapping_add(wrap(ahead))) }
+    })
+}
+
 #[derive(Default, Clone, Copy)]
 struct Last {
     index: u64,
     generation: u64,
     back: u64,
+    prior: u64,
 }
 
 impl Last {
-    fn write(&self, out: &mut Vec<u8>, bits: u64, back: u64, d: [i64; 6]) {
+    fn write(&self, out: &mut Vec<u8>, bits: u64, (back, prior): (u64, u64), d: [i64; 6]) {
         out.clear();
         let (index, generation) = (bits & 0xFFFF_FFFF, bits >> 32);
         write_varint(out, index - self.index);
@@ -107,15 +120,17 @@ impl Last {
         if generation != self.generation {
             flags |= NEW_GENERATION;
         }
-        if back != self.back {
+        let new_back = (back, prior) != (self.back, self.prior);
+        if new_back {
             flags |= NEW_BACK;
         }
         out.push(flags);
         if generation != self.generation {
             write_varint(out, generation);
         }
-        if back != self.back {
+        if new_back {
             write_varint(out, back);
+            write_varint(out, prior);
         }
         for d in d.into_iter().filter(|d| *d != 0) {
             write_varint(out, zigzag(d));
@@ -123,9 +138,17 @@ impl Last {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Acked {
+    seq: u64,
+    step: u64,
+    q: Values,
+    prior: Option<(u64, Values)>,
+}
+
 #[derive(Default)]
 pub(crate) struct Snapshots {
-    acked: HashMap<u64, (u64, u64, Values)>,
+    acked: HashMap<u64, Acked>,
     sent: VecDeque<(u64, Part)>,
     seq: u64,
 }
@@ -161,16 +184,28 @@ impl Snapshots {
     ) -> Written {
         let mut written = Written { bodies: Vec::new(), step, parts: Vec::new() };
         let mut entry = Vec::with_capacity(48);
+        let mut guess = Vec::with_capacity(48);
         let mut last = Last::default();
         let mut seq = self.seq;
         for (bits, q) in moves {
             let q = *q;
-            let base = self.acked.get(bits).filter(|(_, at, _)| *at < step && step - at < REACH);
-            let (back, d) = match base {
-                Some((_, at, base)) => (step - at, diff(q, *base)),
-                None => (0, q),
+            let base = self.acked.get(bits).filter(|a| a.step < step && step - a.step < REACH);
+            let (mut back, mut d) = match base {
+                Some(a) => ((step - a.step, 0), diff(q, a.q)),
+                None => ((0, 0), q),
             };
             last.write(&mut entry, *bits, back, d);
+            if let Some(a) = base
+                && let Some((prior_at, prior)) = a.prior.filter(|(s, _)| *s < a.step && step - s < REACH)
+            {
+                let ahead = diff(q, predict(a.q, a.step, prior, prior_at, step));
+                let by = (step - a.step, a.step - prior_at);
+                last.write(&mut guess, *bits, by, ahead);
+                if guess.len() < entry.len() {
+                    (back, d) = (by, ahead);
+                    std::mem::swap(&mut entry, &mut guess);
+                }
+            }
             let full =
                 written.bodies.last().is_none_or(|b| room.is_some_and(|room| b.len() + entry.len() > room));
             if full {
@@ -188,7 +223,7 @@ impl Snapshots {
                 body.extend_from_slice(&entry);
                 part.1.push((*bits, q));
             }
-            last = Last { index: bits & 0xFFFF_FFFF, generation: bits >> 32, back };
+            last = Last { index: bits & 0xFFFF_FFFF, generation: bits >> 32, back: back.0, prior: back.1 };
         }
         written
     }
@@ -224,15 +259,17 @@ impl Snapshots {
 
     fn take(&mut self, seq: u64, step: u64, entries: Vec<(u64, Values)>) {
         for (bits, q) in entries {
-            if self.acked.get(&bits).is_none_or(|(s, _, _)| *s < seq) {
-                self.acked.insert(bits, (seq, step, q));
+            let was = self.acked.get(&bits).copied();
+            if was.is_none_or(|a| a.seq < seq) {
+                let prior = was.and_then(|a| if a.step < step { Some((a.step, a.q)) } else { a.prior });
+                self.acked.insert(bits, Acked { seq, step, q, prior });
             }
         }
     }
 
     fn forget(&mut self, step: u64) {
         if step.is_multiple_of(REACH) {
-            self.acked.retain(|_, (_, at, _)| step.saturating_sub(*at) < REACH);
+            self.acked.retain(|_, a| step.saturating_sub(a.step) < REACH);
         }
     }
 }
@@ -266,22 +303,32 @@ impl Bases {
             rest = more;
             let generation =
                 if flags & NEW_GENERATION != 0 { read_varint(&mut rest)? } else { last.generation };
-            let back = if flags & NEW_BACK != 0 { read_varint(&mut rest)? } else { last.back };
+            let (back, prior) = if flags & NEW_BACK != 0 {
+                (read_varint(&mut rest)?, read_varint(&mut rest)?)
+            } else {
+                (last.back, last.prior)
+            };
             let mut d = [0i64; 6];
             for (i, d) in d.iter_mut().enumerate() {
                 if flags & (1 << i) != 0 {
                     *d = unzigzag(read_varint(&mut rest)?);
                 }
             }
-            last = Last { index, generation, back };
+            last = Last { index, generation, back, prior };
             let bits = (generation << 32) | index;
             let q = if back == 0 {
                 std::array::from_fn(|i| if i < 3 { d[i] } else { wrap(d[i]) })
             } else {
-                let base = step
-                    .checked_sub(back)
-                    .and_then(|at| self.by.get(&bits)?.iter().find(|(s, _)| *s == at))
-                    .map(|(_, q)| *q);
+                let kept = self.by.get(&bits);
+                let find = |at: u64| kept?.iter().rev().find(|(s, _)| *s == at).map(|(_, q)| *q);
+                let at = step.checked_sub(back);
+                let base = match (at, prior) {
+                    (Some(at), 0) => find(at),
+                    (Some(at), prior) => at
+                        .checked_sub(prior)
+                        .and_then(|prior_at| Some(predict(find(at)?, at, find(prior_at)?, prior_at, step))),
+                    (None, _) => None,
+                };
                 let Some(base) = base else {
                     snapshot.whole = false;
                     continue;
@@ -289,8 +336,10 @@ impl Bases {
                 undiff(d, base)
             };
             let kept = self.by.entry(bits).or_default();
-            if !kept.iter().any(|(s, _)| *s == step) {
-                kept.retain(|(s, _)| s.abs_diff(step) < KEEP);
+            if kept.last().is_none_or(|(s, _)| *s < step) || !kept.iter().any(|(s, _)| *s == step) {
+                if kept.first().is_some_and(|(s, _)| s.abs_diff(step) >= KEEP) {
+                    kept.retain(|(s, _)| s.abs_diff(step) < KEEP);
+                }
                 kept.push((step, q));
             }
             snapshot.moves.push((bits, values(q)));
@@ -415,6 +464,101 @@ pub(crate) fn read_parts(body: &[u8]) -> Option<(u64, Vec<(u64, Row)>)> {
         rows.push((bits, row));
     }
     Some((n, rows))
+}
+
+pub(crate) const MOVE: u8 = 0x05;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Move {
+    pub(crate) model: u64,
+    pub(crate) seq: u64,
+    pub(crate) n: u64,
+    pub(crate) warps: u64,
+    pub(crate) pos: [f32; 3],
+    pub(crate) yaw: f32,
+    pub(crate) vel: [f32; 3],
+    pub(crate) on: u8,
+    pub(crate) part: Option<u64>,
+    pub(crate) at: Option<[f32; 3]>,
+}
+
+fn write_fixed(out: &mut Vec<u8>, v: f32, scale: f32) {
+    write_varint(out, zigzag(((v * scale).round() as i64).clamp(-MOST, MOST)));
+}
+
+fn read_fixed(rest: &mut &[u8], scale: f32) -> Option<f32> {
+    Some((unzigzag(read_varint(rest)?).clamp(-MOST, MOST) as f64 / f64::from(scale)) as f32)
+}
+
+pub(crate) fn write_move(m: &Move) -> Option<Vec<u8>> {
+    let all = m.pos.iter().chain(&m.vel).chain(m.at.iter().flatten()).chain([&m.yaw]);
+    if !all.into_iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(48);
+    out.push(MOVE);
+    out.push(u8::from(m.part.is_some()) | u8::from(m.at.is_some()) << 1);
+    for n in [m.model, m.seq, m.n, m.warps] {
+        write_varint(&mut out, n);
+    }
+    for v in m.pos {
+        write_fixed(&mut out, v, SCALE);
+    }
+    write_varint(&mut out, zigzag(turn(m.yaw)));
+    for v in m.vel {
+        write_fixed(&mut out, v, SPEED_SCALE);
+    }
+    out.push(m.on);
+    if let Some(part) = m.part {
+        write_varint(&mut out, part);
+    }
+    for v in m.at.iter().flatten() {
+        write_fixed(&mut out, *v, SCALE);
+    }
+    Some(out)
+}
+
+pub(crate) fn read_move(body: &[u8]) -> Option<Move> {
+    let mut rest = body.strip_prefix(&[MOVE])?;
+    let (&flags, more) = rest.split_first()?;
+    rest = more;
+    let mut n = [0u64; 4];
+    for n in &mut n {
+        *n = read_varint(&mut rest)?;
+    }
+    let mut pos = [0f32; 3];
+    for v in &mut pos {
+        *v = read_fixed(&mut rest, SCALE)?;
+    }
+    let yaw = wrap(unzigzag(read_varint(&mut rest)?)) as f32 / 100.0;
+    let mut vel = [0f32; 3];
+    for v in &mut vel {
+        *v = read_fixed(&mut rest, SPEED_SCALE)?;
+    }
+    let (&on, more) = rest.split_first()?;
+    rest = more;
+    let part = if flags & 1 != 0 { Some(read_varint(&mut rest)?) } else { None };
+    let at = if flags & 2 != 0 {
+        let mut at = [0f32; 3];
+        for v in &mut at {
+            *v = read_fixed(&mut rest, SCALE)?;
+        }
+        Some(at)
+    } else {
+        None
+    };
+    rest.is_empty().then_some(Move {
+        model: n[0],
+        seq: n[1],
+        n: n[2],
+        warps: n[3],
+        pos,
+        yaw,
+        vel,
+        on,
+        part,
+        at,
+    })
 }
 
 #[cfg(test)]
@@ -580,6 +724,7 @@ mod tests {
             write_varint(&mut huge, 7);
             huge.push(0x3F | NEW_BACK);
             write_varint(&mut huge, back);
+            write_varint(&mut huge, 0);
             for _ in 0..6 {
                 write_varint(&mut huge, u64::MAX - 1);
             }
@@ -659,5 +804,94 @@ mod tests {
         assert!(read_parts(&[MARK, 1]).is_none());
         let rows = [(9u64, [f32::INFINITY; 12])];
         assert!(write_parts(&rows, 400, || 1).is_empty());
+    }
+
+    #[test]
+    fn steady_moves_cost_almost_nothing_once_two_are_acked() {
+        let mut host = Snapshots::default();
+        let mut guest = Bases::default();
+        let mut plain = 0;
+        for step in 1..=12u64 {
+            let t = step as f32 / 60.0;
+            let now = moves(50, t);
+            let written = host.write(step, f64::from(t), &now, None);
+            let bytes: usize = written.bodies.iter().map(Vec::len).sum();
+            let bodies = written.bodies.clone();
+            host.sent(written);
+            for body in &bodies {
+                let snap = guest.read(body).unwrap();
+                assert!(snap.whole);
+                for (a, b) in now.iter().zip(&snap.moves) {
+                    assert_eq!(a.0, b.0);
+                    close(a.1, b.1);
+                }
+                if step % 3 == 0 {
+                    host.ack(snap.seq);
+                }
+            }
+            if step == 4 {
+                plain = bytes;
+            }
+            if step > 6 {
+                assert!(bytes * 3 < plain * 2, "{bytes} {plain}");
+            }
+        }
+    }
+
+    #[test]
+    fn predicted_moves_read_back_over_a_reliable_connection() {
+        let mut host = Snapshots::default();
+        let mut guest = Bases::default();
+        for step in 1..=40u64 {
+            let t = (step as f32 * 0.37).sin() * 3.0 + step as f32 * 0.2;
+            let now = moves(9, t);
+            let written = host.write(step, 0.0, &now, None);
+            let snap = guest.read(&written.bodies[0]).unwrap();
+            host.delivered(written);
+            assert!(snap.whole);
+            for (a, b) in now.iter().zip(&snap.moves) {
+                close(a.1, b.1);
+            }
+        }
+    }
+
+    #[test]
+    fn moves_go_small_and_read_back() {
+        let m = Move {
+            model: (3 << 32) | 77,
+            seq: 2,
+            n: 9001,
+            warps: 1,
+            pos: [12.5, -3.25, 1e5],
+            yaw: -179.5,
+            vel: [16.0, -50.0, 0.0],
+            on: 2,
+            part: Some((1 << 32) | 5),
+            at: Some([0.5, 1.0, -2.0]),
+        };
+        let body = write_move(&m).unwrap();
+        assert!(body.len() < 48, "{}", body.len());
+        let back = read_move(&body).unwrap();
+        assert_eq!(
+            (back.model, back.seq, back.n, back.warps, back.on, back.part),
+            (m.model, 2, 9001, 1, 2, m.part)
+        );
+        for (a, b) in back
+            .pos
+            .iter()
+            .chain(&back.vel)
+            .chain(back.at.iter().flatten())
+            .zip(m.pos.iter().chain(&m.vel).chain(m.at.iter().flatten()))
+        {
+            assert!((a - b).abs() < 0.002, "{a} {b}");
+        }
+        assert!((back.yaw - m.yaw).abs() < 0.006);
+        let still = Move { part: None, at: None, ..m };
+        assert_eq!(read_move(&write_move(&still).unwrap()).unwrap().at, None);
+        for cut in 0..body.len() {
+            assert!(read_move(&body[..cut]).is_none());
+        }
+        assert!(write_move(&Move { yaw: f32::NAN, ..m }).is_none());
+        assert!(read_move(&[MARK, 0]).is_none());
     }
 }
