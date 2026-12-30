@@ -27,10 +27,10 @@ const UNPACKED: f64 = 10.0;
 /// Seconds a voice takes to go quiet or come back.
 const FADE: f32 = 0.005;
 
-const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
+const SMALL: bool = cfg!(any(target_os = "android", target_os = "ios", target_arch = "wasm32"));
 
 /// Voices mixed at once; the quietest others keep time without being heard.
-const MOST: usize = if PHONE { 24 } else { usize::MAX };
+const MOST: usize = if SMALL { 24 } else { usize::MAX };
 
 /// Voices quieter than this keep time without being heard.
 const QUIET: f32 = 0.0005;
@@ -428,6 +428,40 @@ impl Voice {
         self.how = how;
     }
 
+    /// Skips a block nobody hears without reading it; false where it can't.
+    fn leap(&mut self, frames: usize, by: f64) -> bool {
+        let Reader::Samples(samples) = &self.track.reader else { return false };
+        if self.ahead.iter().any(|h| h.over || h.back) {
+            return false;
+        }
+        let total = (samples.len() / self.track.clip.channels.max(1)) as u64;
+        let span = self.span;
+        let ahead = self.between + by * frames as f64;
+        let mut at = self.ahead[1].at + ahead as u64;
+        let mut loops = 0;
+        if self.how.looped {
+            let (start, end) = (span.loop_start, span.loop_end.min(span.end).min(total));
+            if end <= start || self.ahead[3].at + 1 >= end {
+                return false;
+            }
+            if at >= end {
+                let long = end - start;
+                loops = (at - end) / long + 1;
+                at = start + (at - end) % long;
+            }
+        } else if at + 4 >= span.end.min(total) {
+            return false;
+        }
+        self.told.loops.fetch_add(loops as u32, Relaxed);
+        self.track.go_to(at);
+        self.between = ahead.fract();
+        for i in 1..4 {
+            self.ahead[i] = self.pull();
+        }
+        self.ahead[0] = self.ahead[1];
+        true
+    }
+
     fn going(&self) -> bool {
         self.how.playing && !self.leaving && self.how.speed > 0.0
     }
@@ -451,6 +485,13 @@ impl Voice {
         }
         if !self.ended {
             let by = f64::from(self.track.clip.rate) * f64::from(self.how.speed) / f64::from(rate);
+            if self.fade <= 0.0 && !heard && self.leap(out.len(), by) {
+                let [l, r] = self.ahead[1].frame;
+                let loud = ((l * l + r * r) * 0.5).sqrt() * 1414.0;
+                let before = self.told.loudness();
+                self.tell(if loud > before { loud } else { before + (loud - before) * 0.15 }.min(1000.0));
+                return true;
+            }
             let toward = if heard { 1.0 } else { -1.0 } / (FADE * rate);
             let mut power = 0.0;
             let mut sounded = false;
@@ -616,6 +657,7 @@ pub struct Mixer {
     most: usize,
     cheap: bool,
     ranks: Vec<(f32, usize)>,
+    peaks: Vec<(u64, f32)>,
 }
 
 pub fn mixer(rate: u32) -> (Control, Mixer) {
@@ -637,8 +679,9 @@ pub fn mixer(rate: u32) -> (Control, Mixer) {
         out: empty(),
         taken: BLOCK,
         most: MOST,
-        cheap: PHONE,
+        cheap: SMALL,
         ranks: Vec::with_capacity(64),
+        peaks: Vec::new(),
     };
     (Control { orders, done: done_out, rate }, mixer)
 }
@@ -780,14 +823,13 @@ impl Mixer {
         }
         self.choose();
         let rate = self.rate.load(Relaxed) as f32;
-        let peaks: Vec<(u64, f32)> = if self.voices.iter().any(|(_, v)| v.chain.listens())
-            || self.buses.iter().any(|b| b.chain.listens())
+        let mut peaks = std::mem::take(&mut self.peaks);
+        peaks.clear();
+        if self.voices.iter().any(|(_, v)| v.chain.listens()) || self.buses.iter().any(|b| b.chain.listens())
         {
-            let voices = self.voices.iter().map(|(id, v)| (*id, v.peak));
-            voices.chain(self.buses.iter().map(|b| (b.group.id, b.peak))).collect()
-        } else {
-            Vec::new()
-        };
+            peaks.extend(self.voices.iter().map(|(id, v)| (*id, v.peak)));
+            peaks.extend(self.buses.iter().map(|b| (b.group.id, b.peak)));
+        }
         let peak = |id: u64| peaks.iter().filter(|(i, _)| *i == id).map(|(_, p)| *p).fold(0.0, f32::max);
         self.place.fill([0.0; 2]);
         for b in &mut self.buses {
@@ -858,6 +900,7 @@ impl Mixer {
                 None => self.echoing = 0.0,
             }
         }
+        self.peaks = peaks;
         let volume = crate::sounds::volume();
         for frame in &mut self.out {
             *frame = frame.map(|x| soften(x * volume));
@@ -1073,6 +1116,39 @@ mod tests {
         assert!((told.position() * 48_000.0 - 1280.0).abs() < 1.0);
         run(&mut mixer, 1920);
         assert!(told.ended());
+    }
+
+    #[test]
+    fn unheard_voices_keep_time_like_heard_ones() {
+        let at = |frames: f32| frames / RATE as f32;
+        let region = Region { play: None, repeat: Some((at(300.5), at(1700.5))) };
+        for (how, frames) in [
+            (How { looped: true, speed: 1.37, ..how() }, 2000),
+            (How { looped: true, speed: 0.6, region, ..how() }, 2000),
+            (How { speed: 1.1, ..how() }, 5000),
+        ] {
+            let (control, mut unheard) = mixer(RATE);
+            unheard.most = 0;
+            let skipped = start(&control, 1, ramp(frames), how);
+            let (control, mut heard) = mixer(RATE);
+            let read = start(&control, 1, ramp(frames), how);
+            for _ in 0..50 {
+                run(&mut unheard, 128);
+                run(&mut heard, 128);
+                assert!((skipped.position() - read.position()).abs() < 1e-9);
+                assert_eq!(skipped.loops(), read.loops());
+                assert_eq!(skipped.ended(), read.ended());
+            }
+            unheard.most = usize::MAX;
+            let back: Vec<i32> = run(&mut unheard, 1280).into_iter().map(number).collect();
+            let all: Vec<i32> = run(&mut heard, 1280).into_iter().map(number).collect();
+            assert!(
+                (640..1280).all(|i| (back[i] - all[i]).abs() <= 1),
+                "{:?} {:?}",
+                &back[640..650],
+                &all[640..650]
+            );
+        }
     }
 
     #[test]
