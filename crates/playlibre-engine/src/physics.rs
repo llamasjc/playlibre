@@ -1194,6 +1194,13 @@ impl Physics {
         self.welded = welded;
     }
 
+    pub(crate) fn move_welds(
+        &mut self,
+        moved: impl IntoIterator<Item = (InstanceId, (InstanceId, (Vec3, Quat)))>,
+    ) {
+        self.welded.extend(moved);
+    }
+
     pub fn jointed(&self) -> HashSet<InstanceId> {
         self.joints.iter().flat_map(|j| [j.part0, j.part1]).collect()
     }

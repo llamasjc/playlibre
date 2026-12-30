@@ -61,10 +61,20 @@ fn actuator(tree: &InstanceTree, id: InstanceId, name: &str) -> u8 {
 
 /// Every instance in the workspace kept as the API class `name`.
 pub(crate) fn kept_class(tree: &InstanceTree, name: &str) -> Vec<InstanceId> {
-    tree.descendants_of_class(tree.workspace(), ClassKind::Other)
-        .into_iter()
-        .filter(|id| playlibre_instance::surface::is_kept_class(tree, *id, name))
-        .collect()
+    let [found] = kept_classes(tree, [name]);
+    found
+}
+
+/// The same for each of `names`, in one look.
+pub(crate) fn kept_classes<const N: usize>(tree: &InstanceTree, names: [&str; N]) -> [Vec<InstanceId>; N] {
+    let mut found = std::array::from_fn(|_| Vec::new());
+    for id in tree.descendants_of_class(tree.workspace(), ClassKind::Other) {
+        let Some(class) = tree.get_str(id, Property::OtherClass) else { continue };
+        if let Some(at) = names.iter().position(|n| *n == class) {
+            found[at].push(id);
+        }
+    }
+    found
 }
 
 /// Where a constraint is: from its own property, or kept beside it.
@@ -159,10 +169,11 @@ fn cone(tree: &InstanceTree, id: InstanceId) -> Option<f32> {
 /// Every enabled kept joint, as (constraint, kind, Attachment0, Attachment1).
 pub(crate) fn joints(tree: &InstanceTree, dt: f32) -> Vec<(InstanceId, JointKind, InstanceId, InstanceId)> {
     let ws = tree.workspace();
+    let names =
+        ["PlaneConstraint", "UniversalConstraint", "TorsionSpringConstraint", "SlidingBallConstraint"];
     let mut found: Vec<(&str, InstanceId)> = Vec::new();
-    for name in ["PlaneConstraint", "UniversalConstraint", "TorsionSpringConstraint", "SlidingBallConstraint"]
-    {
-        found.extend(kept_class(tree, name).into_iter().map(|id| (name, id)));
+    for (name, ids) in names.into_iter().zip(kept_classes(tree, names)) {
+        found.extend(ids.into_iter().map(|id| (name, id)));
     }
     found.extend(
         tree.descendants_of_class(ws, ClassKind::CylindricalConstraint)

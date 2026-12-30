@@ -286,3 +286,23 @@ fn value_types_compare_by_value() {
     );
     assert_eq!(out, ["true false", "true false", "true true", "number number"]);
 }
+
+#[test]
+fn motor_transforms_read_back_and_are_heard() {
+    let out = printed(
+        r##"
+        local a, b = Instance.new("Part", workspace), Instance.new("Part", workspace)
+        local m = Instance.new("Motor6D", a)
+        m.Part0, m.Part1 = a, b
+        local t = CFrame.new(1, 2, 3) * CFrame.Angles(0.3, 0.6, 0.9)
+        m.Transform = t
+        print(m.Transform:FuzzyEq(t, 1e-4))
+        local heard = 0
+        m:GetPropertyChangedSignal("Transform"):Connect(function() heard += 1 end)
+        m.Transform = CFrame.new()
+        task.wait()
+        print(heard, m.Transform == CFrame.new())
+        "##,
+    );
+    assert_eq!(out, ["true", "1 true"]);
+}

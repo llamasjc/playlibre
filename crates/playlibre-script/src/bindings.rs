@@ -2820,6 +2820,44 @@ fn write_tween_value(lua: &Lua, id: InstanceId, target: TweenTarget, value: Twee
     };
 }
 
+/// [`write_tween_value`] for what no script hears of: false to leave it to that.
+fn write_tween_quick(
+    host: &Host,
+    tree: &mut playlibre_instance::InstanceTree,
+    id: InstanceId,
+    target: TweenTarget,
+    value: TweenValue,
+) -> bool {
+    let Ok(class) = tree.class(id) else { return false };
+    let (property, value) = match (target, value) {
+        (TweenTarget::PartCFrame, TweenValue::CFrame(cf)) => {
+            if class == ClassKind::Camera {
+                return false;
+            }
+            note_move(host, tree, id);
+            let _ = tree.set_pose(id, cf.pos, cf.rot.to_orientation());
+            return true;
+        }
+        (TweenTarget::Property(Property::Anchored), _) => return false,
+        (TweenTarget::Property(p), _) if is_value_object(class) && names::property_name(p) == "Value" => {
+            return false;
+        }
+        (TweenTarget::Property(p), TweenValue::Number(n)) => (p, PropertyValue::Number(n)),
+        (TweenTarget::Property(p), TweenValue::Vec3(v)) => (p, PropertyValue::Vec3(v)),
+        (TweenTarget::Property(p), TweenValue::Color(c)) => (p, PropertyValue::Color3(c)),
+        (TweenTarget::Property(p), TweenValue::Vec2(v)) => (p, PropertyValue::Vec2(v)),
+        (TweenTarget::Property(p), TweenValue::UDim2(u)) => (p, PropertyValue::UDim2(u)),
+        (TweenTarget::Property(p), TweenValue::UDim(u)) => (p, PropertyValue::UDim(u)),
+        (TweenTarget::Property(p), TweenValue::Bool(b)) => (p, PropertyValue::Bool(b)),
+        _ => return false,
+    };
+    if matches!(property, Property::Position | Property::Orientation) {
+        note_move(host, tree, id);
+    }
+    let _ = tree.set(id, property, value);
+    true
+}
+
 /// [`set_heard_now`] for a value object's Value that nothing listens to.
 pub(crate) fn set_value_unheard(
     host: &Host,
@@ -3154,11 +3192,11 @@ impl UserData for LuaTween {
 
 /// Moves every playing tween forward by `dt` and fires the ones that finished.
 fn step_tweens(lua: &Lua, dt: f64) {
-    let mut writes: Vec<(InstanceId, TweenTarget, TweenValue)> = Vec::new();
     let mut finished = Vec::new();
-    {
+    let mut writes = {
         let host = host(lua);
         let mut tweens = host.tweens.borrow_mut();
+        let mut writes: Vec<(InstanceId, TweenTarget, TweenValue)> = Vec::with_capacity(tweens.list.len());
         for t in tweens.list.iter_mut().filter(|t| t.phase == TweenPhase::Playing) {
             t.elapsed += dt;
             let info = t.info;
@@ -3190,8 +3228,23 @@ fn step_tweens(lua: &Lua, dt: f64) {
                 finished.push(t.id);
             }
         }
+        writes
+    };
+    if let Ok(mut tree) = host(lua).tree.try_borrow_mut() {
+        writes.retain(|(id, target, value)| !write_tween_quick(host(lua), &mut tree, *id, *target, *value));
     }
     for (id, target, value) in writes {
+        let plain = match value {
+            TweenValue::Number(n) => Some(PropertyValue::Number(n)),
+            TweenValue::Vec3(v) => Some(PropertyValue::Vec3(v)),
+            TweenValue::Bool(b) => Some(PropertyValue::Bool(b)),
+            _ => None,
+        };
+        if let (TweenTarget::Named(name), Some(plain)) = (target, plain)
+            && crate::fast::write_plain(host(lua), id, name.as_bytes(), plain)
+        {
+            continue;
+        }
         write_tween_value(lua, id, target, value);
     }
     for tween in finished {

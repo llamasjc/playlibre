@@ -7,7 +7,7 @@
 use bevy::math::{Quat, Vec3 as GVec3};
 use playlibre_instance::{InstanceId, InstanceTree, Property, PropertyValue, Vec3};
 
-use crate::kept_joints::kept_class;
+use crate::kept_joints::kept_classes;
 use crate::physics::{Physics, orientation_quat};
 
 /// The air's push on a box at `pos`, turned `rot`, of `size`, moving at
@@ -56,8 +56,7 @@ fn set(tree: &mut InstanceTree, id: InstanceId, name: &str, value: PropertyValue
 
 /// Brings every sensor's readings up to date. Call after the physics step.
 pub fn update(tree: &mut InstanceTree, physics: &Physics) {
-    let buoyancy = kept_class(tree, "BuoyancySensor");
-    let fluid = kept_class(tree, "FluidForceSensor");
+    let [buoyancy, fluid] = kept_classes(tree, ["BuoyancySensor", "FluidForceSensor"]);
     if buoyancy.is_empty() && fluid.is_empty() {
         return;
     }

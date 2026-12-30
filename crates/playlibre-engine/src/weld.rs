@@ -648,7 +648,8 @@ impl Welds {
             },
         };
         let old = if kept { None } else { Some(std::mem::take(&mut self.carried)) };
-        let mut same = kept;
+        let mut regrouped = !kept;
+        let mut moved = Vec::new();
         for &i in &known.changed {
             let parts = &groups[i];
             let root = root_of(tree, parts);
@@ -668,7 +669,14 @@ impl Welds {
                         _ => Carry::new(root, root_pose, now),
                     })
                 });
-                same &= was.map(|c| (c.root, c.offset)) == carry.map(|c| (c.root, c.offset));
+                if was.map(|c| (c.root, c.offset)) != carry.map(|c| (c.root, c.offset)) {
+                    match (was, carry) {
+                        (Some(w), Some(c)) if w.root == c.root => {
+                            moved.push((part, (c.root, (c.offset.pos, c.turn))))
+                        }
+                        _ => regrouped = true,
+                    }
+                }
                 match carry {
                     Some(carry) => self.carried.insert(part, carry),
                     None => self.carried.remove(&part),
@@ -676,7 +684,8 @@ impl Welds {
             }
         }
         self.known = Some(known);
-        if same {
+        if !regrouped {
+            physics.move_welds(moved);
             physics.keep_assemblies();
             return;
         }

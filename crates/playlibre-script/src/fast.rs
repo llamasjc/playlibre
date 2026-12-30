@@ -850,6 +850,9 @@ fn read_known(host: &Host, id: InstanceId, atom: usize) -> Option<Read> {
             return Some(Read::Vector2(viewport_size(host)));
         }
         known::WORLD_POSITION => return world_position(&tree, id, class).map(Read::Vector),
+        known::TRANSFORM if class == ClassKind::Motor6D => {
+            return Some(Read::CFrame(playlibre_instance::skin::bone_transform(&tree, id)));
+        }
         _ => {}
     }
     let property = Members::known(&host.fast.known, class as usize, atom)?;
@@ -1615,6 +1618,7 @@ pub(crate) fn write_quick(
             return given.cframe().is_some_and(|cf| write_joint(host, id, names::joint::C1, cf));
         }
         Some(known::FADE) => return given.number().is_some_and(|fade| write_fade(host, id, fade)),
+        Some(known::TRANSFORM) => return given.cframe().is_some_and(|cf| write_transform(host, id, cf)),
         Some(known::PARENT) => {
             return match given.instance() {
                 None => given.is_nil() && same_parent(host, id, None),
@@ -1667,7 +1671,7 @@ fn same_parent(host: &Host, id: InstanceId, parent: Option<InstanceId>) -> bool 
 
 /// Sets a member only the class database knows to another value of its kind,
 /// unless a script would hear of it.
-fn write_plain(host: &Host, id: InstanceId, key: &[u8], value: PropertyValue) -> bool {
+pub(crate) fn write_plain(host: &Host, id: InstanceId, key: &[u8], value: PropertyValue) -> bool {
     let Ok(mut tree) = host.tree.try_borrow_mut() else { return false };
     let Ok(class) = tree.class(id) else { return false };
     let Some((before, settable)) = host.fast.plain_member(&tree, id, class, key) else { return false };
@@ -1708,6 +1712,22 @@ fn write_joint(host: &Host, id: InstanceId, key: &str, cf: CFrame) -> bool {
     }
     tree.set(id, pos, PropertyValue::Vec3(cf.pos)).is_ok()
         && tree.set(id, turn, PropertyValue::Vec3(cf.rot.to_orientation())).is_ok()
+}
+
+/// Sets a Motor6D's `Transform`, unless a script would hear of it.
+fn write_transform(host: &Host, id: InstanceId, cf: CFrame) -> bool {
+    if crate::parallel::active() || host.fast.is_heard(id, b"Transform") {
+        return false;
+    }
+    let Ok(mut tree) = host.tree.try_borrow_mut() else { return false };
+    if tree.class(id) != Ok(ClassKind::Motor6D) {
+        return false;
+    }
+    if let Some(here) = crate::bindings::turns_here(host, &tree, id) {
+        tree.note_transform(id, here);
+    }
+    playlibre_instance::skin::set_bone_transform(&mut tree, id, cf);
+    true
 }
 
 /// Sets a part's `LocalTransparencyModifier`, unless a script would hear of it.

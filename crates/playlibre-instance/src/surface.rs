@@ -176,8 +176,7 @@ pub fn material_api_name(material: Material) -> &'static str {
 
 /// Whether `id` is kept as the API class `name`.
 pub fn is_kept_class(tree: &InstanceTree, id: InstanceId, name: &str) -> bool {
-    tree.class(id) == Ok(ClassKind::Other)
-        && matches!(tree.get(id, Property::OtherClass), Ok(PropertyValue::String(c)) if c == name)
+    tree.class(id) == Ok(ClassKind::Other) && tree.get_str(id, Property::OtherClass) == Some(name)
 }
 
 /// A picture address kept under `key`, or under its newer `keyContent` name.
