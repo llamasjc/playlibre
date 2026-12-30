@@ -2357,6 +2357,8 @@ impl GraphicsQuality {
     pub const MAX: u8 = 10;
     const VIEW_DISTANCE: [f32; 10] =
         [400.0, 500.0, 650.0, 800.0, 1000.0, 1250.0, 1500.0, 2000.0, 2500.0, 4000.0];
+    const BROWSER_VIEW_DISTANCE: [f32; 10] =
+        [350.0, 400.0, 500.0, 650.0, 800.0, 1000.0, 1250.0, 1600.0, 2500.0, 4000.0];
     const PHONE_VIEW_DISTANCE: [f32; 10] =
         [300.0, 350.0, 450.0, 550.0, 650.0, 800.0, 1000.0, 1250.0, 1500.0, 2000.0];
     const LIGHTS: [usize; 10] = [0, 0, 4, 8, 16, 32, usize::MAX, usize::MAX, usize::MAX, usize::MAX];
@@ -2993,15 +2995,22 @@ impl GraphicsQuality {
 
     /// How far away parts are still drawn, in studs.
     pub fn view_distance(&self) -> f32 {
-        if self.phone { Self::PHONE_VIEW_DISTANCE[self.index()] } else { Self::VIEW_DISTANCE[self.index()] }
+        let table = match (self.phone, self.browser) {
+            (true, _) => &Self::PHONE_VIEW_DISTANCE,
+            (false, true) => &Self::BROWSER_VIEW_DISTANCE,
+            _ => &Self::VIEW_DISTANCE,
+        };
+        table[self.index()]
     }
 
     pub fn far_detail(&self) -> (f32, f32) {
-        match (self.phone, self.look()) {
-            (true, 0..=4) => (150.0, 350.0),
-            (true, _) => (220.0, 500.0),
-            (false, 0..=3) => (300.0, 700.0),
-            (false, 4..=7) => (450.0, 1100.0),
+        match (self.phone, self.browser, self.look()) {
+            (true, _, 0..=4) => (150.0, 350.0),
+            (true, _, _) => (220.0, 500.0),
+            (false, true, 0..=3) => (220.0, 550.0),
+            (false, true, 4..=7) => (330.0, 800.0),
+            (false, _, 0..=3) => (300.0, 700.0),
+            (false, _, 4..=7) => (450.0, 1100.0),
             _ => (700.0, 1800.0),
         }
     }
@@ -7093,6 +7102,9 @@ mod tests {
         assert_eq!(q.particle_budget(), Some(2000));
         assert!(q.small_colours() && !pc.small_colours());
         assert!(q.detail_pixels() > pc.detail_pixels());
+        assert!(q.view_distance() < pc.view_distance());
+        assert!(q.view_distance() > GraphicsQuality::new(false, 5).phone().view_distance());
+        assert!(q.far_detail().1 < pc.far_detail().1);
         let good = GraphicsQuality::new(false, 8).browser();
         assert_eq!(good.particles_each(), 400);
         assert_eq!(good.smallest_caster(), 0.0);

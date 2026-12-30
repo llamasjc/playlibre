@@ -20,6 +20,7 @@ pub struct SkinModel {
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
+    pub rough: Vec<Vec<u32>>,
     pub bones: Vec<(String, CFrame)>,
     pub size: Vec3,
 }
@@ -106,6 +107,24 @@ pub fn parse_skinned(bytes: &[u8]) -> Option<SkinModel> {
             indices.extend(ids);
         }
     }
+    let mut rough: Vec<Vec<u32>> = Vec::new();
+    for pair in lods.windows(2).skip(1) {
+        let (from, to) = (pair[0].0 as usize, pair[1].0 as usize);
+        if from >= to || to > faces.len() {
+            break;
+        }
+        let list: Vec<u32> = faces[from..to]
+            .iter()
+            .map(|f| [f.0[0].0, f.0[1].0, f.0[2].0])
+            .filter(|ids| ids.iter().all(|&i| (i as usize) < vertices.len()))
+            .flatten()
+            .collect();
+        let before = rough.last().map_or(indices.len(), Vec::len);
+        if list.is_empty() || list.len() * 5 > before * 4 {
+            break;
+        }
+        rough.push(list);
+    }
     Some(SkinModel {
         positions: vertices.iter().map(|v| Vec3::from_array(v.pos) - centre).collect(),
         normals: vertices.iter().map(|v| Vec3::from_array(v.norm).normalize_or(Vec3::Y)).collect(),
@@ -113,6 +132,7 @@ pub fn parse_skinned(bytes: &[u8]) -> Option<SkinModel> {
         joints,
         weights,
         indices,
+        rough,
         bones,
         size: hi - lo,
     })
@@ -156,6 +176,17 @@ impl SkinModel {
     }
 
     pub fn to_mesh(&self, scale: Vec3, lift: f32) -> Mesh {
+        self.to_mesh_at(scale, lift, 0)
+    }
+
+    pub fn level(&self, level: usize) -> &[u32] {
+        match level {
+            0 => &self.indices,
+            n => self.rough.get(n - 1).or(self.rough.last()).unwrap_or(&self.indices),
+        }
+    }
+
+    pub fn to_mesh_at(&self, scale: Vec3, lift: f32, level: usize) -> Mesh {
         let positions: Vec<[f32; 3]> = self
             .positions
             .iter()
@@ -176,8 +207,16 @@ impl SkinModel {
                 VertexAttributeValues::Uint16x4(self.joints.clone()),
             )
             .with_inserted_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, self.weights.clone())
-            .with_inserted_indices(Indices::U32(self.indices.clone()))
+            .with_inserted_indices(Indices::U32(self.level(level).to_vec()))
     }
+}
+
+const LEVEL_AT: [f32; 2] = [15.0, 40.0];
+
+pub fn level_for(ratio: f32, levels: usize, now: usize) -> usize {
+    let wanted =
+        LEVEL_AT.iter().enumerate().filter(|(i, at)| ratio > **at * if now > *i { 0.9 } else { 1.1 }).count();
+    wanted.min(levels)
 }
 
 enum File {
@@ -207,6 +246,7 @@ struct View {
     scale: Vec3,
     lift: f32,
     mesh: Handle<Mesh>,
+    level: usize,
     bound: (Option<InstanceId>, u64),
 }
 
@@ -265,6 +305,13 @@ fn bound(tree: &playlibre_instance::InstanceTree, part: InstanceId) -> (Option<I
     (wearer, tree.watch_descendants(wearer.unwrap_or(part)))
 }
 
+type CameraQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static GlobalTransform, &'static Camera, &'static Projection),
+    (With<crate::view::CameraRig>, Without<SkinJoint>),
+>;
+
 type PartQuery<'w, 's> = Query<
     'w,
     's,
@@ -308,7 +355,7 @@ pub(crate) fn draw_skins(
     >,
     mut joints: JointQuery,
     mut drawn: DrawnQuery,
-    cameras: Query<&GlobalTransform, (With<crate::view::CameraRig>, Without<SkinJoint>)>,
+    cameras: CameraQuery,
     quality: Option<Res<crate::view::GraphicsQuality>>,
 ) {
     let _timed = crate::view::TimedSync::dressing();
@@ -399,16 +446,18 @@ pub(crate) fn draw_skins(
                 scale,
                 lift,
                 mesh,
+                level: 0,
                 bound: bound(&tree, part),
             },
         );
     }
 
-    let eye = cameras
-        .iter()
-        .next()
+    let camera = cameras.iter().next();
+    let eye = camera
         .filter(|_| quality.as_ref().is_some_and(|q| q.lean()))
-        .map(|t| crate::thin::Eye::new(iv(t.translation()), iv(*t.forward())));
+        .map(|(t, ..)| crate::thin::Eye::new(iv(t.translation()), iv(*t.forward())));
+    let looking =
+        camera.map(|(t, c, lens)| (t.translation(), crate::view::detail_scale(c, lens, quality.as_deref())));
     let turn = skins.frame % 60;
     let mut hide: Vec<Entity> = Vec::new();
     for (entity, view) in skins.views.iter_mut() {
@@ -427,12 +476,24 @@ pub(crate) fn draw_skins(
                 && let Some(mut m) = meshes.get_mut(&view.mesh)
             {
                 view.lift = lift;
-                *m = view.model.to_mesh(view.scale, lift);
+                *m = view.model.to_mesh_at(view.scale, lift, view.level);
                 view.reaches = view.model.reaches(&view.rest, view.scale, lift);
             }
         }
         let Ok((_, _, appearance, transform, _)) = parts.get(*entity) else { continue };
         let appearance = *appearance;
+        if let Some((at, scale)) = looking
+            && !view.model.rough.is_empty()
+        {
+            let ratio = at.distance(transform.translation) * scale / transform.scale.max_element().max(0.1);
+            let level = level_for(ratio, view.model.rough.len(), view.level);
+            if level != view.level
+                && let Some(mut m) = meshes.get_mut(&view.mesh)
+            {
+                view.level = level;
+                m.insert_indices(Indices::U32(view.model.level(level).to_vec()));
+            }
+        }
         let part_cf = cframe_of(transform);
         let part_at = |id: InstanceId| -> Option<CFrame> {
             let e = entities.0.get(&id)?;
@@ -503,5 +564,41 @@ pub(crate) fn draw_skins(
         if let Ok((_, _, _, _, mut v)) = parts.get_mut(e) {
             v.set_if_neq(Visibility::Hidden);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn far_skins_use_rougher_levels() {
+        assert_eq!(level_for(5.0, 2, 0), 0);
+        assert_eq!(level_for(20.0, 2, 0), 1);
+        assert_eq!(level_for(100.0, 2, 0), 2);
+        assert_eq!(level_for(100.0, 1, 0), 1);
+        assert_eq!(level_for(15.5, 2, 0), 0);
+        assert_eq!(level_for(14.0, 2, 1), 1);
+        assert_eq!(level_for(13.0, 2, 1), 0);
+    }
+
+    #[test]
+    fn rough_levels_come_from_the_file() {
+        let model = SkinModel {
+            positions: vec![Vec3::ZERO; 4],
+            normals: vec![Vec3::Y; 4],
+            uvs: vec![[0.0; 2]; 4],
+            joints: vec![[0; 4]; 4],
+            weights: vec![[1.0, 0.0, 0.0, 0.0]; 4],
+            indices: vec![0, 1, 2, 1, 2, 3],
+            rough: vec![vec![0, 1, 3]],
+            bones: vec![("Root".into(), CFrame::IDENTITY)],
+            size: Vec3::ONE,
+        };
+        assert_eq!(model.level(0).len(), 6);
+        assert_eq!(model.level(1), [0, 1, 3]);
+        assert_eq!(model.level(5).len(), 3);
+        let mesh = model.to_mesh_at(Vec3::ONE, 0.0, 1);
+        assert_eq!(mesh.indices().map(|i| i.len()), Some(3));
     }
 }
