@@ -70,6 +70,7 @@ impl offload::Worker for Pool {
     fn send(&self, kind: u8, job: Vec<u8>) -> bool {
         let Some(page) = self.page().filter(|_| !self.lost.get()) else { return false };
         let bytes = js_sys::Uint8Array::from(&job[..]);
+        drop(job);
         if !post(page, &js_sys::Array::of2(&kind.into(), &bytes), &bytes) {
             return false;
         }

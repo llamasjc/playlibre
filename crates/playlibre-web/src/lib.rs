@@ -21,6 +21,7 @@ mod emoji;
 mod fit;
 mod i18n;
 mod lock;
+mod memory;
 mod play;
 mod report;
 mod socket;
@@ -185,7 +186,7 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
         .insert_non_send(web)
         .add_plugins((EnginePlugin, RenderPlugin, wake::PacePlugin))
         .add_systems(Startup, setup_ui_camera)
-        .add_systems(Update, (check_card, fit::adapt))
+        .add_systems(Update, (check_card, fit::adapt, memory::watch))
         .add_systems(PreUpdate, play::trackpad.after(bevy::input::InputSystems))
         .add_systems(EguiPrimaryContextPass, (play::play_ui, draw_emoji, check_fonts).chain())
         .add_systems(EguiPrimaryContextPass, lock::watch.after(play::play_ui))

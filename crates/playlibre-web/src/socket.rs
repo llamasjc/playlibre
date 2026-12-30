@@ -2,7 +2,6 @@
 //! to the game server (see `playlibre_hub`'s `web_play`).
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -11,6 +10,7 @@ use wasm_bindgen::prelude::*;
 use web_sys::{BinaryType, CloseEvent, MessageEvent, WebSocket};
 
 const MOST_BUFFERED: usize = 16 * 1024;
+const KEEP: usize = 256 * 1024;
 
 #[derive(Default)]
 struct State {
@@ -18,8 +18,9 @@ struct State {
     closed: bool,
     /// The session let go of it.
     dropped: bool,
-    /// Bytes that have come in and not been read yet.
-    incoming: VecDeque<u8>,
+    /// Bytes that have come in, read up to `read`.
+    incoming: Vec<u8>,
+    read: usize,
     /// Bytes written and not given to the browser yet.
     waiting: Vec<u8>,
     /// How many the browser hadn't sent yet when it was last asked.
@@ -38,6 +39,7 @@ fn lock(state: &Shared) -> MutexGuard<'_, State> {
 struct Line {
     socket: WebSocket,
     state: Shared,
+    out: RefCell<js_sys::Uint8Array>,
     // Kept alive for as long as the socket is.
     _handlers: [Closure<dyn FnMut(JsValue)>; 3],
 }
@@ -51,11 +53,20 @@ impl Line {
     fn pump(&self) -> bool {
         let mut state = lock(&self.state);
         if state.open && !state.closed && !state.waiting.is_empty() {
-            let waiting = std::mem::take(&mut state.waiting);
             // A copy: a socket takes no bytes from memory that threads share.
-            let bytes = js_sys::Uint8Array::from(waiting.as_slice());
+            let n = state.waiting.len() as u32;
+            let mut out = self.out.borrow_mut();
+            if out.length() < n {
+                *out = js_sys::Uint8Array::new_with_length(n.next_power_of_two().max(4096));
+            }
+            let bytes = out.subarray(0, n);
+            bytes.copy_from(&state.waiting);
             if self.socket.send_with_array_buffer_view(&bytes).is_err() {
                 state.closed = true;
+            }
+            state.waiting.clear();
+            if state.waiting.capacity() > KEEP {
+                state.waiting.shrink_to(KEEP);
             }
         }
         state.buffered = self.socket.buffered_amount() as usize;
@@ -118,8 +129,14 @@ impl Socket {
             Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
                 let Ok(event) = event.dyn_into::<MessageEvent>() else { return };
                 if let Ok(buffer) = event.data().dyn_into::<js_sys::ArrayBuffer>() {
-                    let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-                    lock(&state).incoming.extend(bytes);
+                    let bytes = js_sys::Uint8Array::new(&buffer);
+                    let n = bytes.length() as usize;
+                    let mut state = lock(&state);
+                    let incoming = &mut state.incoming;
+                    let len = incoming.len();
+                    incoming.resize(len + n, 0);
+                    bytes.copy_to(&mut incoming[len..]);
+                    drop(state);
                     crate::wake::nudge();
                 }
             })
@@ -138,7 +155,12 @@ impl Socket {
         socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
         socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
         // An error is always followed by a close.
-        let line = Line { socket, state: state.clone(), _handlers: [on_open, on_message, on_close] };
+        let line = Line {
+            socket,
+            state: state.clone(),
+            out: RefCell::new(js_sys::Uint8Array::new_with_length(0)),
+            _handlers: [on_open, on_message, on_close],
+        };
         LINES.with_borrow_mut(|lines| lines.push(line));
         Ok(Self { state })
     }
@@ -151,12 +173,23 @@ impl Socket {
 impl Read for Socket {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let mut state = lock(&self.state);
-        if state.incoming.is_empty() {
-            return if state.closed { Ok(0) } else { Err(ErrorKind::WouldBlock.into()) };
+        let State { incoming, read, closed, .. } = &mut *state;
+        let left = &incoming[*read..];
+        if left.is_empty() {
+            return if *closed { Ok(0) } else { Err(ErrorKind::WouldBlock.into()) };
         }
-        let n = buf.len().min(state.incoming.len());
-        for (to, from) in buf.iter_mut().zip(state.incoming.drain(..n)) {
-            *to = from;
+        let n = buf.len().min(left.len());
+        buf[..n].copy_from_slice(&left[..n]);
+        *read += n;
+        if *read == incoming.len() {
+            incoming.clear();
+            *read = 0;
+            if incoming.capacity() > KEEP {
+                incoming.shrink_to(KEEP);
+            }
+        } else if *read >= KEEP && *read * 2 >= incoming.len() {
+            incoming.drain(..*read);
+            *read = 0;
         }
         Ok(n)
     }

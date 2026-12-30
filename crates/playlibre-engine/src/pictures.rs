@@ -220,7 +220,7 @@ struct HubAssets {
     key: Option<[u8; 32]>,
     /// Files from the Hub kept in memory instead, where there is no disk to
     /// keep them on (a web page).
-    memory: std::collections::HashMap<String, std::sync::Arc<[u8]>>,
+    memory: std::collections::HashMap<String, Box<[u8]>>,
 }
 
 /// Whether Hub files are kept in memory rather than on disk.
@@ -331,16 +331,24 @@ fn open(key: &[u8; 32], hash: &str, sealed: &[u8]) -> Option<Vec<u8>> {
 /// Keeps a file that came from the Hub, sealed, in the folder
 /// [`set_hub_assets`] named. `hash` must already have been checked.
 pub fn keep_hub_asset(hash: &str, bytes: &[u8]) {
+    if IN_MEMORY {
+        keep_hub_asset_owned(hash, bytes.to_vec());
+        return;
+    }
     let (dir, key) = {
         let mut assets = HUB_ASSETS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(assets) = assets.as_mut() else { return };
-        if IN_MEMORY {
-            assets.memory.insert(hash.to_owned(), bytes.into());
-            return;
-        }
         (assets.dir.clone(), assets.key)
     };
     keep_sealed(&dir, key.as_ref(), hash, bytes);
+}
+
+pub fn keep_hub_asset_owned(hash: &str, bytes: Vec<u8>) {
+    if !IN_MEMORY {
+        keep_hub_asset(hash, &bytes);
+    } else if let Some(assets) = HUB_ASSETS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        assets.memory.insert(hash.to_owned(), bytes.into_boxed_slice());
+    }
 }
 
 fn keep_sealed(dir: &Path, key: Option<&[u8; 32]>, hash: &str, bytes: &[u8]) {

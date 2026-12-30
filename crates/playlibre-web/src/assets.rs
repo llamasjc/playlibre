@@ -132,7 +132,10 @@ fn fetch_now(hash: String) {
         if let Some(buffer) = get_buffer(&url).await
             && sha256(&buffer).await == hash
         {
-            playlibre_engine::pictures::keep_hub_asset(&hash, &js_sys::Uint8Array::new(&buffer).to_vec());
+            playlibre_engine::pictures::keep_hub_asset_owned(
+                &hash,
+                js_sys::Uint8Array::new(&buffer).to_vec(),
+            );
         }
         FETCHING.set(FETCHING.get() - 1);
         arrived();
