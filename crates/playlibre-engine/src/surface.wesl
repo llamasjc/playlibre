@@ -43,6 +43,8 @@ const OTHER_NORMAL: bool = true;
 @else
 const OTHER_NORMAL: bool = false;
 
+const RELIEF: bool = true;
+
 struct Lit {
     N: vec3<f32>,
     V: vec3<f32>,
@@ -56,8 +58,11 @@ struct Lit {
 
 // The share of light from `L` that a surface sends to the eye.
 fn shine(L: vec3<f32>, strength: f32, on: Lit) -> vec3<f32> {
-    let H = normalize(L + on.V);
     let NdotL = saturate(dot(on.N, L));
+    if NdotL < 1e-4 {
+        return vec3(0.0);
+    }
+    let H = normalize(L + on.V);
     let NdotH = saturate(dot(on.N, H));
     let LdotH = saturate(dot(L, H));
 
@@ -214,7 +219,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         pbr_bindings::material.parallax_depth_scale,
         pbr_bindings::material.max_parallax_layer_count == 0.0,
     );
-    if depth != 0.0 && (material_flags & pbr_types::STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u {
+    if RELIEF && depth != 0.0 && (material_flags & pbr_types::STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u {
         let texel = max(fwidth(uv).x, fwidth(uv).y);
         let lum = dot(base.rgb, vec3(0.2126, 0.7152, 0.0722));
         let h = log2(max(lum, 1e-4));
@@ -259,7 +264,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             bumps,
         );
 }
-        if relief != 0.0 {
+        if RELIEF && relief != 0.0 {
             let a = cross(dp2, N);
             let b = cross(N, dp1);
             let det = dot(dp1, a);
@@ -410,18 +415,21 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             let d = far * (*fog).be.x;
             clear = exp(-d * d);
         }
-        var air = (*fog).base_color.rgb;
-        // The air glows round the sun when the place's Atmosphere has Glare.
-        let glare = (*fog).directional_light_color;
-        if glare.a > 0.0 {
-            for (var i = 0u; i < view_bindings::lights.n_directional_lights; i = i + 1u) {
-                let sun = &view_bindings::lights.directional_lights[i];
-                let towards = max(dot(-to_eye / far, (*sun).direction_to_light), 0.0);
-                air += glare.rgb * (*sun).color.rgb
-                    * (glare.a * view.exposure * pow(towards, (*fog).directional_light_exponent));
+        let thick = (*fog).base_color.a * (1.0 - clear);
+        if thick > 0.0 {
+            var air = (*fog).base_color.rgb;
+            // The air glows round the sun when the place's Atmosphere has Glare.
+            let glare = (*fog).directional_light_color;
+            if glare.a > 0.0 {
+                for (var i = 0u; i < view_bindings::lights.n_directional_lights; i = i + 1u) {
+                    let sun = &view_bindings::lights.directional_lights[i];
+                    let towards = max(dot(-to_eye / far, (*sun).direction_to_light), 0.0);
+                    air += glare.rgb * (*sun).color.rgb
+                        * (glare.a * view.exposure * pow(towards, (*fog).directional_light_exponent));
+                }
             }
+            colour = mix(colour, air, thick);
         }
-        colour = mix(colour, air, (*fog).base_color.a * (1.0 - clear));
     }
 }
 

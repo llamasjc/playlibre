@@ -29,7 +29,7 @@ const PHONE_SURFACE: [(&str, &str); 4] = [
         "return shine(L, strength, on) * colour.rgb;",
         "return on.diffuse * (saturate(dot(on.N, L)) * strength / PI) * colour.rgb;",
     ),
-    ("relief = select(0.0, depth * fade, lum > 1e-3);", "relief = 0.0;"),
+    ("const RELIEF: bool = true;", "const RELIEF: bool = false;"),
 ];
 
 fn surface(phone: bool) -> String {
