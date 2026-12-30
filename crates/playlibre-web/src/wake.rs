@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
 use bevy::prelude::*;
@@ -14,6 +15,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
 const HIDDEN_STEP: f64 = 100.0;
+const HIDDEN_IDLE_STEP: f64 = 1000.0;
 const IDLE_STEP: f64 = 250.0;
 /// Frames the graphics card may be behind by. A browser takes new frames
 /// however far behind the card is, and each one waiting in line makes the
@@ -30,7 +32,7 @@ const EARLY: f64 = 0.15;
 const ASK: i32 = 2;
 /// How much each frame moves the averages.
 const AVERAGE: f64 = 0.15;
-const CAP: f64 = 1000.0 / 60.0;
+static FPS: AtomicU32 = AtomicU32::new(60);
 const PULL: f64 = 0.1;
 const EVEN: f64 = 8.0;
 
@@ -108,8 +110,13 @@ pub fn goal() -> f64 {
     interval(screen())
 }
 
+pub fn cap(fps: u32) {
+    FPS.store(fps.max(1), Relaxed);
+}
+
 fn interval(screen: f64) -> f64 {
-    screen * ((CAP - screen * 0.5) / screen).ceil().max(1.0)
+    let cap = 1000.0 / f64::from(FPS.load(Relaxed));
+    screen * ((cap - screen * 0.5) / screen).ceil().max(1.0)
 }
 
 fn early(since: f64, screen: f64) -> bool {
@@ -345,7 +352,7 @@ pub fn nudge() {
         return;
     }
     let now = now();
-    if now - LAST.get() < HIDDEN_STEP {
+    if now - LAST.get() < if IDLE.get() { HIDDEN_IDLE_STEP } else { HIDDEN_STEP } {
         return;
     }
     LAST.set(now);

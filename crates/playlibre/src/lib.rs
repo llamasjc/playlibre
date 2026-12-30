@@ -864,7 +864,7 @@ fn open(args: Vec<String>) {
     playlibre_engine::aside::set_setup(gui::share_text_context);
     kept_gui::add(&mut app);
     app.add_systems(Upkeep, pace_menus);
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     power::start();
     #[cfg(target_os = "android")]
     vsync::start();

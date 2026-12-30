@@ -1,7 +1,7 @@
 //! Frame pacing on phones: at most 60 fps, and 30 while the phone is in
 //! battery saver or battery game mode, or warm enough to slow itself down.
 
-#![cfg_attr(not(target_os = "android"), allow(dead_code))]
+#![cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 use std::time::Duration;
@@ -84,6 +84,59 @@ pub fn next_start(last: i64, frame: i64, beat: i64, period: i64) -> i64 {
 pub fn frame_nanos(saving: bool, millihertz: u32) -> i64 {
     let screen = 1_000_000_000_000 / i64::from(millihertz.max(1));
     frame_time(saving, millihertz, false).map_or(screen, |t| screen.max(t.as_nanos() as i64))
+}
+
+pub fn ios_status(state: isize) -> i32 {
+    match state {
+        ..=0 => 0,
+        1 => 1,
+        2 => MODERATE,
+        _ => 4,
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub fn start() {
+    let _ = std::thread::Builder::new().name("power".into()).spawn(watch_ios);
+}
+
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+fn watch_ios() {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+    // SAFETY: objc_msgSend called with the signatures of NSProcessInfo's
+    // processInfo, thermalState and isLowPowerModeEnabled.
+    unsafe {
+        let object: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let integer: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let flag: unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool =
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        let class = objc_getClass(c"NSProcessInfo".as_ptr());
+        if class.is_null() {
+            return;
+        }
+        let info = object(class, sel_registerName(c"processInfo".as_ptr()));
+        if info.is_null() {
+            return;
+        }
+        let thermal = sel_registerName(c"thermalState".as_ptr());
+        let low_power = sel_registerName(c"isLowPowerModeEnabled".as_ptr());
+        loop {
+            STATUS.store(ios_status(integer(info, thermal)), Ordering::Relaxed);
+            SAVER.store(flag(info, low_power), Ordering::Relaxed);
+            update();
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -281,6 +334,15 @@ mod tests {
         assert!(!hot(2, 0));
         assert!(hot(3, 0));
         assert!(hot(0, MODERATE));
+    }
+
+    #[test]
+    fn ios_thermal_states() {
+        assert_eq!(next_heat(0, ios_status(0), f32::NAN), 0);
+        assert_eq!(next_heat(0, ios_status(1), f32::NAN), 1);
+        assert!(!hot(next_heat(0, ios_status(1), f32::NAN), ios_status(1)));
+        assert!(hot(next_heat(0, ios_status(2), f32::NAN), ios_status(2)));
+        assert_eq!(next_heat(0, ios_status(3), f32::NAN), 3);
     }
 
     #[test]

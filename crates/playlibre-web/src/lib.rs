@@ -23,6 +23,7 @@ mod i18n;
 mod lock;
 mod memory;
 mod play;
+mod power;
 mod report;
 mod socket;
 #[cfg(target_feature = "atomics")]
@@ -171,6 +172,7 @@ pub fn play(hub: String, name: String, title: String, chat: String, look: String
     app.insert_resource(RenderErrorHandler(render_failed));
     app.insert_resource(RenderAssetBytesPerFrame::new(UPLOAD_PER_FRAME));
     wake::setup(&mut app);
+    power::setup(&mut app);
     kept_gui::add(&mut app);
     load_volume();
     app.add_plugins(EguiPlugin::default())
