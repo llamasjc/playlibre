@@ -600,7 +600,12 @@ impl BeamShape {
     /// The points it's drawn through, from Attachment0 to Attachment1: one
     /// straight piece unless it bends.
     pub fn points(&self) -> Vec<(f32, Vec3)> {
-        let pieces = if self.curved() || self.shaded() { self.segments.clamp(1, 1000) } else { 1 };
+        self.points_within(1000)
+    }
+
+    pub fn points_within(&self, most: u32) -> Vec<(f32, Vec3)> {
+        let pieces =
+            if self.curved() || self.shaded() { self.segments.clamp(1, 1000).min(most.max(1)) } else { 1 };
         (0..=pieces)
             .map(|i| {
                 let t = i as f32 / pieces as f32;
@@ -703,7 +708,11 @@ pub fn beams(tree: &InstanceTree) -> Vec<BeamShape> {
 /// picture's place along it (0 at Attachment0, the number of repeats at
 /// Attachment1).
 pub fn beam_strip(beam: &BeamShape, eye: Vec3) -> Vec<(Vec3, Vec3, f32)> {
-    let points = beam.points();
+    beam_strip_within(beam, eye, 1000).into_iter().map(|(l, r, along, _)| (l, r, along)).collect()
+}
+
+pub fn beam_strip_within(beam: &BeamShape, eye: Vec3, most: u32) -> Vec<(Vec3, Vec3, f32, f32)> {
+    let points = beam.points_within(most);
     let mut total = 0.0f32;
     let mut last = beam.from;
     let mut strip = Vec::with_capacity(points.len());
@@ -715,7 +724,7 @@ pub fn beam_strip(beam: &BeamShape, eye: Vec3) -> Vec<(Vec3, Vec3, f32)> {
         let side = along.cross(to_eye).normalize_or(along.any_orthonormal_vector());
         let half = (beam.width0 + (beam.width1 - beam.width0) * t) / 2.0;
         let at = at + to_eye * beam.z_offset;
-        strip.push((at + side * half, at - side * half, total));
+        strip.push((at + side * half, at - side * half, total, t));
     }
     let total = total.max(1e-4);
     let repeats = beam.repeats(total);
@@ -734,6 +743,22 @@ const STRIP_PAINT: Paint = Paint {
     additive: false,
     shadowed: true,
 };
+
+pub fn lean_pieces(away: f32) -> u32 {
+    (320.0 / away.max(1.0)).ceil().clamp(2.0, 16.0) as u32
+}
+
+fn beam_bounds(beam: &BeamShape) -> (Vec3, f32) {
+    let ends = [beam.from, beam.bend0, beam.bend1, beam.to];
+    let middle = ends.iter().sum::<Vec3>() / 4.0;
+    let reach = ends.iter().map(|p| p.distance(middle)).fold(0.0, f32::max);
+    (middle, reach + beam.width0.max(beam.width1) / 2.0 + beam.z_offset.abs())
+}
+
+pub fn out_of_sight(middle: Vec3, reach: f32, eye: Vec3, ahead: Vec3, far: f32) -> bool {
+    let to = middle - eye;
+    to.length() - reach > far || to.dot(ahead) < -reach
+}
 
 /// What a strip's colours are scaled by: its brightness, white.
 fn strip_scale(brightness: f32) -> Colours<1> {
@@ -755,10 +780,14 @@ fn sync_beams(
     mut images: ResMut<Assets<Image>>,
     mut pictures: Local<crate::effects::EffectPictures>,
     rigs: Query<&Transform, (With<CameraRig>, Without<Sprite>)>,
+    quality: Option<Res<crate::view::GraphicsQuality>>,
     mut drawn: Local<HashMap<InstanceId, (u32, Batch)>>,
     mut frame: Local<u32>,
 ) {
-    let eye = rigs.iter().next().map_or(Vec3::ZERO, |t| t.translation);
+    let rig = rigs.iter().next();
+    let eye = rig.map_or(Vec3::ZERO, |t| t.translation);
+    let ahead = rig.map_or(Vec3::NEG_Z, |t| t.rotation * Vec3::NEG_Z);
+    let lean = quality.as_ref().filter(|q| q.lean()).map(|q| q.particle_reach()).filter(|_| rig.is_some());
     let seconds = time.elapsed_secs_f64();
     pictures.refresh(Some(&mut images));
     *frame = frame.wrapping_add(1);
@@ -767,6 +796,16 @@ fn sync_beams(
         if beam.from.distance_squared(beam.to) < 1e-6 && !beam.curved() {
             continue;
         }
+        let most = match lean {
+            Some(far) => {
+                let (middle, reach) = beam_bounds(&beam);
+                if out_of_sight(middle, reach, eye, ahead, far) {
+                    continue;
+                }
+                lean_pieces((eye.distance(middle) - reach).max(0.0))
+            }
+            None => 1000,
+        };
         let picture = match beam.texture.as_deref().map(|t| pictures.get(t)) {
             Some(crate::pictures::Got::Loading) => continue,
             Some(crate::pictures::Got::Ready(p)) => Some(p),
@@ -777,9 +816,8 @@ fn sync_beams(
         let paint = Paint { picture, additive: beam.glow >= 0.5, ..STRIP_PAINT };
         let (seen, batch) = drawn.entry(beam.id).or_default();
         *seen = *frame;
-        let points = beam.points();
         painter.draw(batch, Shape::Strip, &paint, &strip_scale(beam.brightness), |pieces| {
-            for ((left, right, along), (t, _)) in beam_strip(&beam, eye).into_iter().zip(points) {
+            for (left, right, along, t) in beam_strip_within(&beam, eye, most) {
                 pieces.point(left, right, along - shift, pack_point(beam.colour_at(t)));
             }
         });
@@ -1255,6 +1293,7 @@ pub struct TrailHistory {
 }
 
 const TRAIL_STEP: f32 = 1.0 / 90.0;
+pub const LEAN_TRAIL_STEP: f32 = 1.0 / 30.0;
 
 impl TrailHistory {
     /// Notes where the attachments are at `time`, and forgets what is older
@@ -1267,12 +1306,26 @@ impl TrailHistory {
     /// moved `min` studs, and keeping at most `max` studs of trail (0 for
     /// no limit).
     pub fn record_within(&mut self, time: f32, a: Vec3, b: Vec3, lifetime: f32, min: f32, max: f32) {
+        self.record_every(time, a, b, lifetime, min, max, TRAIL_STEP);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_every(
+        &mut self,
+        time: f32,
+        a: Vec3,
+        b: Vec3,
+        lifetime: f32,
+        min: f32,
+        max: f32,
+        step: f32,
+    ) {
         let middle = (a + b) / 2.0;
         let gone = |(_, pa, pb, _): &(f32, Vec3, Vec3, f32)| ((*pa + *pb) / 2.0).distance(middle);
         let moved = self.points.back().is_none_or(|p| gone(p) > min.max(1e-3));
         if moved {
             let n = self.points.len();
-            if n >= 2 && time - self.points[n - 2].0 < TRAIL_STEP {
+            if n >= 2 && time - self.points[n - 2].0 < step {
                 self.points.pop_back();
             }
             let run = self.points.back().map_or(0.0, |p| p.3 + gone(p));
@@ -1315,6 +1368,14 @@ impl TrailHistory {
 
     pub fn clear(&mut self) {
         self.points.clear();
+    }
+
+    pub fn bounds(&self) -> Option<(Vec3, f32)> {
+        let (low, high) = self.points.iter().fold(None, |acc: Option<(Vec3, Vec3)>, (_, a, b, _)| {
+            let (lo, hi) = acc.unwrap_or((*a, *a));
+            Some((lo.min(*a).min(*b), hi.max(*a).max(*b)))
+        })?;
+        Some(((low + high) / 2.0, low.distance(high) / 2.0))
     }
 }
 
@@ -1404,13 +1465,18 @@ fn sync_trails(
     mut images: ResMut<Assets<Image>>,
     mut pictures: Local<crate::effects::EffectPictures>,
     rigs: Query<&Transform, (With<CameraRig>, Without<Sprite>)>,
+    quality: Option<Res<crate::view::GraphicsQuality>>,
     mut histories: Local<HashMap<InstanceId, TrailHistory>>,
     mut drawn: Local<HashMap<InstanceId, (u32, Batch)>>,
     mut frame: Local<u32>,
     mut corners: Local<Vec<(Vec3, Vec3, f32, f32)>>,
 ) {
     let now = time.elapsed_secs();
-    let eye = rigs.iter().next().map_or(Vec3::ZERO, |t| t.translation);
+    let rig = rigs.iter().next();
+    let eye = rig.map_or(Vec3::ZERO, |t| t.translation);
+    let ahead = rig.map_or(Vec3::NEG_Z, |t| t.rotation * Vec3::NEG_Z);
+    let lean = quality.as_ref().filter(|q| q.lean()).map(|q| q.particle_reach()).filter(|_| rig.is_some());
+    let step = if lean.is_some() { LEAN_TRAIL_STEP } else { TRAIL_STEP };
     pictures.refresh(Some(&mut images));
     *frame = frame.wrapping_add(1);
     let tree = engine.tree.borrow();
@@ -1429,7 +1495,13 @@ fn sync_trails(
             continue;
         }
         let look = trail_look(&tree, id);
-        history.record_within(now, a, b, look.lifetime, look.min_length, look.max_length);
+        history.record_every(now, a, b, look.lifetime, look.min_length, look.max_length, step);
+        if let Some(far) = lean
+            && let Some((middle, reach)) = history.bounds()
+            && out_of_sight(middle, reach, eye, ahead, far)
+        {
+            continue;
+        }
         let picture = match look.texture.as_deref().map(|t| pictures.get(t)) {
             Some(crate::pictures::Got::Ready(p)) => Some(p),
             _ => None,

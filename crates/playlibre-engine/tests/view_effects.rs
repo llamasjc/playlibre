@@ -307,6 +307,7 @@ fn beams_bend_taper_and_repeat_their_pictures() {
     // An arch: the middle is 3 studs up (3/4 of the control points' height).
     assert!(beam.at(0.5).abs_diff_eq(V::new(5.0, 3.0, 0.0), 1e-4), "{}", beam.at(0.5));
     assert_eq!(beam.points().len(), 9);
+    assert_eq!(beam.points_within(4).len(), 5);
     assert_eq!((beam.width0, beam.width1, beam.texture_mode), (1.0, 3.0, BeamTextureMode::Wrap));
     assert_eq!(beam.texture.as_deref(), Some("rbxasset://textures/arrow.png"));
     assert_eq!(beam.repeats(12.0), 6.0, "one picture every 2 studs");
@@ -324,6 +325,33 @@ fn beams_bend_taper_and_repeat_their_pictures() {
     rt.run("flat", "workspace.Beam.CurveSize0 = 0 workspace.Beam.CurveSize1 = 0").unwrap();
     let tree = rt.tree().borrow();
     assert_eq!(beams(&tree)[0].points().len(), 2);
+}
+
+#[test]
+fn phones_draw_far_and_hidden_beams_and_trails_cheaper() {
+    use bevy::math::Vec3 as V;
+    use playlibre_engine::view_effects::{TrailHistory, lean_pieces, out_of_sight};
+    assert_eq!(lean_pieces(5.0), 16);
+    assert_eq!(lean_pieces(40.0), 8);
+    assert_eq!(lean_pieces(1000.0), 2);
+    let ahead = V::NEG_Z;
+    assert!(!out_of_sight(V::new(0.0, 0.0, -50.0), 2.0, V::ZERO, ahead, 300.0));
+    assert!(out_of_sight(V::new(0.0, 0.0, -400.0), 2.0, V::ZERO, ahead, 300.0));
+    assert!(out_of_sight(V::new(0.0, 0.0, 20.0), 2.0, V::ZERO, ahead, 300.0));
+    assert!(!out_of_sight(V::new(0.0, 0.0, 1.0), 2.0, V::ZERO, ahead, 300.0));
+
+    let (mut fine, mut coarse) = (TrailHistory::default(), TrailHistory::default());
+    for i in 0..120 {
+        let at = V::new(i as f32 * 0.2, 0.0, 0.0);
+        fine.record_within(i as f32 / 120.0, at, at + V::Y, 5.0, 0.05, 0.0);
+        coarse.record_every(i as f32 / 120.0, at, at + V::Y, 5.0, 0.05, 0.0, 1.0 / 30.0);
+    }
+    assert!(coarse.strip(1.0, 5.0).len() * 2 < fine.strip(1.0, 5.0).len());
+    let (middle, reach) = coarse.bounds().unwrap();
+    assert!(
+        middle.abs_diff_eq(V::new(11.9, 0.5, 0.0), 1e-3) && (reach - 11.91).abs() < 0.01,
+        "{middle} {reach}"
+    );
 }
 
 #[test]
