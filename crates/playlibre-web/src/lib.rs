@@ -74,7 +74,9 @@ use bevy::render::render_asset::RenderAssetBytesPerFrame;
 use bevy::render::render_resource::BlendState;
 use bevy::render::renderer::RenderAdapterInfo;
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
-use playlibre_engine::view::{EnginePlugin, EngineState, GraphicsQuality, RenderPlugin, Upkeep, slow_card};
+use playlibre_engine::view::{
+    EnginePlugin, EngineState, GraphicsQuality, RenderPlugin, Upkeep, low_end_card, slow_card,
+};
 use playlibre_instance::InstanceTree;
 use wasm_bindgen::prelude::*;
 
@@ -257,6 +259,9 @@ fn check_card(
         quality.software();
     } else if slow && !quality.is_phone() {
         quality.weak_card();
+        if low_end_card(&card.name) {
+            quality.low_end();
+        }
     }
 }
 

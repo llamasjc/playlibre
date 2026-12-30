@@ -409,6 +409,9 @@ pub fn editor_ui(
             && let Some(q) = quality.as_mut()
         {
             q.weak_card();
+            if playlibre_engine::view::low_end_card(&info.name) {
+                q.low_end();
+            }
             // Handed over now: Home returns before the end.
             asks.quality = quality.clone();
         }

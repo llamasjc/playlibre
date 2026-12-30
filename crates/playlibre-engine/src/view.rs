@@ -2477,9 +2477,9 @@ impl GraphicsQuality {
     pub fn low_end(&mut self) {
         self.low_end = true;
         if self.auto {
-            self.level = 1;
+            self.level = if self.phone { 1 } else { Self::WEAK_LOOK };
             self.ceiling = self.ceiling.min(Self::LOW_END_TOP);
-            self.look = self.look.map(|_| 1);
+            self.look = self.look.map(|_| self.level);
         }
     }
 
@@ -2504,6 +2504,8 @@ impl GraphicsQuality {
         } else if self.phone {
             let top = if self.low_end { Self::LOW_END_TOP } else { Self::PHONE_TOP };
             top.min(Self::HEAT_TOP[usize::from(self.heat)])
+        } else if self.low_end {
+            Self::LOW_END_TOP
         } else {
             Self::MAX
         }
@@ -2533,7 +2535,7 @@ impl GraphicsQuality {
             self.level = 1;
             self.ceiling = 1;
         }
-        if phone && auto {
+        if (phone || low_end) && auto {
             self.ceiling = self.top().max(self.level);
         }
         self.target = target;
@@ -2745,6 +2747,9 @@ impl GraphicsQuality {
         if WEBGL || WEB && self.look() < 8 {
             return (1, if self.look() >= 6 { 4096 } else { 2048 });
         }
+        if self.weak && self.look() < 8 {
+            return (1, 2048);
+        }
         match self.look() {
             0..=4 => (1, 1024),
             5..=7 => (2, 2048),
@@ -2759,7 +2764,11 @@ impl GraphicsQuality {
     }
 
     pub fn lean(&self) -> bool {
-        self.phone || self.browser
+        self.phone || self.spare()
+    }
+
+    fn spare(&self) -> bool {
+        self.browser || self.weak
     }
 
     /// How shadow edges are softened. A phone or tablet takes one blended
@@ -2771,7 +2780,7 @@ impl GraphicsQuality {
         use bevy::light::ShadowFilteringMethod as Filter;
         match (self.phone, self.look()) {
             (true, 0..=7) => Filter::Hardware2x2,
-            (false, 0..=6) if WEB => Filter::Hardware2x2,
+            (false, 0..=6) if WEB || self.weak => Filter::Hardware2x2,
             (false, 0..=6) => Filter::Temporal,
             _ => Filter::Gaussian,
         }
@@ -2787,7 +2796,7 @@ impl GraphicsQuality {
     /// parts near the player, where shadows show most.
     pub fn shadow_distance(&self) -> f32 {
         let far = self.view_distance().min(800.0);
-        if (WEBGL || WEB && self.look() < 8) && !self.phone {
+        if (WEBGL || (WEB || self.weak) && self.look() < 8) && !self.phone {
             return far.min(if self.look() >= 6 { 300.0 } else { 200.0 });
         }
         match (self.phone, self.look()) {
@@ -2802,7 +2811,7 @@ impl GraphicsQuality {
 
     /// Casters smaller than this many texels of a shadow map are left out of it.
     pub fn smallest_caster(&self) -> f32 {
-        match (self.phone, self.browser, self.look()) {
+        match (self.phone, self.spare(), self.look()) {
             (true, _, 0..=7) => 2.0,
             (false, true, 0..=7) => 1.0,
             _ => 0.0,
@@ -2834,7 +2843,7 @@ impl GraphicsQuality {
     /// the usual distance: a phone or tablet at the lower levels leaves
     /// them out sooner, where they are only a few pixels anyway.
     pub fn small_part_reach(&self) -> f32 {
-        match (self.phone, self.browser, self.look()) {
+        match (self.phone, self.spare(), self.look()) {
             (true, _, 0..=3) => 0.5,
             (true, _, 4..=6) => 0.7,
             (false, true, 0..=3) => 0.7,
@@ -2846,7 +2855,7 @@ impl GraphicsQuality {
     /// How many pixels a rough copy may be out (see [`detail_scale`]): more
     /// on a phone or tablet below level 8.
     pub fn detail_pixels(&self) -> f32 {
-        match (self.phone, self.browser, self.look()) {
+        match (self.phone, self.spare(), self.look()) {
             (true, _, 0..=7) => 1.6,
             (false, true, 0..=7) => 1.3,
             _ => 1.0,
@@ -2931,6 +2940,8 @@ impl GraphicsQuality {
             most.min(WEB_LIGHTS)
         } else if self.phone && self.look() < 8 {
             most.min(Self::PHONE_LIGHTS)
+        } else if self.weak && self.look() < 8 {
+            most.min(Self::PHONE_LIGHTS * 2)
         } else {
             most
         }
@@ -2944,12 +2955,12 @@ impl GraphicsQuality {
     /// Most particles in the air at once across all emitters, on a phone or tablet.
     pub fn particle_budget(&self) -> Option<usize> {
         let most = Self::PHONE_PARTICLES[self.index()];
-        if self.phone { Some(most) } else { self.browser.then_some(most * 2) }
+        if self.phone { Some(most) } else { self.spare().then_some(most * 2) }
     }
 
     /// Most particles one emitter keeps in the air at once.
     pub fn particles_each(&self) -> usize {
-        match (self.phone, self.browser, self.look()) {
+        match (self.phone, self.spare(), self.look()) {
             (true, _, 0..=7) => 200,
             (false, true, 0..=7) => 300,
             _ => 400,
@@ -2963,7 +2974,7 @@ impl GraphicsQuality {
 
     /// How far past its range a light is still drawn, in studs.
     pub fn light_reach(&self) -> f32 {
-        let most = match (self.phone, self.browser, self.look()) {
+        let most = match (self.phone, self.spare(), self.look()) {
             (true, _, 0..=7) => 160.0,
             (true, _, _) => 400.0,
             (false, true, 0..=7) => 300.0,
@@ -3046,13 +3057,36 @@ impl GraphicsQuality {
 /// or graphics built into the processor (`integrated`). Apple's count as
 /// built in, but are fast.
 pub fn slow_card(name: &str, integrated: bool) -> bool {
-    if integrated {
+    if integrated || built_in(name) {
         return !name.contains("Apple");
     }
     name.split_whitespace().any(|word| {
         word == "GT"
             || word.strip_prefix("MX").is_some_and(|n| n.len() == 3 && n.bytes().all(|b| b.is_ascii_digit()))
     })
+}
+
+fn built_in(name: &str) -> bool {
+    let intel = name.contains("Intel") && !name.contains("Arc");
+    intel && ["HD Graphics", "UHD Graphics", "Iris", "Xe Graphics"].iter().any(|n| name.contains(n))
+        || ["Radeon(TM) Graphics", "Radeon Graphics", "Radeon Vega", "Mali", "PowerVR", "Adreno"]
+            .iter()
+            .any(|n| name.contains(n))
+}
+
+/// Built-in graphics too slow for shadows even when frames have room:
+/// Intel HD Graphics before UHD and Iris, the UHD 600 and 605 of small
+/// laptops, and phone chips in Chromebooks.
+pub fn low_end_card(name: &str) -> bool {
+    let intel = name.contains("Intel") && !name.contains("Arc");
+    let number = name
+        .split("UHD Graphics")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|n| n.parse::<u32>().ok());
+    intel && (name.contains("HD Graphics") && !name.contains("UHD") || matches!(number, Some(600 | 605)))
+        || name.contains("Mali")
+        || name.contains("PowerVR")
 }
 
 pub fn low_end_phone(name: &str, memory: u64) -> bool {
@@ -7435,6 +7469,34 @@ mod tests {
     }
 
     #[test]
+    fn slow_cards_draw_like_browsers_below_level_8() {
+        let mut q = GraphicsQuality::new(false, 5);
+        q.weak_card();
+        assert!(q.lean());
+        assert_eq!(q.light_reach(), 300.0);
+        assert_eq!(q.lights(), 16);
+        assert_eq!(q.shadow_detail(), (1, 2048));
+        assert_eq!(q.shadow_distance(), 200.0);
+        let mut good = GraphicsQuality::new(false, 8);
+        good.weak_card();
+        assert_eq!(good.particles_each(), 400);
+    }
+
+    #[test]
+    fn low_end_cards_start_with_smooth_edges_and_stay_low() {
+        let mut q = GraphicsQuality::default();
+        q.weak_card();
+        q.low_end();
+        assert_eq!(q.level, GraphicsQuality::WEAK_LOOK);
+        assert!(q.smoothing());
+        q.set(true, 6);
+        for _ in 0..20_000 {
+            q.frame(1.0 / 200.0);
+        }
+        assert!(q.level <= GraphicsQuality::LOW_END_TOP);
+    }
+
+    #[test]
     fn phones_leave_out_lamps_behind() {
         let ahead = Some(Vec3::NEG_Z);
         assert!(lamp_near(Vec3::new(0.0, 0.0, -50.0), 10.0, 160.0, ahead));
@@ -7453,6 +7515,13 @@ mod tests {
         assert!(!slow_card("NVIDIA GeForce GTX 1650", false));
         assert!(!slow_card("Apple M2", true));
         assert!(!slow_card("ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)", true));
+        assert!(slow_card("Mesa Intel(R) UHD Graphics 620 (KBL GT2)", false));
+        assert!(slow_card("ANGLE (AMD, AMD Radeon(TM) Graphics Direct3D11 vs_5_0 ps_5_0)", false));
+        assert!(!slow_card("Intel(R) Arc(TM) A770 Graphics", false));
+        assert!(low_end_card("Intel(R) HD Graphics 520"));
+        assert!(low_end_card("Intel(R) UHD Graphics 600"));
+        assert!(!low_end_card("Intel(R) UHD Graphics 620"));
+        assert!(!low_end_card("Intel(R) Iris(R) Xe Graphics"));
         let mut q = GraphicsQuality::default();
         q.set_target(COMPUTER_FPS);
         q.look = Some(6);

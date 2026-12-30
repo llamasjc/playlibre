@@ -1,13 +1,14 @@
 //! Bevy's own shaders swapped for ones that do the same with less work for each pixel.
 
 use bevy::prelude::*;
-use bevy::render::renderer::RenderDevice;
+use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
 use bevy::render::settings::WgpuFeatures;
 use bevy::shader::{Shader, Source};
 
 const SURFACE: &str = include_str!("surface.wesl");
 const SURFACE_PATH: &str = "bevy_pbr/render/pbr.wesl";
 const SURFACE_MARK: &str = "let out = deferred_output(in, pbr_input);";
+const SURFACE_ONLY: &str = "const RELIEF: bool = ";
 
 const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 const LEAN: bool = PHONE || cfg!(target_arch = "wasm32");
@@ -107,12 +108,30 @@ fn halved(text: &str) -> Option<String> {
     text.contains(FULL).then(|| text.replacen(FULL, HALF, 1))
 }
 
+fn slow(card: Option<&RenderAdapterInfo>) -> bool {
+    !LEAN
+        && card.is_some_and(|c| {
+            crate::view::slow_card(&c.name, format!("{:?}", c.device_type) == "IntegratedGpu")
+        })
+}
+
 fn swap(
     mut added: MessageReader<AssetEvent<Shader>>,
     mut shaders: ResMut<Assets<Shader>>,
     device: Option<Res<RenderDevice>>,
+    card: Option<Res<RenderAdapterInfo>>,
     mut ready: Local<bool>,
+    mut surface_id: Local<Option<AssetId<Shader>>>,
+    mut slowed: Local<bool>,
 ) {
+    if !*slowed
+        && slow(card.as_deref())
+        && let Some(id) = *surface_id
+        && let Some(path) = shaders.get(id).map(|s| s.path.clone())
+    {
+        *slowed = true;
+        let _ = shaders.insert(id, Shader::from_wesl(surface(true), path));
+    }
     let half = half(device.as_deref());
     let ids: Vec<AssetId<Shader>> = if half && !*ready {
         *ready = true;
@@ -130,12 +149,16 @@ fn swap(
     for id in ids {
         let Some(shader) = shaders.get(id) else { continue };
         let (Source::Wesl(text) | Source::Wgsl(text)) = &shader.source else { continue };
+        if text.contains(SURFACE_ONLY) {
+            *surface_id = Some(id);
+        }
         let new = if half && let Some(changed) = halved(text) {
             let mut new = shader.clone();
             new.source = Source::Wesl(changed.into());
             new
         } else if text.contains(SURFACE_MARK) {
-            Shader::from_wesl(surface(LEAN), shader.path.clone())
+            *surface_id = Some(id);
+            Shader::from_wesl(surface(LEAN || *slowed), shader.path.clone())
         } else if let Some(patch) = PATCHES.iter().find(|p| text.contains(p.mark)) {
             let changed = patched(text, patch);
             if changed == **text {
