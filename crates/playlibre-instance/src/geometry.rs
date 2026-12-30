@@ -173,6 +173,19 @@ impl Region {
         Some(Region::Box { center, rot, half: size / 2.0 })
     }
 
+    /// Whether `point` is in it.
+    pub fn holds(self, point: Vec3) -> bool {
+        match self {
+            Region::Box { center, rot, half } => {
+                let local = rot.transpose().apply(point - center);
+                local.x.abs() <= half.x.abs()
+                    && local.y.abs() <= half.y.abs()
+                    && local.z.abs() <= half.z.abs()
+            }
+            Region::Ball { center, radius } => (point - center).length() <= radius,
+        }
+    }
+
     /// The same region grown by `margin` on every side.
     pub fn grown(self, margin: f32) -> Region {
         match self {
@@ -1323,7 +1336,8 @@ pub fn parts_in_indexed(
             break;
         }
         if !tree.is_destroyed(part).unwrap_or(true)
-            && Region::of_part(tree, part).is_some_and(|r| r.overlaps(region))
+            && (index.placed.get(part).is_some_and(|spot| region.holds(spot.middle))
+                || Region::of_part(tree, part).is_some_and(|r| r.overlaps(region)))
             && keep(part)
         {
             found.push(part);

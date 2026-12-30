@@ -789,6 +789,8 @@ pub struct Physics {
     blends: HashMap<InstanceId, Blend>,
     /// The parts whose touches anything hears; `None` for every part.
     heard: Option<HashSet<InstanceId>>,
+    /// The parts `heard` was made from, as they were given, and the list before.
+    heard_list: (Vec<InstanceId>, Vec<InstanceId>),
     /// Parts heard from this step on: what they already touch doesn't fire.
     newly_heard: HashSet<InstanceId>,
     /// Sleeping parts by cell, rebuilt only when a part falls asleep somewhere
@@ -1146,7 +1148,15 @@ impl Physics {
     /// this every touch is found, which costs most of a step when many
     /// loose parts rest on each other and nothing listens.
     pub fn hear_touches(&mut self, parts: impl IntoIterator<Item = InstanceId>) {
-        let parts: HashSet<InstanceId> = parts.into_iter().collect();
+        let mut list = std::mem::take(&mut self.heard_list.1);
+        list.clear();
+        list.extend(parts);
+        if self.heard.is_some() && list == self.heard_list.0 {
+            self.heard_list.1 = list;
+            return;
+        }
+        let parts: HashSet<InstanceId> = list.iter().copied().collect();
+        self.heard_list.1 = std::mem::replace(&mut self.heard_list.0, list);
         if let Some(old) = &self.heard {
             self.newly_heard.extend(parts.difference(old).copied());
         }
