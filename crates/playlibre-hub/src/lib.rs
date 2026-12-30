@@ -214,8 +214,8 @@ use limits::{Caller, Limit, Limits, too_many};
 
 use crate::failure::{Failure, bad, internal};
 pub use owner::{
-    AccountRow, accounts, add_owner, ban, ban_until, hat_makers, owners, remove_owner, rename, set_hat_maker,
-    unban,
+    AccountRow, accounts, add_owner, ban, ban_until, hat_makers, held, hold, owners, remove_owner, rename,
+    set_hat_maker, unban, unhold,
 };
 pub use password::{
     MIN_PASSWORD, PASSWORD_MEMORY_KIB, PASSWORD_PASSES, PasswordSet, SignIn, SignInSalt, SignedIn,
@@ -1222,6 +1222,10 @@ pub fn open_db(path: Option<&Path>) -> Result<Connection, String> {
             name        TEXT PRIMARY KEY COLLATE NOCASE,
             player_id   TEXT NOT NULL,
             released    INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS held_names (
+            name        TEXT PRIMARY KEY COLLATE NOCASE,
+            since       INTEGER NOT NULL
         );",
     )
     .map_err(|e| format!("could not set up the Hub database: {e}"))?;
@@ -2002,7 +2006,9 @@ fn save_account(
         .query_row("SELECT player_id FROM accounts WHERE name = ?1", params![account.name], |r| r.get(0))
         .optional()
         .map_err(internal)?;
-    if taken.is_some_and(|owner| owner != account.player_id) {
+    if taken.is_some_and(|owner| owner != account.player_id)
+        || (renaming && crate::owner::is_held(&db, &account.name))
+    {
         return Err((StatusCode::CONFLICT, format!("someone already has the name {}", account.name)));
     }
     let held: Option<String> = db

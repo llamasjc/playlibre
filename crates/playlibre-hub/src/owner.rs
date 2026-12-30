@@ -252,7 +252,46 @@ pub fn rename(db: &Connection, who: &str, name: &str) -> Result<String, String> 
         return Err(format!("{who} has no account here"));
     }
     db.execute("DELETE FROM released_names WHERE name = ?1", params![name]).map_err(|e| e.to_string())?;
+    db.execute("DELETE FROM held_names WHERE name = ?1", params![name]).map_err(|e| e.to_string())?;
     Ok(id)
+}
+
+pub(crate) fn is_held(db: &Connection, name: &str) -> bool {
+    db.query_row("SELECT 1 FROM held_names WHERE name = ?1", params![name], |_| Ok(())).is_ok()
+}
+
+pub fn hold(db: &Connection, name: &str) -> Result<(), String> {
+    if !super::valid_account_name(name) {
+        return Err("a name is 3 to 20 letters, digits or underscores".into());
+    }
+    if let Some(owner) = db
+        .query_row("SELECT name FROM accounts WHERE name = ?1", params![name], |r| r.get::<_, String>(0))
+        .optional()
+        .map_err(|e| e.to_string())?
+    {
+        return Err(format!("{owner} is already an account"));
+    }
+    db.execute("INSERT OR IGNORE INTO held_names (name, since) VALUES (?1, ?2)", params![name, now()])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn unhold(db: &Connection, name: &str) -> Result<(), String> {
+    match db.execute("DELETE FROM held_names WHERE name = ?1", params![name]) {
+        Ok(0) => Err(format!("{name} is not held")),
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub fn held(db: &Connection) -> Vec<String> {
+    let Ok(mut statement) = db.prepare("SELECT name FROM held_names ORDER BY name COLLATE NOCASE") else {
+        return Vec::new();
+    };
+    statement
+        .query_map([], |r| r.get(0))
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
 }
 
 pub fn unban(db: &Connection, who: &str) -> Result<(), String> {

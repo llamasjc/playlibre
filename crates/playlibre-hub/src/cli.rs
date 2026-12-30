@@ -516,6 +516,25 @@ pub fn cli(args: &[String], default_data: &Path) -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&all).map_err(|e| e.to_string())?);
             Ok(())
         }
+        ["held"] => {
+            for name in crate::held(&crate::open_db(Some(&data))?) {
+                println!("{name}");
+            }
+            Ok(())
+        }
+        ["hold", names @ ..] if !names.is_empty() => {
+            let db = crate::open_db(Some(&data))?;
+            for name in names {
+                crate::hold(&db, name)?;
+                println!("{name} is held.");
+            }
+            Ok(())
+        }
+        ["unhold", name] => {
+            crate::unhold(&crate::open_db(Some(&data))?, name)?;
+            println!("{name} is free.");
+            Ok(())
+        }
         ["rename", who, name] => {
             crate::rename(&crate::open_db(Some(&data))?, who, name)?;
             println!("{who} is now called {name}.");

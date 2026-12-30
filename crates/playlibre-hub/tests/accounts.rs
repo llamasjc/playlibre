@@ -119,6 +119,33 @@ fn names_ignore_case_and_given_up_names_are_held() {
 }
 
 #[test]
+fn held_names_look_taken() {
+    use playlibre_hub::{held, hold, open_db, rename, unhold};
+    let dir = std::env::temp_dir().join(format!("playlibre-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("hub.sqlite");
+    let running = start("127.0.0.1:0".parse().unwrap(), Some(&path)).unwrap();
+    let hub = HubClient::new(&running.url());
+    let db = open_db(Some(&path)).unwrap();
+    let (ana, eve) = ([4u8; 32], [5u8; 32]);
+    let now = time();
+    claim(&hub, &ana, "ana", now).unwrap();
+    assert!(hold(&db, "ANA").is_err());
+    hold(&db, "nat").unwrap();
+    hold(&db, "Luis").unwrap();
+    assert_eq!(held(&db), ["Luis", "nat"]);
+    let err = claim(&hub, &eve, "NAT", now).unwrap_err();
+    assert!(err.contains("someone already has the name NAT"), "{err}");
+    assert!(claim(&hub, &ana, "luis", now + 1).unwrap_err().contains("already has"));
+    assert!(hub.profile("nat").unwrap().is_none());
+    rename(&db, "ana", "nat").unwrap();
+    assert_eq!(held(&db), ["Luis"]);
+    assert_eq!(hub.profile("nat").unwrap().unwrap().player_id, player_id_of(&ana));
+    unhold(&db, "luis").unwrap();
+    claim(&hub, &eve, "luis", now + 2).unwrap();
+}
+
+#[test]
 fn one_computer_can_only_make_a_few_accounts_an_hour() {
     let running = start("127.0.0.1:0".parse().unwrap(), None).unwrap();
     let hub = HubClient::new(&running.url());
