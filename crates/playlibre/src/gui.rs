@@ -87,7 +87,95 @@ fn udim(tree: &InstanceTree, id: InstanceId, property: Property) -> UDim {
 
 /// The first child of `id` of `class`.
 fn child_of_class(tree: &InstanceTree, id: InstanceId, class: ClassKind) -> Option<InstanceId> {
-    tree.find_first_child_of_class(id, class).ok().flatten()
+    if tree.children(id).map_or(true, |c| c.is_empty()) {
+        return None;
+    }
+    let k = || kit(tree, id);
+    match class {
+        ClassKind::UIPadding => k().padding,
+        ClassKind::UISizeConstraint => k().limits,
+        ClassKind::UIAspectRatioConstraint => k().aspect,
+        ClassKind::UIGridLayout => k().grid,
+        ClassKind::UIListLayout => k().list,
+        ClassKind::UICorner => k().corner,
+        ClassKind::UIGradient => k().gradient,
+        ClassKind::UITextSizeConstraint => k().text_limit,
+        _ => tree.find_first_child_of_class(id, class).ok().flatten(),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Kit {
+    padding: Option<InstanceId>,
+    limits: Option<InstanceId>,
+    aspect: Option<InstanceId>,
+    grid: Option<InstanceId>,
+    list: Option<InstanceId>,
+    corner: Option<InstanceId>,
+    gradient: Option<InstanceId>,
+    text_limit: Option<InstanceId>,
+    flex: Option<InstanceId>,
+    scale: f32,
+    auto: i64,
+    canvas_auto: i64,
+}
+
+impl Kit {
+    fn of(tree: &InstanceTree, id: InstanceId) -> Kit {
+        let mut kit = Kit {
+            padding: None,
+            limits: None,
+            aspect: None,
+            grid: None,
+            list: None,
+            corner: None,
+            gradient: None,
+            text_limit: None,
+            flex: None,
+            scale: 1.0,
+            auto: extra_enum(tree, id, "AutomaticSize").unwrap_or(0),
+            canvas_auto: extra_enum(tree, id, "AutomaticCanvasSize").unwrap_or(0),
+        };
+        for &c in tree.children(id).unwrap_or_default() {
+            let Ok(class) = tree.class(c) else { continue };
+            let slot = match class {
+                ClassKind::UIPadding => &mut kit.padding,
+                ClassKind::UISizeConstraint => &mut kit.limits,
+                ClassKind::UIAspectRatioConstraint => &mut kit.aspect,
+                ClassKind::UIGridLayout => &mut kit.grid,
+                ClassKind::UIListLayout => &mut kit.list,
+                ClassKind::UICorner => &mut kit.corner,
+                ClassKind::UIGradient => &mut kit.gradient,
+                ClassKind::UITextSizeConstraint => &mut kit.text_limit,
+                ClassKind::UIScale => {
+                    kit.scale *= tree.get_number(c, Property::Scale).unwrap_or(1.0).max(0.0) as f32;
+                    continue;
+                }
+                ClassKind::Other if tree.get_str(c, Property::OtherClass) == Some("UIFlexItem") => {
+                    &mut kit.flex
+                }
+                _ => continue,
+            };
+            slot.get_or_insert(c);
+        }
+        kit
+    }
+}
+
+fn kit(tree: &InstanceTree, id: InstanceId) -> Kit {
+    MEMO.with_borrow_mut(|m| {
+        if !m.on {
+            return Kit::of(tree, id);
+        }
+        if let Some(kit) = m.kits.get(&id) {
+            return *kit;
+        }
+        let kit = Kit::of(tree, id);
+        if m.prints.contains_key(&id) {
+            m.kits.insert(id, kit);
+        }
+        kit
+    })
 }
 
 /// A kept property playlibre has no setting for (see
@@ -221,8 +309,28 @@ pub fn canvas_size(tree: &InstanceTree, id: InstanceId, frame: Rect, k: f32) -> 
             if axes & 2 != 0 { fixed.y.max(held.y + taken.y) } else { fixed.y },
         )
     };
-    let first = measure(fixed);
-    if first == fixed { first } else { measure(first) }
+    let work = || {
+        let first = measure(fixed);
+        if first == fixed { first } else { measure(first) }
+    };
+    let Some(print) = inner_print(id) else { return work() };
+    let key = (id, print, [frame.width(), frame.height(), k].map(f32::to_bits));
+    let found = MEMO.with_borrow_mut(|m| {
+        let pass = m.pass;
+        m.canvases.get_mut(&key).map(|(c, used)| {
+            *used = pass;
+            *c
+        })
+    });
+    if let Some(c) = found {
+        return c;
+    }
+    let c = work();
+    MEMO.with_borrow_mut(|m| {
+        let pass = m.pass;
+        m.canvases.insert(key, (c, pass));
+    });
+    c
 }
 
 /// The space the reference platform's top bar takes at the top of the screen, in pixels.
@@ -412,12 +520,10 @@ fn res2(u: UDim2, parent: Vec2, k: f32) -> Vec2 {
 /// panel on screen beside another that animates it popping open, and the
 /// fit must not be lost behind the first one found.
 fn own_scale(tree: &InstanceTree, id: InstanceId) -> f32 {
-    tree.children(id)
-        .unwrap_or_default()
-        .iter()
-        .filter(|&&c| tree.class(c) == Ok(ClassKind::UIScale))
-        .map(|&s| tree.get_number(s, Property::Scale).unwrap_or(1.0).max(0.0) as f32)
-        .product()
+    if tree.children(id).map_or(true, |c| c.is_empty()) {
+        return 1.0;
+    }
+    kit(tree, id).scale
 }
 
 /// A GUI object's size in its parent: its Size, with its SizeConstraint
@@ -542,7 +648,7 @@ fn arranged(tree: &InstanceTree, parent: InstanceId, rect: Rect, k: f32, sorted:
         });
         out.into()
     };
-    let Some(print) = print_of(parent) else { return Arranged { placed: work(), at } };
+    let Some(print) = inner_print(parent) else { return Arranged { placed: work(), at } };
     let key = (parent, print, [size.x, size.y, k].map(f32::to_bits), sorted);
     let found = MEMO.with_borrow_mut(|m| {
         let pass = m.pass;
@@ -907,7 +1013,8 @@ impl FlexItem {
             (lo, v(Property::MaxSize).max(lo))
         });
         let auto = extra_enum(tree, id, "AutomaticSize").unwrap_or(0);
-        let Some(item) = others_named(tree, id, "UIFlexItem").next() else {
+        let flex = tree.children(id).is_ok_and(|c| !c.is_empty()).then(|| kit(tree, id).flex).flatten();
+        let Some(item) = flex else {
             return FlexItem { limits, auto, ..Default::default() };
         };
         // FlexMode: None = 0, Grow = 1, Shrink = 2, Fill = 3, Custom = 4.
@@ -1194,9 +1301,10 @@ impl Flow {
 /// A GUI object's size after its UI scale, size constraint and aspect
 /// ratio constraint.
 fn constrained(tree: &InstanceTree, id: InstanceId, size: Vec2, parent: Vec2, k: f32) -> Vec2 {
-    let Some(print) = print_of(id) else { return constrained_now(tree, id, size, parent, k) };
+    let Some(print) = outer_print(id) else { return constrained_now(tree, id, size, parent, k) };
     let most = most_auto(tree, id, parent);
-    let key = (id, print, [size.x, size.y, parent.x, parent.y, k, most.x, most.y].map(f32::to_bits));
+    let by = if fits_parent(tree, id) { parent } else { Vec2::ZERO };
+    let key = (id, print, [size.x, size.y, by.x, by.y, k, most.x, most.y].map(f32::to_bits));
     let found = MEMO.with_borrow_mut(|m| {
         let pass = m.pass;
         m.sizes.get_mut(&key).map(|(s, used)| {
@@ -1240,7 +1348,7 @@ struct Memo {
     on: bool,
     /// Counts drawing passes, to forget what hasn't been used for a while.
     pass: u64,
-    prints: foldhash::HashMap<InstanceId, u64>,
+    prints: foldhash::HashMap<InstanceId, Print>,
     printed: Marks,
     /// The parent each printed child had when its parent was printed, so
     /// that a child moving away reprints the parent it left.
@@ -1251,6 +1359,8 @@ struct Memo {
     sizes: foldhash::HashMap<(InstanceId, u64, [u32; 7]), (Vec2, u64)>,
     arranged: foldhash::HashMap<ArrangeKey, (Placed, u64)>,
     unseen: foldhash::HashMap<(InstanceId, u64, [u32; 3]), (Unseen, u64)>,
+    kits: foldhash::HashMap<InstanceId, Kit>,
+    canvases: foldhash::HashMap<(InstanceId, u64, [u32; 3]), (egui::Vec2, u64)>,
 }
 
 thread_local! {
@@ -1305,6 +1415,7 @@ fn sizes_off() {
             m.sizes.retain(|_, (_, used)| *used > since);
             m.arranged.retain(|_, (_, used)| *used > since);
             m.unseen.retain(|_, (_, used)| *used > since);
+            m.canvases.retain(|_, (_, used)| *used > since);
         }
     });
 }
@@ -1331,30 +1442,59 @@ impl Marks {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Print {
+    all: u64,
+    inner: u64,
+    outer: u64,
+}
+
 /// The print of `id` from its own revision and its children's prints,
 /// printing children that have none yet.
 fn print_one(
     tree: &InstanceTree,
     id: InstanceId,
-    prints: &mut foldhash::HashMap<InstanceId, u64>,
+    prints: &mut foldhash::HashMap<InstanceId, Print>,
     parents: &mut foldhash::HashMap<InstanceId, InstanceId>,
+    kits: &mut foldhash::HashMap<InstanceId, Kit>,
     printed: &mut Marks,
-) -> u64 {
+) -> Print {
     use std::hash::{BuildHasher, Hasher};
-    let mut h = foldhash::fast::FixedState::with_seed(0x9e37).build_hasher();
-    h.write_u64(id.to_bits());
+    let hasher = |seed| {
+        let mut h = foldhash::fast::FixedState::with_seed(seed).build_hasher();
+        h.write_u64(id.to_bits());
+        h
+    };
+    let (mut all, mut inner, mut outer) = (hasher(0x9e37), hasher(0x9e39), hasher(0x9e3a));
     // A rename changes the revision too (lists can order by name).
-    h.write_u64(tree.revision(id).unwrap_or(0));
-    for &c in tree.children(id).unwrap_or_default() {
+    let revision = tree.revision(id).unwrap_or(0);
+    let fits = extra_enum(tree, id, "AutomaticSize").unwrap_or(0) != 0;
+    let shape = if fits { revision } else { tree.shape_revision(id).unwrap_or(0) };
+    all.write_u64(revision);
+    inner.write_u64(shape);
+    outer.write_u64(shape);
+    let children = tree.children(id).unwrap_or_default();
+    let table = children
+        .iter()
+        .any(|&c| tree.class(c) == Ok(ClassKind::UIListLayout) && stands_for(tree, c, "UITableLayout"));
+    for &c in children {
         let child = match prints.get(&c) {
             Some(p) => *p,
-            None => print_one(tree, c, prints, parents, printed),
+            None => print_one(tree, c, prints, parents, kits, printed),
         };
         parents.insert(c, id);
-        h.write_u64(child);
+        all.write_u64(child.all);
+        if !table && tree.class(c).is_ok_and(|class| class.is_gui_object()) {
+            inner.write_u64(child.outer);
+        } else {
+            inner.write_u64(child.all);
+            outer.write_u64(child.all);
+        }
     }
-    let print = h.finish();
+    let inner = inner.finish();
+    let print = Print { all: all.finish(), inner, outer: if fits { inner } else { outer.finish() } };
     prints.insert(id, print);
+    kits.remove(&id);
     printed.set(id);
     print
 }
@@ -1393,6 +1533,7 @@ fn sync_prints(tree: &InstanceTree, m: &mut Memo) {
                         // Destroyed or taken out: nothing draws it now.
                         None => {
                             m.prints.remove(&id);
+                            m.kits.remove(&id);
                             m.parents.remove(&id);
                         }
                     }
@@ -1417,9 +1558,9 @@ fn sync_prints(tree: &InstanceTree, m: &mut Memo) {
                     }
                 }
                 dirty.sort_unstable_by_key(|d| std::cmp::Reverse(d.0));
-                let Memo { prints, parents, printed, .. } = m;
+                let Memo { prints, parents, kits, printed, .. } = m;
                 for (_, id) in dirty {
-                    print_one(tree, id, prints, parents, printed);
+                    print_one(tree, id, prints, parents, kits, printed);
                 }
                 false
             }
@@ -1428,6 +1569,7 @@ fn sync_prints(tree: &InstanceTree, m: &mut Memo) {
     };
     if fresh {
         m.prints.clear();
+        m.kits.clear();
         m.parents.clear();
         m.printed.0.clear();
     }
@@ -1438,15 +1580,23 @@ fn sync_prints(tree: &InstanceTree, m: &mut Memo) {
 fn print_tree(tree: &InstanceTree, root: InstanceId) {
     MEMO.with_borrow_mut(|m| {
         if m.on && !m.prints.contains_key(&root) {
-            let Memo { prints, parents, printed, .. } = m;
-            print_one(tree, root, prints, parents, printed);
+            let Memo { prints, parents, kits, printed, .. } = m;
+            print_one(tree, root, prints, parents, kits, printed);
         }
     });
 }
 
 /// `id`'s print this pass, if it has one.
 pub(crate) fn print_of(id: InstanceId) -> Option<u64> {
-    MEMO.with_borrow(|m| m.prints.get(&id).copied())
+    MEMO.with_borrow(|m| m.prints.get(&id).map(|p| p.all))
+}
+
+fn inner_print(id: InstanceId) -> Option<u64> {
+    MEMO.with_borrow(|m| m.prints.get(&id).map(|p| p.inner))
+}
+
+fn outer_print(id: InstanceId) -> Option<u64> {
+    MEMO.with_borrow(|m| m.prints.get(&id).map(|p| p.outer))
 }
 
 /// `id`'s print but for where it is (its own `Position`).
@@ -1457,10 +1607,15 @@ pub(crate) fn look_of(tree: &InstanceTree, id: InstanceId) -> Option<u64> {
     h.write_u64(tree.look_revision(id).ok()?);
     MEMO.with_borrow(|m| {
         for c in tree.children(id).unwrap_or_default() {
-            h.write_u64(*m.prints.get(c)?);
+            h.write_u64(m.prints.get(c)?.all);
         }
         Some(h.finish())
     })
+}
+
+fn fits_parent(tree: &InstanceTree, id: InstanceId) -> bool {
+    child_of_class(tree, id, ClassKind::UIAspectRatioConstraint)
+        .is_some_and(|a| extra_enum(tree, a, "AspectType") == Some(1))
 }
 
 /// `size` at the ratio an aspect ratio constraint inside `id` asks for. It
@@ -1508,8 +1663,8 @@ fn most_auto(tree: &InstanceTree, id: InstanceId, parent: Vec2) -> Vec2 {
     }
     let up = tree.parent(id).ok().flatten();
     let grows = up.map_or(0, |up| {
-        extra_enum(tree, up, "AutomaticSize").unwrap_or(0)
-            | extra_enum(tree, up, "AutomaticCanvasSize").unwrap_or(0)
+        let kit = kit(tree, up);
+        kit.auto | kit.canvas_auto
     });
     let most = |bit: i64, span: f32| if grows & bit == 0 && span > 0.0 { span } else { f32::INFINITY };
     Vec2::new(most(1, parent.x), most(2, parent.y))
@@ -5776,7 +5931,17 @@ mod tests {
         // GUI_CHURN=1 also makes and destroys a part in the world every
         // frame, as a game firing bullets does.
         let churn = std::env::var_os("GUI_CHURN").is_some();
+        let prices = std::env::var_os("GUI_PRICES").is_some();
+        let titles = std::env::var_os("GUI_TITLES").is_some();
+        let moving = std::env::var_os("GUI_MOVE").is_some();
+        let growing = std::env::var_os("GUI_GROW").is_some();
+        let cold = std::env::var_os("GUI_COLD").is_some();
         let (mut tree, root, clock, list) = shop_scene();
+        let rows: Vec<InstanceId> = tree.children(list).unwrap().iter().copied().skip(1).collect();
+        let price_labels: Vec<InstanceId> =
+            rows.iter().map(|r| tree.find_first_child(*r, "Price").unwrap().unwrap()).collect();
+        let title_labels: Vec<InstanceId> =
+            rows.iter().map(|r| tree.find_first_child(*r, "Title").unwrap().unwrap()).collect();
         let screen = tree.children(root).unwrap()[0];
         let huds: Vec<InstanceId> = tree
             .children(screen)
@@ -5828,6 +5993,33 @@ mod tests {
                         let text = format!("Stat {i}: {}", round * n + f + i);
                         tree.set(*h, Property::Text, PropertyValue::String(text)).unwrap();
                     }
+                }
+                if prices {
+                    for (i, p) in price_labels.iter().enumerate() {
+                        let text = format!("<b>{}</b> coins", i * 10 + (round * n + f) % 7);
+                        tree.set(*p, Property::Text, PropertyValue::String(text)).unwrap();
+                    }
+                }
+                if titles {
+                    for (i, t) in title_labels.iter().enumerate() {
+                        let text = format!("Item {i} ({})", (round * n + f) % 7);
+                        tree.set(*t, Property::Text, PropertyValue::String(text)).unwrap();
+                    }
+                }
+                if moving {
+                    for (i, h) in huds.iter().enumerate() {
+                        let x = 10.0 + (i % 10) as f32 * 130.0 + ((round * n + f) % 20) as f32;
+                        let at = UDim2::new(0.0, x, 0.0, (i / 10) as f32 * 22.0);
+                        tree.set(*h, Property::GuiPosition, PropertyValue::UDim2(at)).unwrap();
+                    }
+                }
+                if cold {
+                    MEMO.with_borrow_mut(|m| *m = Memo::default());
+                    crate::gui_pieces::forget();
+                }
+                if growing {
+                    let at = UDim2::new(1.0, -10.0, 0.0, 40.0 + ((round * n + f) % 9) as f32);
+                    tree.set(rows[3], Property::GuiSize, PropertyValue::UDim2(at)).unwrap();
                 }
                 if scrolling {
                     let at = playlibre_instance::Vec2::new(0.0, ((round * n + f) * 7 % 900) as f32);
@@ -6301,6 +6493,23 @@ mod tests {
                 t.set(clock, Property::Text, PropertyValue::String("a much longer title ".repeat(8))).unwrap()
             }),
             Box::new(|t| t.set(rows[5], Property::GuiSize, u2(1.0, -10.0, 0.0, 300.0)).unwrap()),
+            Box::new(|t| {
+                let desc = t.find_first_child(rows[3], "Desc").unwrap().unwrap();
+                t.set(desc, Property::Text, PropertyValue::String("words that wrap ".repeat(20))).unwrap();
+            }),
+            Box::new(|t| {
+                let price = t.find_first_child(rows[0], "Price").unwrap().unwrap();
+                t.set(price, Property::Text, PropertyValue::String("<b>1234567</b> coins".into())).unwrap();
+            }),
+            Box::new(|t| {
+                let title = t.find_first_child(rows[2], "Title").unwrap().unwrap();
+                t.set(title, Property::TextSize, PropertyValue::Number(40.0)).unwrap();
+                t.set(title, Property::Text, PropertyValue::String("A new title".into())).unwrap();
+            }),
+            Box::new(|t| {
+                let title = t.find_first_child(rows[2], "Title").unwrap().unwrap();
+                t.set_extra(title, "AutomaticSize", Some(PropertyValue::Number(2.0))).unwrap();
+            }),
             Box::new(|t| {
                 t.set(list, Property::CanvasPosition, PropertyValue::Vec2(Vec2::new(0.0, 900.0))).unwrap()
             }),

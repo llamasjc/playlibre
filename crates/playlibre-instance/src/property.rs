@@ -490,6 +490,25 @@ impl PropertyValue {
 }
 
 impl Property {
+    pub fn paints_only(self) -> bool {
+        matches!(
+            self,
+            Property::Text
+                | Property::PlaceholderText
+                | Property::TextColor
+                | Property::TextTransparency
+                | Property::TextSize
+                | Property::TextScaled
+                | Property::TextWrapped
+                | Property::BackgroundColor
+                | Property::BackgroundTransparency
+                | Property::BorderColor
+                | Property::Image
+                | Property::ImageColor
+                | Property::ImageTransparency
+        )
+    }
+
     /// The kind of value this property holds, as [`PropertyValue::kind_name`] spells it.
     pub fn expected_kind(self) -> &'static str {
         match self {

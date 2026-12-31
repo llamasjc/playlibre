@@ -133,6 +133,7 @@ struct InstanceData {
     still: u64,
     /// The same, but not for a GUI object's `Position`.
     look: u64,
+    shape: u64,
     /// Where it was last put in the moved, touched and arranged logs.
     logged: [u64; 3],
 }
@@ -190,6 +191,7 @@ impl InstanceData {
             revision,
             still: revision,
             look: revision,
+            shape: revision,
             logged: [u64::MAX; 3],
         }
     }
@@ -1380,6 +1382,9 @@ impl InstanceTree {
             if property != Property::GuiPosition {
                 data.look = data.revision;
             }
+            if !property.paints_only() {
+                data.shape = data.revision;
+            }
             self.note_touched(id);
             self.changes.push(Change::PropertyChanged { id, property });
             match property {
@@ -1435,6 +1440,10 @@ impl InstanceTree {
         Ok(self.data(id)?.look)
     }
 
+    pub fn shape_revision(&self, id: InstanceId) -> Result<u64> {
+        Ok(self.data(id)?.shape)
+    }
+
     pub(crate) fn values(&self, id: InstanceId) -> Option<&Values> {
         self.data(id).ok().map(|data| &data.values)
     }
@@ -1467,6 +1476,7 @@ impl InstanceTree {
         data.revision = next_revision();
         data.still = data.revision;
         data.look = data.revision;
+        data.shape = data.revision;
         self.note_touched(id);
     }
 
@@ -1539,6 +1549,7 @@ impl InstanceTree {
             data.revision = next_revision();
             data.still = data.revision;
             data.look = data.revision;
+            data.shape = data.revision;
             self.note_touched(id);
             self.changes.push(Change::AttributeChanged { id, name: name.to_owned() });
         }
@@ -1611,6 +1622,7 @@ impl InstanceTree {
             data.revision = next_revision();
             data.still = data.revision;
             data.look = data.revision;
+            data.shape = data.revision;
             let class = data.class;
             if name == "ClassName" {
                 self.renames += 1;
@@ -1663,6 +1675,7 @@ impl InstanceTree {
             data.revision = next_revision();
             data.still = data.revision;
             data.look = data.revision;
+            data.shape = data.revision;
             self.changes.push(Change::VoxelsChanged(id));
             self.note_touched(id);
         }
@@ -1708,6 +1721,7 @@ impl InstanceTree {
             data.revision = next_revision();
             data.still = data.revision;
             data.look = data.revision;
+            data.shape = data.revision;
             self.note_touched(id);
             self.changes.push(Change::TagAdded { id, tag: tag.to_owned() });
             if self.is_descendant_of(id, self.root).unwrap_or(false) {
@@ -1729,6 +1743,7 @@ impl InstanceTree {
             data.revision = next_revision();
             data.still = data.revision;
             data.look = data.revision;
+            data.shape = data.revision;
             self.note_touched(id);
             self.changes.push(Change::TagRemoved { id, tag: tag.to_owned() });
             if self.is_descendant_of(id, self.root).unwrap_or(false) {
@@ -1868,6 +1883,7 @@ impl InstanceTree {
         }
         data.revision = next_revision();
         data.look = data.revision;
+        data.shape = data.revision;
         self.note_touched(id);
         self.note_moved(id);
         if changed[0] {
