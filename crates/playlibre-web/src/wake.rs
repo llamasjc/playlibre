@@ -77,6 +77,7 @@ impl Card {
     fn finish(&mut self, handed: f64, now: f64) {
         self.behind = self.behind.saturating_sub(1);
         let took = (now - handed.max(self.finished)).clamp(0.0, 500.0);
+        let took = if handed < self.finished { took } else { took.min(self.draw) };
         self.draw += (took - self.draw) * AVERAGE;
         self.finished = now;
     }

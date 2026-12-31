@@ -107,6 +107,73 @@ pub struct Web {
     pub(crate) frames: u32,
     pub(crate) sending: crate::game_menu::Sending,
     pub(crate) stats: Stats,
+    pub(crate) slow: Slow,
+}
+
+#[derive(Default)]
+pub(crate) struct Slow {
+    frames: u32,
+    seconds: f32,
+    shown: Option<f64>,
+}
+
+impl Slow {
+    const WINDOW: f32 = 5.0;
+    const FPS: f32 = 30.0;
+    const HIGH: u8 = 6;
+    const FOR: f64 = 12.0;
+
+    fn update(
+        &mut self,
+        dt: f32,
+        quality: &GraphicsQuality,
+        now: f64,
+        playing: bool,
+        ctx: &egui::Context,
+    ) -> bool {
+        if let Some(at) = self.shown {
+            return now - at < Self::FOR && !quality.auto && Self::draw(ctx);
+        }
+        if !playing || quality.auto || quality.level < Self::HIGH {
+            self.frames = 0;
+            self.seconds = 0.0;
+            return false;
+        }
+        self.frames += 1;
+        self.seconds += dt;
+        if self.seconds < Self::WINDOW {
+            return false;
+        }
+        if (self.frames as f32) < Self::FPS * self.seconds {
+            self.shown = Some(now);
+        }
+        self.frames = 0;
+        self.seconds = 0.0;
+        false
+    }
+
+    fn draw(ctx: &egui::Context) -> bool {
+        let mut auto = false;
+        egui::Area::new(egui::Id::new("slow")).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 12.0)).show(
+            ctx,
+            |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_black_alpha(190))
+                    .corner_radius(6.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Your graphics are set high. Try a lower setting.")
+                                    .color(Color32::WHITE),
+                            );
+                            auto = ui.button("Auto").clicked();
+                        });
+                    });
+            },
+        );
+        auto
+    }
 }
 
 #[derive(Default)]
@@ -306,6 +373,12 @@ pub fn play_ui(
     if web.stats.shown {
         web.stats.update(session, time.delta_secs(), &quality);
         web.stats.draw(&ctx);
+    }
+    let playing = !web.paused && !web.loading.active();
+    if web.slow.update(time.delta_secs(), &quality, now, playing, &ctx) {
+        let level = quality.level;
+        quality.set(true, level);
+        crate::save_graphics(true, level);
     }
     let gui_root = session.player_gui();
     // A script may have moved the keyboard to another text box, or away.
