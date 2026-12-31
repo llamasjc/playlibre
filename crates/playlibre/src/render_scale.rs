@@ -45,7 +45,7 @@ impl Default for Fit {
 
 #[allow(dead_code)]
 impl Fit {
-    pub const LOWEST: f32 = 0.75;
+    pub const LOWEST: f32 = 0.5;
     const STEP: f32 = 0.05;
 
     pub fn frame(&mut self, dt: f32, draw: f32, ready: f32, goal: f32) -> bool {

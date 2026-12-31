@@ -2865,9 +2865,10 @@ impl GraphicsQuality {
         }
     }
 
-    /// Whether edges are smoothed: on a computer at every level.
+    /// Whether edges are smoothed: on a computer at every level, in a
+    /// browser from level 2.
     pub fn smoothing(&self) -> bool {
-        !self.phone || self.look() >= 8
+        !self.phone && (!self.browser || self.look() >= 2) || self.look() >= 8
     }
 
     fn look(&self) -> u8 {
@@ -3026,7 +3027,7 @@ impl GraphicsQuality {
     }
 
     pub fn render_share(&self) -> f32 {
-        if !self.software {
+        if self.phone || !self.software && !self.browser {
             return 1.0;
         }
         match self.level {
@@ -3042,9 +3043,9 @@ impl GraphicsQuality {
     /// phone's screen packs in three or more; the 3D view looks much the
     /// same at far fewer, and each one it skips is time saved. A phone with
     /// slow frames draws down to 0.7 of that before dropping a level.
-    /// `None` on a computer: the 3D view draws every pixel.
+    /// `None` on a computer outside a browser: the 3D view draws every pixel.
     pub fn render_density(&self) -> Option<f32> {
-        self.phone.then(|| self.density())
+        (self.phone || self.browser).then(|| self.density())
     }
 
     fn density(&self) -> f32 {
@@ -7137,14 +7138,14 @@ mod tests {
     }
 
     #[test]
-    fn browsers_drop_levels_but_keep_every_pixel() {
+    fn browsers_drop_to_fewer_pixels() {
         let mut q = GraphicsQuality::default().browser();
         assert_eq!(q.level, 4);
         for _ in 0..(20 * 30) {
             q.frame(1.0 / 20.0);
         }
         assert_eq!(q.level, 1);
-        assert_eq!((q.render_share(), q.render_density()), (1.0, None));
+        assert_eq!((q.render_share(), q.render_density()), (0.5, Some(1.0)));
         q.set(true, 6);
         assert!(q.browser);
         let mut fixed = GraphicsQuality::new(false, 10).browser();

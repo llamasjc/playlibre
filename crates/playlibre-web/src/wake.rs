@@ -32,7 +32,7 @@ const EARLY: f64 = 0.15;
 const ASK: i32 = 2;
 /// How much each frame moves the averages.
 const AVERAGE: f64 = 0.15;
-static FPS: AtomicU32 = AtomicU32::new(60);
+static FPS: AtomicU32 = AtomicU32::new(1000);
 const PULL: f64 = 0.1;
 const EVEN: f64 = 8.0;
 

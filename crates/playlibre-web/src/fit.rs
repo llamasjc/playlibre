@@ -7,6 +7,7 @@ use crate::render_scale::{Fit, RenderScale};
 
 const KIND: &str = if cfg!(feature = "webgpu") { "webgpu" } else { "webgl" };
 const SETTLED: f32 = 30.0;
+const MOST_FPS: f64 = 360.0;
 
 #[derive(Default)]
 pub struct Played {
@@ -30,6 +31,9 @@ pub fn adapt(
     }
     if LOADING_SCREEN.load(Relaxed) || MENU_SCREEN.load(Relaxed) {
         return;
+    }
+    if !quality.is_phone() {
+        quality.set_target((1000.0 / crate::wake::screen()).min(MOST_FPS) as f32);
     }
     let fit = played.fit.get_or_insert_with(Fit::default);
     let (draw, ready) = crate::wake::timings();
