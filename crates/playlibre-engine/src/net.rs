@@ -72,7 +72,8 @@ pub const DEFAULT_PORT: u16 = 7420;
 /// 19: the parts a player's computer moves go as binary datagrams.
 /// 20: moves can go as changes from where two acked ones put them, and a
 ///     player's own moves go as binary datagrams.
-pub const PROTOCOL: u64 = 20;
+/// 21: the world a joining player is sent goes as bytes (see [`rep::write`]).
+pub const PROTOCOL: u64 = 21;
 /// Messages longer than this many bytes are sent compressed.
 const PACK_OVER: usize = 256;
 pub(crate) const COMPRESS_OVER: usize = 4096;
@@ -1211,6 +1212,9 @@ fn unpack(deflated: &[u8], limit: usize, typed: bool) -> Unpacked {
     if typed && line.first() == Some(&snap::MARK) {
         return Unpacked::Moves(line);
     }
+    if typed && line.first() == Some(&rep::MARK) {
+        return rep::read_bytes(&line).map_or(Unpacked::Broken, |rep| Unpacked::Rep(rep.ops, line.len()));
+    }
     if typed && let Some(rep) = rep::read(&line) {
         return rep.map_or(Unpacked::Broken, |rep| Unpacked::Rep(rep.ops, line.len()));
     }
@@ -2246,20 +2250,31 @@ pub(crate) fn rep_line(ops: &[Op], extra: &str) -> Vec<u8> {
     out
 }
 
+/// The world as it goes to players joining (see [`rep::write`]).
 pub(crate) fn world_lines(ops: &[Op]) -> Vec<std::sync::Arc<[u8]>> {
-    let line = |ops: &[Op]| encode_with(rep_line(ops, ""), WORLD);
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     let share = ops.len().div_ceil(threads).div_ceil(CHUNK).max(1) * CHUNK;
     if threads < 2 || ops.len() <= share {
-        return ops.chunks(CHUNK).map(line).collect();
+        return ops.chunks(CHUNK).map(|ops| bytes_line(ops, WORLD)).collect();
     }
     std::thread::scope(|scope| {
         let parts: Vec<_> = ops
             .chunks(share)
-            .map(|part| scope.spawn(move || part.chunks(CHUNK).map(line).collect::<Vec<_>>()))
+            .map(|part| {
+                scope.spawn(move || part.chunks(CHUNK).map(|ops| bytes_line(ops, WORLD)).collect::<Vec<_>>())
+            })
             .collect();
         parts.into_iter().flat_map(|part| part.join().unwrap_or_default()).collect()
     })
+}
+
+/// A `rep` line of `ops` written as bytes.
+fn bytes_line(ops: &[Op], level: flate2::Compression) -> std::sync::Arc<[u8]> {
+    let read: Vec<InOp> = ops.iter().filter_map(|op| serde_json::from_slice(&op.0).ok()).collect();
+    match deflate_with(&rep::write(&read), level) {
+        Some(packed) => packed.into(),
+        None => encode_with(rep_line(ops, ""), level),
+    }
 }
 
 pub(crate) fn bits(id: InstanceId) -> Json {
@@ -2562,6 +2577,9 @@ fn motion_op(w: &mut OpWriter, m: &Motion) -> Option<Op> {
     w.finish()
 }
 
+/// A step with this many operations or more sends them as bytes.
+const BYTES_FROM: usize = 64;
+
 /// One step's changes for the players, written out once.
 struct StepChanges {
     step: u64,
@@ -2588,7 +2606,11 @@ impl StepChanges {
         self.fast
             .get_or_insert_with(|| {
                 let all: Vec<Op> = ops.iter().chain(settled).cloned().collect();
-                (!all.is_empty()).then(|| encode_line(rep_line(&all, "")))
+                match all.len() {
+                    0 => None,
+                    n if n >= BYTES_FROM => Some(bytes_line(&all, QUICK)),
+                    _ => Some(encode_line(rep_line(&all, ""))),
+                }
             })
             .clone()
     }
@@ -8046,7 +8068,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (20, 16103249109964775563),
+            (21, 16103249109964775563),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }
