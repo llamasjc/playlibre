@@ -3038,11 +3038,11 @@ impl GraphicsQuality {
         }
     }
 
-    /// On a phone or tablet, how many pixels the 3D view draws for each
-    /// point of the screen (menus and text stay at the screen's own). A
-    /// phone's screen packs in three or more; the 3D view looks much the
-    /// same at far fewer, and each one it skips is time saved. A phone with
-    /// slow frames draws down to 0.7 of that before dropping a level.
+    /// On a phone, tablet or in a browser, how many pixels the 3D view draws
+    /// for each point of the screen (menus and text stay at the screen's
+    /// own). A phone's screen packs in three or more; the 3D view looks much
+    /// the same at far fewer, and each one it skips is time saved. A phone
+    /// with slow frames draws down to 0.7 of that before dropping a level.
     /// `None` on a computer outside a browser: the 3D view draws every pixel.
     pub fn render_density(&self) -> Option<f32> {
         (self.phone || self.browser).then(|| self.density())
@@ -7146,6 +7146,8 @@ mod tests {
         }
         assert_eq!(q.level, 1);
         assert_eq!((q.render_share(), q.render_density()), (0.5, Some(1.0)));
+        assert_eq!(GraphicsQuality::new(false, 4).browser().render_density(), Some(1.25));
+        assert_eq!(GraphicsQuality::new(false, 4).render_density(), None);
         q.set(true, 6);
         assert!(q.browser);
         let mut fixed = GraphicsQuality::new(false, 10).browser();

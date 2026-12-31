@@ -1,5 +1,5 @@
 //! Drawing the 3D view with fewer pixels than the screen has, on phones,
-//! tablets, without a graphics card and in slow browsers (see
+//! tablets, in browsers and without a graphics card (see
 //! [`GraphicsQuality::render_density`]).
 //!
 //! The 3D camera then draws into a picture the shape of the window but
