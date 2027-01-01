@@ -1,7 +1,6 @@
 //! Highlights: a screen mask of the parts, filled flat and outlined at a fixed width.
 
 use std::any::TypeId;
-use std::collections::HashMap;
 
 use bevy::asset::{embedded_asset, load_embedded_asset};
 use bevy::camera::Viewport;
@@ -16,7 +15,7 @@ use bevy::core_pipeline::tonemapping::{TonemappingToOutput, tonemapping};
 use bevy::ecs::entity::EntityHashSet;
 use bevy::mesh::skinning::SkinnedMesh;
 use bevy::mesh::{MeshTag, MeshVertexBufferLayoutRef};
-use bevy::platform::collections::HashSet;
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use bevy::render::camera::ExtractedCamera;
 use bevy::render::mesh::allocator::MeshAllocator;
@@ -949,7 +948,7 @@ fn prepare_pieces(
     uniform.0.clear();
     let mut lists = Vec::new();
     // Most pieces share a few meshes, and finding a pipeline is slow.
-    let mut found = HashMap::new();
+    let mut found = HashMap::with_capacity(16);
     let nearer = Mat4::from_scale(Vec3::new(1.0, 1.0, 1.0005));
     for (entity, view, msaa) in &views {
         let clip_from_world = nearer
