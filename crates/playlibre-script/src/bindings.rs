@@ -610,6 +610,7 @@ pub(crate) struct Host {
     last_resume: Cell<(Instant, Duration)>,
     chained: Cell<Option<Instant>>,
     chain_at: Cell<Option<u32>>,
+    untimed: Cell<bool>,
     resume_depth: Cell<u32>,
     /// Every waiting thread runs each step, however long it takes.
     pub(crate) steady: Cell<bool>,
@@ -789,7 +790,12 @@ fn resume_returning(
     let previous_owner = host.current_owner.replace(owner);
     let depth = host.resume_depth.get();
     let chained = host.chain_at.get() == Some(depth);
-    let began = chained.then(|| host.chained.take()).flatten().unwrap_or_else(Instant::now);
+    let timed = !host.untimed.replace(false) && (TIME_ALL || chained);
+    let began = if timed {
+        chained.then(|| host.chained.take()).flatten().unwrap_or_else(Instant::now)
+    } else {
+        host.last_resume.get().0
+    };
     host.resume_depth.set(depth + 1);
     let due = host.deadline.get().map_or(began + RUN_LIMIT, |outer| outer.min(began + RUN_LIMIT));
     let previous_deadline = host.deadline.replace(Some(due));
@@ -813,15 +819,17 @@ fn resume_returning(
         crate::debugger::left(lua, &thread);
     }
     host.resume_depth.set(depth);
-    let ended = Instant::now();
-    host.last_resume.set((ended, ended - began));
-    if chained {
-        host.chained.set(Some(ended));
+    if timed {
+        let ended = Instant::now();
+        host.last_resume.set((ended, ended - began));
+        if chained {
+            host.chained.set(Some(ended));
+        }
+        // A nested resume's time is counted in its caller's too.
+        time_of(host, script).add(ended - began);
     }
     host.deadline.set(previous_deadline);
     host.watchdog.set_deadline(previous_deadline);
-    // A nested resume's time is counted in its caller's too.
-    time_of(host, script).add(ended - began);
     *host.current_script.borrow_mut() = previous;
     host.current_owner.set(previous_owner);
     // A thread of a script destroyed before the last look (one it didn't
@@ -3886,6 +3894,7 @@ pub(crate) fn install(lua: &Lua, shares: Shares) -> mlua::Result<()> {
         last_resume: Cell::new((Instant::now(), Duration::ZERO)),
         chained: Cell::new(None),
         chain_at: Cell::new(None),
+        untimed: Cell::new(false),
         resume_depth: Cell::new(0),
         soonest: Cell::new(f64::INFINITY),
         steady: Cell::new(false),
@@ -4722,6 +4731,11 @@ pub(crate) const MAX_LATE: f64 = 0.1;
 /// A resume this long marks its thread as heavy background work.
 pub(crate) const HEAVY_RESUME: Duration = Duration::from_micros(400);
 
+const TIME_ALL: bool = cfg!(not(target_arch = "wasm32"));
+
+const QUICK_RESUME: Duration = Duration::from_micros(50);
+const GROUP: usize = 16;
+
 /// The share of a frame waiting threads get while the 3D view is turned off
 /// (`Set3dRenderingEnabled(false)`, a loading screen): nobody plays yet, so
 /// a long frame costs nothing, and the loading itself (often heavy
@@ -4909,6 +4923,35 @@ fn pace_collector(lua: &Lua, frame: Duration, loading: bool) {
     }
 }
 
+#[derive(Default)]
+struct Group {
+    keys: Vec<usize>,
+    expected: Duration,
+    ran: usize,
+}
+
+impl Group {
+    fn close(&mut self, lua: &Lua, clock: Instant) -> Instant {
+        if self.ran == 0 {
+            return clock;
+        }
+        let host = host(lua);
+        let now = Instant::now();
+        let began = host.chained.get().unwrap_or(now);
+        if now.saturating_duration_since(began) > self.expected + HEAVY_RESUME {
+            let mut costs = host.thread_cost.borrow_mut();
+            for key in &self.keys {
+                costs.remove(key);
+            }
+        }
+        self.keys.clear();
+        self.expected = Duration::ZERO;
+        self.ran = 0;
+        host.chained.set(Some(now));
+        now
+    }
+}
+
 pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
     keep_in_limit(lua);
     clear_leftovers(lua);
@@ -4993,15 +5036,18 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
     let mut clock = budget_start;
     let chain = Chain::start(host(lua));
     host(lua).chained.set(Some(budget_start));
+    let mut group = Group::default();
     for w in due {
         let key = match &w.thread {
             Waiter::Thread(t) => t.to_pointer(),
             Waiter::Call(f) => f.to_pointer(),
         } as usize;
-        let expected = {
+        let (expected, known) = {
             let host = host(lua);
             let known = host.thread_cost.borrow().get(&key).copied();
-            known.or_else(|| host.script_cost.borrow().get(&w.script).copied()).unwrap_or_default()
+            let expected =
+                known.or_else(|| host.script_cost.borrow().get(&w.script).copied()).unwrap_or_default();
+            (expected, known.is_some())
         };
         let heavy = expected > HEAVY_RESUME;
         let over = ran_heavy && clock.duration_since(budget_start) + expected > share;
@@ -5069,7 +5115,29 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
             Some(args) => args.into_iter().collect(),
             None => std::iter::once(Value::Number(now - w.since)).collect(),
         };
+        let untimed = !TIME_ALL && known && expected < QUICK_RESUME;
+        if !untimed || group.ran == GROUP {
+            clock = group.close(lua, clock);
+        }
+        host(lua).untimed.set(untimed);
         let failed = resume(lua, thread.clone(), args, &w.script, w.owner);
+        host(lua).untimed.set(false);
+        if untimed {
+            group.ran += 1;
+            if thread.is_resumable() {
+                group.keys.push(key);
+                group.expected += expected;
+            } else {
+                host(lua).thread_cost.borrow_mut().remove(&key);
+            }
+            clock += expected;
+            match failed {
+                Some(err) => host(lua).errors.borrow_mut().push(err),
+                None if spare && thread.is_finished() => keep_spare(lua, thread),
+                None => {}
+            }
+            continue;
+        }
         let took;
         (clock, took) = host(lua).last_resume.get();
         if thread.is_resumable() {
@@ -5099,6 +5167,7 @@ pub(crate) fn step(lua: &Lua, dt: f64) -> Vec<ScriptError> {
             }
         }
     }
+    group.close(lua, clock);
     drop(chain);
     host(lua).heavy_debt.set(debt.min(Duration::from_millis(250)));
     step_tweens(lua, dt);

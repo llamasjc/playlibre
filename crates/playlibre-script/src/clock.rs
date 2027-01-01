@@ -75,6 +75,12 @@ mod page {
         }
     }
 
+    impl std::ops::AddAssign<Duration> for Instant {
+        fn add_assign(&mut self, d: Duration) {
+            *self = *self + d;
+        }
+    }
+
     impl std::ops::Sub for Instant {
         type Output = Duration;
         fn sub(self, earlier: Self) -> Duration {
