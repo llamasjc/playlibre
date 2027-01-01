@@ -635,10 +635,17 @@ struct MaskPipeline {
     shader: Handle<Shader>,
 }
 
-#[derive(Clone, ShaderType)]
+const CHUNK: usize = 204;
+
+#[derive(Clone, Copy, Default, ShaderType)]
 struct MaskPiece {
     clip_from_local: Mat4,
     colour: Vec4,
+}
+
+#[derive(Clone, ShaderType)]
+struct MaskChunk {
+    pieces: [MaskPiece; CHUNK],
 }
 
 #[derive(Resource, Default)]
@@ -655,12 +662,29 @@ type MaskSource = (
 );
 
 #[derive(Resource, Default)]
-struct MaskUniform(DynamicUniformBuffer<MaskPiece>);
+struct MaskUniform(DynamicUniformBuffer<MaskChunk>);
 
 #[derive(Component)]
 struct MaskDraws {
     bind_group: BindGroup,
-    draws: Vec<(CachedRenderPipelineId, AssetId<Mesh>, u32)>,
+    draws: Vec<MaskDraw>,
+}
+
+struct MaskDraw {
+    pipeline: CachedRenderPipelineId,
+    mesh: AssetId<Mesh>,
+    offset: u32,
+    pieces: std::ops::Range<u32>,
+}
+
+fn push_chunk(uniform: &mut MaskUniform, chunk: &MaskChunk, filled: &mut usize, draws: &mut [MaskDraw]) {
+    if *filled > 0 {
+        let offset = uniform.0.push(chunk);
+        for draw in draws {
+            draw.offset = offset;
+        }
+    }
+    *filled = 0;
 }
 
 #[derive(Resource)]
@@ -691,7 +715,7 @@ fn init_pipelines(
     commands.insert_resource(MaskPipeline {
         layout: BindGroupLayoutDescriptor::new(
             "highlight mask",
-            &BindGroupLayoutEntries::single(ShaderStages::VERTEX_FRAGMENT, uniform_buffer::<MaskPiece>(true)),
+            &BindGroupLayoutEntries::single(ShaderStages::VERTEX_FRAGMENT, uniform_buffer::<MaskChunk>(true)),
         ),
         shader: load_embedded_asset!(assets.as_ref(), "highlight_mask.wesl"),
     });
@@ -944,7 +968,7 @@ fn prepare_pieces(
     if !looks.shown {
         return;
     }
-    pieces.0.sort_by_key(|&(_, mesh, slot, ..)| (slot, mesh));
+    pieces.0.sort_by_key(|&(_, mesh, slot, occluded, _)| (slot, occluded, mesh));
     uniform.0.clear();
     let mut lists = Vec::new();
     // Most pieces share a few meshes, and finding a pipeline is slow.
@@ -955,7 +979,10 @@ fn prepare_pieces(
             * view
                 .clip_from_world
                 .unwrap_or_else(|| view.clip_from_view * view.world_from_view.to_matrix().inverse());
-        let mut draws = Vec::with_capacity(pieces.0.len());
+        let mut draws: Vec<MaskDraw> = Vec::new();
+        let mut chunk = MaskChunk { pieces: [MaskPiece::default(); CHUNK] };
+        let mut filled = 0;
+        let mut chunk_from = 0;
         for &(world_from_local, mesh_id, slot, occluded, aabb) in &pieces.0 {
             let Some(mesh) = meshes.get(mesh_id) else { continue };
             let packed = mesh
@@ -985,12 +1012,26 @@ fn prepare_pieces(
                 .entry((mesh_id, key))
                 .or_insert_with(|| pipelines.specialize(&cache, &pipeline, key, &mesh.layout).ok());
             let Some(id) = id else { continue };
-            let offset = uniform.0.push(&MaskPiece {
+            if filled == CHUNK {
+                push_chunk(&mut uniform, &chunk, &mut filled, &mut draws[chunk_from..]);
+                chunk_from = draws.len();
+            }
+            chunk.pieces[filled] = MaskPiece {
                 clip_from_local: clip_from_world * world_from_local,
                 colour: Vec4::new(slot as f32 / 255.0, 1.0, 0.0, 1.0),
-            });
-            draws.push((id, mesh_id, offset));
+            };
+            let piece = filled as u32;
+            filled += 1;
+            match draws.last_mut() {
+                Some(last) if piece > 0 && last.pipeline == id && last.mesh == mesh_id => {
+                    last.pieces.end += 1
+                }
+                _ => {
+                    draws.push(MaskDraw { pipeline: id, mesh: mesh_id, offset: 0, pieces: piece..piece + 1 })
+                }
+            }
         }
+        push_chunk(&mut uniform, &chunk, &mut filled, &mut draws[chunk_from..]);
         lists.push((entity, draws));
     }
     uniform.0.write_buffer(&device, &queue);
@@ -1050,21 +1091,23 @@ fn draw_mask(
     if let Some(viewport) = Viewport::from_viewport_and_override(camera.viewport.as_ref(), None) {
         pass.set_camera_viewport(&viewport);
     }
-    for &(id, mesh_id, offset) in &list.draws {
-        let (Some(pipeline), Some(mesh), Some(slices)) =
-            (cache.get_render_pipeline(id), meshes.get(mesh_id), allocator.mesh_draw_slices(&mesh_id))
-        else {
+    for draw in &list.draws {
+        let (Some(pipeline), Some(mesh), Some(slices)) = (
+            cache.get_render_pipeline(draw.pipeline),
+            meshes.get(draw.mesh),
+            allocator.mesh_draw_slices(&draw.mesh),
+        ) else {
             continue;
         };
         pass.set_render_pipeline(pipeline);
-        pass.set_bind_group(0, &list.bind_group, &[offset]);
+        pass.set_bind_group(0, &list.bind_group, &[draw.offset]);
         pass.set_vertex_buffer(0, slices.vertex.0.slice(..));
         match (&mesh.buffer_info, slices.index) {
             (RenderMeshBufferInfo::Indexed { index_format, count }, Some((buffer, range))) => {
                 pass.set_index_buffer(buffer.slice(..), *index_format);
-                pass.draw_indexed(range.start..range.start + count, slices.base_vertex, 0..1);
+                pass.draw_indexed(range.start..range.start + count, slices.base_vertex, draw.pieces.clone());
             }
-            (RenderMeshBufferInfo::NonIndexed, _) => pass.draw(slices.vertex.1, 0..1),
+            (RenderMeshBufferInfo::NonIndexed, _) => pass.draw(slices.vertex.1, draw.pieces.clone()),
             _ => {}
         }
     }
