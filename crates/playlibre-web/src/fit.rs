@@ -2,11 +2,15 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use bevy::prelude::*;
 use playlibre_engine::view::{GraphicsQuality, LOADING_SCREEN, MENU_SCREEN};
+use wasm_bindgen::{JsCast, JsValue};
 
 use crate::render_scale::{Fit, RenderScale};
 
 const KIND: &str = if cfg!(feature = "webgpu") { "webgpu" } else { "webgl" };
+const FIRST: f32 = 10.0;
 const SETTLED: f32 = 30.0;
+const WARM: f32 = 5.0;
+const SLOW: f32 = 0.75;
 const MOST_FPS: f64 = 360.0;
 const LOWER: f32 = 0.8;
 const WEAK_START: f32 = 0.9;
@@ -15,6 +19,15 @@ const WEAK_START: f32 = 0.9;
 pub struct Played {
     fit: Option<Fit>,
     seconds: f32,
+    rate: Rate,
+}
+
+#[derive(Default)]
+struct Rate {
+    seconds: f32,
+    frames: u32,
+    warm: f32,
+    saved: bool,
 }
 
 pub fn adapt(
@@ -23,8 +36,12 @@ pub fn adapt(
     mut scale: ResMut<RenderScale>,
     mut played: Local<Played>,
 ) {
+    if !LOADING_SCREEN.load(Relaxed) && !MENU_SCREEN.load(Relaxed) {
+        measure(&mut played.rate, time.delta_secs());
+    }
     if !quality.auto {
-        *played = Played::default();
+        played.fit = None;
+        played.seconds = 0.0;
         if scale.fit.is_some() {
             scale.fit = None;
         }
@@ -66,6 +83,34 @@ pub fn adapt(
     }
 }
 
+fn measure(rate: &mut Rate, dt: f32) {
+    if !crate::wake::drawing() {
+        *rate = Rate { saved: rate.saved, ..Rate::default() };
+        return;
+    }
+    if rate.warm < WARM {
+        rate.warm += dt;
+        return;
+    }
+    rate.seconds += dt;
+    rate.frames += 1;
+    if rate.seconds <= if rate.saved { SETTLED } else { FIRST } {
+        return;
+    }
+    let fps = rate.frames as f32 / rate.seconds;
+    let slow = !rate.saved && fps < 1000.0 / crate::wake::goal() as f32 * SLOW;
+    rate.seconds = 0.0;
+    rate.frames = 0;
+    rate.saved = true;
+    let other = if cfg!(feature = "webgpu") { "webgl" } else { "webgpu" };
+    let tried =
+        crate::storage().and_then(|s| s.get_item(&format!("playlibre.fps.{other}")).ok().flatten()).is_some();
+    blend(&format!("playlibre.fps.{KIND}"), fps);
+    if slow && !tried {
+        switch();
+    }
+}
+
 fn start(quality: &mut GraphicsQuality) -> Fit {
     if let Some(score) = saved() {
         quality.start_at(score.ceil().clamp(1.0, f32::from(GraphicsQuality::MAX)) as u8);
@@ -83,9 +128,20 @@ fn saved() -> Option<f32> {
 }
 
 fn save(score: f32) {
+    blend(&format!("playlibre.speed.{KIND}"), score);
+}
+
+fn blend(key: &str, value: f32) {
     let Some(storage) = crate::storage() else { return };
-    let key = format!("playlibre.speed.{KIND}");
-    let old = storage.get_item(&key).ok().flatten().and_then(|t| t.parse::<f32>().ok());
-    let score = old.map_or(score, |old| old + (score - old) * 0.5);
-    let _ = storage.set_item(&key, &format!("{score:.2}"));
+    let old = storage.get_item(key).ok().flatten().and_then(|t| t.parse::<f32>().ok());
+    let value = old.map_or(value, |old| old + (value - old) * 0.5);
+    let _ = storage.set_item(key, &format!("{value:.2}"));
+}
+
+fn switch() {
+    let Some(window) = web_sys::window() else { return };
+    let Ok(f) = js_sys::Reflect::get(&window, &"playlibreSlow".into()) else { return };
+    if let Some(f) = f.dyn_ref::<js_sys::Function>() {
+        let _ = f.call0(&JsValue::NULL);
+    }
 }

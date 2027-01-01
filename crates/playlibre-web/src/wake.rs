@@ -128,6 +128,10 @@ fn early(since: f64, screen: f64) -> bool {
     since < interval(screen) - screen * 0.5
 }
 
+pub fn drawing() -> bool {
+    !IDLE.get() && !hidden()
+}
+
 pub fn idle(on: bool) {
     IDLE.set(on);
 }

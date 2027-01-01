@@ -182,9 +182,9 @@ function rejoining() {
   }
 }
 
-function speed(kind) {
+function speed(kind, what = 'speed') {
   try {
-    return Number(localStorage.getItem(`playlibre.speed.${kind}`)) || 0;
+    return Number(localStorage.getItem(`playlibre.${what}.${kind}`)) || 0;
   } catch {
     return 0;
   }
@@ -193,8 +193,12 @@ function speed(kind) {
 function webglFaster() {
   const gpu = speed('webgpu');
   const gl = speed('webgl');
+  const gpuRate = speed('webgpu', 'fps');
+  const glRate = speed('webgl', 'fps');
+  if (gpu && gl && Math.abs(gl - gpu) > 0.5) return gl > gpu;
+  if (gpuRate && glRate) return glRate > gpuRate * 1.1;
   if (!gpu) return false;
-  return gl ? gl > gpu + 0.5 : gpu < 3;
+  return !gl && gpu < 3;
 }
 
 let adapter;
@@ -450,6 +454,10 @@ window.playlibreReport = (json) => {
   report.install = install();
   report.platform = `web ${navigator.userAgentData?.platform || ''}`.trim();
   return hub('/stats/report', { body: report });
+};
+
+window.playlibreSlow = () => {
+  if (!leaving && onGpu && !speed('webgl', 'fps')) useWebGL();
 };
 
 window.playlibreGraphicsLost = (json) => {
