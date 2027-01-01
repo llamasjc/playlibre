@@ -47,7 +47,8 @@ pub const TICK: f32 = 1.0 / 60.0;
 /// window drag) drops the rest instead of falling further behind.
 const MOST_TICKS: u32 = 8;
 /// The most ticks run as one.
-const MOST_JOINED: u32 = 2;
+const MOST_JOINED: u32 = if WEB { 4 } else { 2 };
+pub(crate) const WEB: bool = cfg!(target_arch = "wasm32");
 /// Leftover time this close to a whole tick counts as one (frames of exactly
 /// a sixtieth don't miss ticks to rounding).
 const TICK_SLACK: f32 = 1e-5;

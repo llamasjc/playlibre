@@ -565,7 +565,7 @@ impl Rigid {
         let p = &mut self.world.integration_parameters;
         // Lengths are in studs: about three and a half to a metre.
         p.length_unit = 3.5;
-        p.num_solver_iterations = 6;
+        p.num_solver_iterations = if crate::physics::WEB { 4 } else { 6 };
         // Fast things are caught by looking ahead along how they move
         // (soft CCD), not by stopping them dead where they would hit.
         p.max_ccd_substeps = 0;
@@ -1110,7 +1110,8 @@ impl Rigid {
             SpringCoefficients::<f32>::contact_defaults().natural_frequency * firm;
         p.static_contact_softness.natural_frequency =
             SpringCoefficients::<f32>::contact_static_defaults().natural_frequency * firm;
-        let slices = ((dt * 45.0).ceil() as usize).clamp(1, 4);
+        let rate = if crate::physics::WEB { 30.0 } else { 45.0 };
+        let slices = ((dt * rate).ceil() as usize).clamp(1, 4);
         for spec in specs.iter().filter(|s| s.role == Role::Dynamic) {
             let Some(handle) = self.parts.get(&spec.id).and_then(|e| e.body) else { continue };
             let Some(body) = self.world.bodies.get_mut(handle) else { continue };
