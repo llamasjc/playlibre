@@ -5602,8 +5602,8 @@ function privacy() {
 const COPYRIGHT = 'copyright@playlibre.net';
 const LEGAL = 'legal@playlibre.net';
 const STRIKES_TO_BAN = 3;
-const DMCA_AGENT = { name: '', address: '', phone: '' };
-const OPERATOR = { name: '', address: '', law: '' };
+const DMCA_AGENT = { name: 'Jose Carlos Gonzalez Llamas', address: '149 Rainier Ct, Chula Vista, CA 91911', phone: '(619) 941-9641' };
+const OPERATOR = { name: 'Jose Carlos Gonzalez Llamas', address: '149 Rainier Ct, Chula Vista, CA 91911', law: 'California, USA' };
 
 function agentBlock() {
   const lines = [DMCA_AGENT.name, DMCA_AGENT.address, DMCA_AGENT.phone].filter(Boolean);
