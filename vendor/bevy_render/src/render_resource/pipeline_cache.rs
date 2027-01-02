@@ -415,6 +415,11 @@ impl PipelineCache {
         if self.pipelines.len() <= id.id() {
             self.process_queue();
         }
+        if matches!(self.pipelines[id.id()].state, CachedPipelineState::Queued) {
+            let mut pipelines = mem::take(&mut self.pipelines);
+            self.process_pipeline(&mut pipelines[id.id()], id.id());
+            self.pipelines = pipelines;
+        }
 
         #[cfg(all(feature = "webgl", target_arch = "wasm32"))]
         if let Some((pipeline, _)) = self.linking.remove(&id.id()) {
@@ -920,7 +925,19 @@ impl PipelineCache {
             }
         }
 
+        #[cfg(target_arch = "wasm32")]
+        let started = bevy_platform::time::Instant::now();
+        #[cfg(target_arch = "wasm32")]
+        let mut first = true;
         for id in waiting_pipelines {
+            #[cfg(target_arch = "wasm32")]
+            if matches!(pipelines[id].state, CachedPipelineState::Queued) {
+                if !first && started.elapsed().as_secs_f32() * 1000.0 >= start_budget() {
+                    self.waiting_pipelines.insert(id);
+                    continue;
+                }
+                first = false;
+            }
             self.process_pipeline(&mut pipelines[id], id);
         }
 
@@ -1212,6 +1229,21 @@ static LINKS_IN_BACKGROUND: core::sync::atomic::AtomicBool =
 
 pub fn links_in_background() -> bool {
     LINKS_IN_BACKGROUND.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+static START_BUDGET: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+
+pub fn set_start_budget(ms: Option<f32>) {
+    let bits = ms.map_or(u32::MAX, f32::to_bits);
+    START_BUDGET.store(bits, core::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn start_budget() -> f32 {
+    match START_BUDGET.load(core::sync::atomic::Ordering::Relaxed) {
+        u32::MAX => f32::INFINITY,
+        bits => f32::from_bits(bits),
+    }
 }
 
 static COMPILING_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);

@@ -1,19 +1,29 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bevy::prelude::*;
-use bevy::render::render_resource::{CachedPipelineState, PipelineCache};
+use bevy::render::render_resource::{CachedPipelineState, PipelineCache, set_start_budget};
 use bevy::render::renderer::RenderQueue;
 use bevy::render::{Render, RenderApp, RenderSystems};
 
 const BUILDING: usize = usize::MAX;
+const LOADING_BUDGET: f32 = 40.0;
+const PLAYING_BUDGET: f32 = 4.0;
 
 static BUILT: AtomicUsize = AtomicUsize::new(0);
 static UNDRAWN: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn add(app: &mut App) {
+    if cfg!(target_arch = "wasm32") {
+        app.add_systems(Last, budget);
+    }
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render.add_systems(Render, count.in_set(RenderSystems::Cleanup));
     }
+}
+
+fn budget() {
+    let loading = crate::view::LOADING_SCREEN.load(Ordering::Relaxed) || crate::rehearse::looking_around();
+    set_start_budget(Some(if loading { LOADING_BUDGET } else { PLAYING_BUDGET }));
 }
 
 fn count(pipelines: Res<PipelineCache>, queue: Res<RenderQueue>, mut seen: Local<usize>) {
