@@ -32,7 +32,8 @@ impl Plugin for ShaderCachePlugin {
             return;
         };
         let file = crate::server::data_dir().join("shaders").join(key);
-        let cache = open(&device, std::fs::read(&file).ok().as_deref());
+        let data = std::fs::read(&file).ok();
+        let cache = open(&device, data.as_deref().and_then(checked));
         world.resource_mut::<PipelineCache>().set_wgpu_cache(Some(cache.clone()));
         world.insert_resource(DiskCache { cache, file, built: 0, since: None });
         render.add_systems(Render, save.in_set(RenderSystems::Cleanup));
@@ -99,7 +100,37 @@ fn save(pipelines: Res<PipelineCache>, mut disk: ResMut<DiskCache>) {
 
 fn write(file: &Path, data: &[u8]) {
     let (Some(dir), part) = (file.parent(), file.with_extension("part")) else { return };
-    if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&part, data).is_ok() {
+    let mut bytes = data.to_vec();
+    bytes.extend_from_slice(&sum(data).to_le_bytes());
+    if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&part, bytes).is_ok() {
         let _ = std::fs::rename(&part, file);
+    }
+}
+
+fn checked(bytes: &[u8]) -> Option<&[u8]> {
+    let (data, tail) = bytes.split_at_checked(bytes.len().checked_sub(8)?)?;
+    (u64::from_le_bytes(tail.try_into().ok()?) == sum(data)).then_some(data)
+}
+
+fn sum(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn damaged_files_are_left_out() {
+        let dir = std::env::temp_dir().join(format!("shader-cache-{}", std::process::id()));
+        let file = dir.join("key");
+        write(&file, b"compiled shaders");
+        let mut bytes = std::fs::read(&file).unwrap();
+        assert_eq!(checked(&bytes), Some(&b"compiled shaders"[..]));
+        bytes[3] ^= 1;
+        assert_eq!(checked(&bytes), None);
+        assert_eq!(checked(&bytes[..bytes.len() - 1]), None);
+        assert_eq!(checked(b"short"), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
