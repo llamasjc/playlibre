@@ -1,6 +1,6 @@
 use playlibre_hub::{
-    Change, DownloadProof, HubClient, KEEP_VERSIONS, ManageGame, Publish, creator_message, player_id_of,
-    publish_message, sign, start,
+    Change, DownloadProof, HubClient, ManageGame, Publish, creator_message, player_id_of, publish_message,
+    sign, start,
 };
 
 fn now_ms() -> i64 {
@@ -64,11 +64,12 @@ fn settings_versions_and_remove() {
     let signature = sign(&me, &creator_message(&mine, time));
     assert_eq!(hub.my_games(&mine, time, &signature).unwrap().len(), 1);
     let versions = hub.versions(&id, &mine, time, &signature).unwrap();
-    assert_eq!(versions.len() as i64, KEEP_VERSIONS);
+    assert_eq!(versions.len(), 12);
+    assert_eq!(versions[11].size, 7);
     assert_eq!(versions[0].version, 12);
 
     hub.manage(&id, &ask(&me, &id, Change::Restore { version: 5 })).unwrap();
-    assert!(hub.manage(&id, &ask(&me, &id, Change::Restore { version: 1 })).is_err());
+    assert!(hub.manage(&id, &ask(&me, &id, Change::Restore { version: 14 })).is_err());
     let open = Change::Settings {
         title: "Tower".into(),
         description: String::new(),
@@ -81,6 +82,9 @@ fn settings_versions_and_remove() {
     let proof = DownloadProof::new(&id, player_id_of(&me), |m| sign(&me, m));
     assert_eq!(hub.download(&id, Some(&proof)).unwrap(), r#"{"v":5}"#);
     assert_eq!(hub.game(&id).unwrap().version, 13);
+    hub.manage(&id, &ask(&me, &id, Change::Restore { version: 1 })).unwrap();
+    assert_eq!(hub.download(&id, Some(&proof)).unwrap(), r#"{"v":1}"#);
+    assert_eq!(hub.versions(&id, &mine, time, &signature).unwrap().len(), 14);
 
     hub.manage(&id, &ask(&me, &id, Change::Remove)).unwrap();
     assert!(hub.game(&id).is_err());

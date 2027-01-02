@@ -145,8 +145,7 @@ mod manage;
 mod market;
 mod media;
 pub use manage::{
-    Change, KEEP_VERSIONS, MAX_TAG_LEN, MAX_TAGS, MOST_PLAYERS, ManageGame, Version, clean_tag,
-    manage_message,
+    Change, MAX_TAG_LEN, MAX_TAGS, MOST_PLAYERS, ManageGame, Version, clean_tag, manage_message,
 };
 pub use market::{
     Asset, AssetData, AssetKind, BuyAsset, DataSigned, MAX_MODEL, MAX_PLUGIN, NewAsset, PERMISSIONS,

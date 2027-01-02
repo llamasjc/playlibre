@@ -9,8 +9,6 @@ use crate::{
     Db, GAME_COLUMNS, GAMES, GameInfo, analytics, clip, clip_to, creator_message, game_row, now, verify,
 };
 
-pub const KEEP_VERSIONS: i64 = 10;
-
 pub const MOST_PLAYERS: u32 = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -115,7 +113,12 @@ pub(crate) fn create_tables(db: &Connection) -> Result<(), String> {
             SELECT game_id, version, title, pack_text(place), updated FROM games g
             WHERE NOT EXISTS (SELECT 1 FROM game_versions v WHERE v.game_id = g.game_id);",
     )
-    .map_err(|e| format!("could not set up game versions: {e}"))
+    .map_err(|e| format!("could not set up game versions: {e}"))?;
+    if db.execute("ALTER TABLE game_versions ADD COLUMN size INTEGER", []).is_ok() {
+        db.execute("UPDATE game_versions SET size = LENGTH(unpack_text(place))", [])
+            .map_err(|e| format!("could not set up game versions: {e}"))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn keep_version(
@@ -127,12 +130,9 @@ pub(crate) fn keep_version(
     time: i64,
 ) -> rusqlite::Result<()> {
     db.execute(
-        "INSERT OR REPLACE INTO game_versions (game_id, version, title, place, published) VALUES (?1, ?2, ?3, pack_text(?4), ?5)",
-        params![game_id, version, title, place, time],
-    )?;
-    db.execute(
-        "DELETE FROM game_versions WHERE game_id = ?1 AND version <= ?2",
-        params![game_id, version - KEEP_VERSIONS],
+        "INSERT OR REPLACE INTO game_versions (game_id, version, title, place, published, size)
+         VALUES (?1, ?2, ?3, pack_text(?4), ?5, ?6)",
+        params![game_id, version, title, place, time, place.len() as i64],
     )?;
     Ok(())
 }
@@ -243,7 +243,7 @@ pub(crate) async fn versions(
     let now = now();
     let mut statement = db
         .prepare(
-            "SELECT version, title, LENGTH(unpack_text(place)), published FROM game_versions WHERE game_id = ?1
+            "SELECT version, title, COALESCE(size, LENGTH(unpack_text(place))), published FROM game_versions WHERE game_id = ?1
              ORDER BY version DESC",
         )
         .map_err(internal)?;
