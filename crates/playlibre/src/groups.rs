@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use bevy_egui::egui::{self, Color32, RichText};
 use playlibre_hub::{
-    GROUP_COLORS, GroupAction, GroupBadge, GroupChange, GroupInfo, GroupJoin, GroupPage, GroupRole,
-    HubClient, MAX_TAG, group_color,
+    GROUP_COLORS, GroupAction, GroupBadge, GroupChange, GroupInfo, GroupJoin, GroupPage, GroupPermission,
+    GroupRole, HubClient, MAX_TAG, group_color,
 };
 use playlibre_instance::serde_json::Value as Json;
 
@@ -92,6 +92,8 @@ pub struct Groups {
     invite: String,
     invites: Vec<GroupInfo>,
     invites_slot: Slot<Vec<GroupInfo>>,
+    pay_to: String,
+    pay: String,
     clock: SignClock,
 }
 
@@ -360,6 +362,24 @@ fn role_name(role: GroupRole) -> &'static str {
     }
 }
 
+fn permission_name(p: GroupPermission) -> &'static str {
+    match p {
+        GroupPermission::Games => "Games",
+        GroupPermission::Funds => "Funds",
+        GroupPermission::Wall => "Wall",
+        GroupPermission::Members => "Members",
+    }
+}
+
+fn fund_text(e: &playlibre_hub::GroupFundEntry) -> String {
+    match e.reason.as_str() {
+        "group pay" => format!("Paid {}", e.to),
+        "earned" => "Sale".into(),
+        "engagement" => "Play time".into(),
+        other => other.to_owned(),
+    }
+}
+
 fn group_page(
     groups: &mut Groups,
     home: &mut HomeState,
@@ -380,7 +400,9 @@ fn group_page(
     let id = page.group.group_id.clone();
     let me = platform.account.as_ref().map(|a| a.player_id.clone());
     let mine = page.members.iter().find(|m| Some(&m.player_id) == me.as_ref()).map(|m| m.role);
-    let admin = mine.is_some_and(|r| r >= GroupRole::Admin);
+    let can = |p: GroupPermission| page.can.contains(&p);
+    let (manage, games_ok, wall_ok) =
+        (can(GroupPermission::Members), can(GroupPermission::Games), can(GroupPermission::Wall));
     let shown = platform.account.as_ref().and_then(|a| a.badge.as_ref()).is_some_and(|b| b.group_id == id);
     let busy = groups.busy;
     let mut act: Option<Act> = None;
@@ -526,7 +548,7 @@ fn group_page(
             });
         }
     }
-    if admin {
+    if manage {
         ui.add_space(6.0);
         let mut invite = None;
         ui.horizontal(|ui| {
@@ -594,7 +616,9 @@ fn group_page(
                 home.view = View::Game(game.game_id.clone());
                 *tab = Tab::Home;
             }
-            if admin && ui.small_button(icon::X).on_hover_text("Remove from the group").clicked() {
+            if mine == Some(GroupRole::Owner)
+                && ui.small_button(icon::X).on_hover_text("Remove from the group").clicked()
+            {
                 act = Some((
                     GroupAction::RemoveGame,
                     id.clone(),
@@ -606,7 +630,7 @@ fn group_page(
             }
         }
     });
-    if admin {
+    if games_ok {
         let theirs: Vec<_> = platform
             .account
             .as_ref()
@@ -634,6 +658,56 @@ fn group_page(
                     }
                 }
             });
+        }
+    }
+    if let Some(funds) = &page.funds {
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(format!("Funds · {} credits", funds.balance))
+                .font(theme::display(18.0))
+                .color(theme::TEXT),
+        );
+        if !page.members.iter().any(|m| m.player_id == groups.pay_to) {
+            groups.pay_to = me.clone().unwrap_or_default();
+        }
+        let amount = groups.pay.trim().parse::<i64>().ok().filter(|&n| n > 0 && n <= funds.balance);
+        ui.horizontal(|ui| {
+            let to = page.members.iter().find(|m| m.player_id == groups.pay_to).map(|m| m.name.clone());
+            egui::ComboBox::from_id_salt("group-pay-to").selected_text(to.unwrap_or_default()).show_ui(
+                ui,
+                |ui| {
+                    for m in &page.members {
+                        ui.selectable_value(&mut groups.pay_to, m.player_id.clone(), &m.name);
+                    }
+                },
+            );
+            ui.add(egui::TextEdit::singleline(&mut groups.pay).hint_text("Credits").desired_width(90.0));
+            if ui.add_enabled(!busy && amount.is_some(), egui::Button::new("Pay")).clicked()
+                && let Some(n) = amount
+            {
+                let name =
+                    page.members.iter().find(|m| m.player_id == groups.pay_to).map(|m| m.name.as_str());
+                act = Some((
+                    GroupAction::Pay,
+                    id.clone(),
+                    groups.pay_to.clone(),
+                    n.to_string(),
+                    None,
+                    format!("Paid {}.", name.unwrap_or_default()),
+                ));
+                groups.pay.clear();
+            }
+        });
+        for e in &funds.history {
+            let by = if e.by.is_empty() { String::new() } else { format!("{} · ", e.by) };
+            let sign = if e.amount > 0 { "+" } else { "" };
+            person_row(
+                ui,
+                &Json::Null,
+                &format!("{}  {sign}{}", fund_text(e), e.amount),
+                (&format!("{by}{}", crate::browse::ago(e.secs_ago)), theme::MUTED),
+                |_| {},
+            );
         }
     }
     ui.add_space(10.0);
@@ -672,7 +746,7 @@ fn group_page(
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&p.name).strong().color(theme::TEXT));
                     ui.label(RichText::new(crate::browse::ago(p.secs_ago)).small().color(theme::MUTED));
-                    if (admin || me.as_ref() == Some(&p.player_id))
+                    if (wall_ok || me.as_ref() == Some(&p.player_id))
                         && ui.small_button(icon::X).on_hover_text("Remove").clicked()
                     {
                         act = Some((
@@ -701,7 +775,8 @@ fn group_page(
                 if busy {
                     return;
                 }
-                if mine.is_some_and(|r| r > m.role && r >= GroupRole::Admin)
+                if manage
+                    && mine.is_some_and(|r| r > m.role)
                     && ui.small_button(icon::USER_MINUS).on_hover_text("Remove").clicked()
                 {
                     act = Some((
@@ -728,6 +803,30 @@ fn group_page(
                     }
                 }
             });
+            if mine == Some(GroupRole::Owner) && m.role != GroupRole::Owner && !busy {
+                ui.horizontal_wrapped(|ui| {
+                    for p in GroupPermission::ALL {
+                        let fixed = m.role == GroupRole::Admin && p != GroupPermission::Funds;
+                        let has = m.can.contains(&p);
+                        if ui.add_enabled(!fixed, egui::Button::selectable(has, permission_name(p))).clicked()
+                        {
+                            let picked: Vec<_> = GroupPermission::ALL
+                                .into_iter()
+                                .filter(|&q| q != p && m.can.contains(&q) || q == p && !has)
+                                .filter(|&q| m.role != GroupRole::Admin || q == GroupPermission::Funds)
+                                .collect();
+                            act = Some((
+                                GroupAction::Permissions,
+                                id.clone(),
+                                m.player_id.clone(),
+                                playlibre_hub::permission_words(&picked),
+                                None,
+                                "Saved.".into(),
+                            ));
+                        }
+                    }
+                });
+            }
         }
     });
     groups.post = post;
