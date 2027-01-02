@@ -69,6 +69,15 @@ fn fragment(
         pbr_input.material.base_color
     );
 
+@if(!PREPASS_PIPELINE) {
+    let blend = pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
+    if pbr_input.material.base_color.a <= 0.0
+        && (blend == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND
+            || blend == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_ADD) {
+        discard;
+    }
+}
+
     // clustered decals
     apply_decals(&pbr_input);
 
