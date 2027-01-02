@@ -207,6 +207,14 @@ pub fn check_fonts(ctx: &egui::Context) {
         }
         grown
     });
+    let grown = grown
+        || SHOWN.with_borrow_mut(|s| {
+            let grown = !s.all.is_empty() && s.fonts.0 != fonts(ctx).0;
+            if grown {
+                s.all.clear();
+            }
+            grown
+        });
     if grown {
         ctx.request_discard("the font picture grew");
     }
@@ -604,6 +612,119 @@ fn record(
     (reach, kept)
 }
 
+/// What [`same`] drew last, kept as triangles.
+struct Shown {
+    print: u64,
+    /// The pass it was last asked for.
+    used: u64,
+    /// Where it was drawn, and what it took up.
+    from: Pos2,
+    took: Rect,
+    meshes: Option<Vec<(Rect, Arc<egui::Mesh>)>>,
+}
+
+#[derive(Default)]
+struct AllShown {
+    fonts: ([usize; 2], f32),
+    all: foldhash::HashMap<egui::Id, Shown>,
+}
+
+thread_local! {
+    static SHOWN: std::cell::RefCell<AllShown> = std::cell::RefCell::new(AllShown::default());
+}
+
+/// Draws into `ui` with `draw`, or puts back the triangles it drew last
+/// time when `print` (a hash of everything it shows) is the same and the
+/// pointer isn't on it.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn same(ui: &mut egui::Ui, id: egui::Id, print: u64, draw: impl FnOnce(&mut egui::Ui)) {
+    let (ctx, layer, from) = (ui.ctx().clone(), ui.layer_id(), ui.max_rect().min);
+    let print = (print, ui.opacity().to_bits());
+    let again = same_on(&ctx, layer, id, print, from, || {
+        draw(ui);
+        ui.min_rect()
+    });
+    if let Some(took) = again {
+        ui.advance_cursor_after_rect(took);
+    }
+}
+
+/// Paints with `draw` onto `layer`, or puts back what it painted last time,
+/// as [`same`] does. `draw` gives back what it takes up; so does this when
+/// it puts it back.
+pub fn same_on(
+    ctx: &egui::Context,
+    layer: egui::LayerId,
+    id: egui::Id,
+    print: impl std::hash::Hash,
+    from: Pos2,
+    draw: impl FnOnce() -> Rect,
+) -> Option<Rect> {
+    let pass = ctx.cumulative_pass_nr();
+    let print = {
+        use std::hash::BuildHasher;
+        foldhash::fast::FixedState::with_seed(0x52).hash_one((print, ctx.pixels_per_point().to_bits()))
+    };
+    let fonts = fonts(ctx);
+    let pointer = ctx.input(|i| i.pointer.latest_pos());
+    enum Do {
+        Draw,
+        Keep,
+        Again(Rect, Vec<(Rect, Arc<egui::Mesh>)>),
+    }
+    let what = SHOWN.with_borrow_mut(|s| {
+        if s.fonts.0 != fonts.0 || fonts.1 < s.fonts.1 {
+            s.all.clear();
+        }
+        s.fonts = fonts;
+        if pass.is_multiple_of(64) {
+            let since = pass.saturating_sub(KEEP);
+            s.all.retain(|_, shown| shown.used >= since);
+        }
+        let shown = s.all.entry(id).or_insert(Shown {
+            print,
+            used: u64::MAX,
+            from,
+            took: Rect::NOTHING,
+            meshes: None,
+        });
+        let seen = shown.print == print && shown.from == from && shown.used.wrapping_add(1) == pass;
+        let on = pointer.is_some_and(|p| shown.took.expand(2.0).contains(p));
+        let what = match &shown.meshes {
+            _ if on => Do::Draw,
+            Some(meshes) if seen => Do::Again(shown.took, meshes.clone()),
+            None if seen => Do::Keep,
+            _ => Do::Draw,
+        };
+        if !seen || on {
+            shown.meshes = None;
+        }
+        (shown.print, shown.from, shown.used) = (print, from, pass);
+        what
+    });
+    let first = matches!(what, Do::Keep).then(|| ctx.graphics_mut(|g| g.entry(layer).next_idx()));
+    let took = match what {
+        Do::Again(took, meshes) => {
+            ctx.graphics_mut(|g| {
+                let list = g.entry(layer);
+                for (clip, mesh) in meshes {
+                    list.add(clip, egui::Shape::Mesh(mesh));
+                }
+            });
+            return Some(took);
+        }
+        _ => draw(),
+    };
+    let meshes = first.and_then(|first| meshes_since(ctx, layer, first));
+    SHOWN.with_borrow_mut(|s| {
+        if let Some(shown) = s.all.get_mut(&id) {
+            shown.took = took;
+            shown.meshes = meshes;
+        }
+    });
+    None
+}
+
 /// Makes the shapes drawn on `layer` since `first` into triangles, in their
 /// place, and gives those back; `None` when it can't be done.
 fn meshes_since(
@@ -637,4 +758,62 @@ fn meshes_since(
         }
     });
     Some(meshes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(
+        ctx: &egui::Context,
+        pointer: Option<Pos2>,
+        said: &str,
+        drawn: &mut usize,
+    ) -> Vec<(Rect, egui::Mesh)> {
+        let mut events = Vec::new();
+        if let Some(p) = pointer {
+            events.push(egui::Event::PointerMoved(p));
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            egui::Area::new(egui::Id::new("bar")).fixed_pos(Pos2::new(10.0, 10.0)).show(ui.ctx(), |ui| {
+                same(ui, egui::Id::new("bar-lines"), said.len() as u64, |ui| {
+                    *drawn += 1;
+                    egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(said));
+                });
+            });
+            check_fonts(ui.ctx());
+        });
+        merged(ctx.tessellate(out.shapes, out.pixels_per_point))
+    }
+
+    #[test]
+    fn what_stays_the_same_is_put_back() {
+        let ctx = egui::Context::default();
+        let away = Some(Pos2::new(700.0, 500.0));
+        let mut drawn = 0;
+        let mut made = Vec::new();
+        for _ in 0..60 {
+            made.push(run(&ctx, away, "Kills: 3", &mut drawn));
+        }
+        assert!(drawn < 20, "drawn {drawn} times");
+        let last = made.last().unwrap();
+        let first = &made[drawn - 1];
+        assert_eq!(first.len(), last.len());
+        for (a, b) in first.iter().zip(last) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1.vertices, b.1.vertices);
+            assert_eq!(a.1.indices, b.1.indices);
+        }
+        let before = drawn;
+        run(&ctx, Some(Pos2::new(20.0, 20.0)), "Kills: 3", &mut drawn);
+        assert_eq!(drawn, before + 1);
+        let before = drawn;
+        run(&ctx, away, "Kills: 44", &mut drawn);
+        assert_eq!(drawn, before + 1);
+    }
 }

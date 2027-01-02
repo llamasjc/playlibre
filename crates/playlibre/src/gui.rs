@@ -4395,70 +4395,78 @@ pub fn hotbar(ui: &egui::Ui, tree: &InstanceTree, tools: &[(InstanceId, bool)]) 
     let mut x = area.center().x - width / 2.0;
     let y = area.bottom() - slot - 22.0;
     let painter = ui.painter();
+    let dark = theme::dark();
     let mut rects = Vec::new();
-    for (i, (tool, held)) in tools.iter().take(9).enumerate() {
+    for (i, (_, held)) in tools.iter().take(9).enumerate() {
         let rect = Rect::from_min_size(Pos2::new(x, y), egui::vec2(slot, slot));
         x += slot + gap;
-        let dark = theme::dark();
-        let face = if *held && !dark { rect.translate(egui::vec2(0.0, -6.0)) } else { rect };
-        if dark {
-            painter.rect_filled(face, 6.0, theme::see_through(25, 27, 29, 170));
-            if *held {
-                painter.rect_stroke(face, 6, Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
-            }
-            painter.text(
-                face.left_top() + egui::vec2(8.0, 8.0),
-                Align2::CENTER_CENTER,
-                (i + 1).to_string(),
-                theme::display_bold(11.0),
-                Color32::WHITE,
-            );
-        } else {
-            theme::soft_shadow(painter, face, 7.0, 80);
-            if *held {
-                let glow = egui::Shadow {
-                    offset: [0, 0],
-                    blur: 16,
-                    spread: 2,
-                    color: theme::see_through(90, 190, 255, 200),
-                };
-                painter.add(glow.as_shape(face, 7));
-            }
-            let tint = if *held {
-                Color32::from_rgba_unmultiplied(214, 238, 255, 240)
-            } else {
-                Color32::from_rgba_unmultiplied(236, 244, 252, 205)
-            };
-            theme::glass(painter, face, 7.0, tint);
-            if *held {
-                painter.rect_stroke(face, 7, Stroke::new(1.5, theme::ACCENT), StrokeKind::Inside);
-            }
-            let tab = face.left_top() + egui::vec2(10.0, 10.0);
-            theme::orb(
-                painter,
-                tab,
-                7.0,
-                if *held { theme::ACCENT } else { Color32::from_rgb(150, 170, 192) },
-            );
-            painter.text(
-                tab,
-                Align2::CENTER_CENTER,
-                (i + 1).to_string(),
-                theme::display_bold(10.0),
-                Color32::WHITE,
-            );
-        }
-        let name = tree.name(*tool).unwrap_or("?");
-        let ink = theme::game_text();
-        let galley = painter.layout(name.to_owned(), theme::display(12.5), ink, slot - 8.0);
-        painter.with_clip_rect(face.shrink(3.0)).galley(
-            face.center() + egui::vec2(-galley.size().x / 2.0, 6.0 - galley.size().y / 2.0),
-            galley,
-            ink,
-        );
-        rects.push((i, face));
+        rects.push((i, if *held && !dark { rect.translate(egui::vec2(0.0, -6.0)) } else { rect }));
     }
+    let names: Vec<(&str, bool)> =
+        tools.iter().take(9).map(|(t, held)| (tree.name(*t).unwrap_or("?"), *held)).collect();
+    let print = (&names, dark, [area.min.x, area.min.y, area.max.x, area.max.y].map(f32::to_bits));
+    let took = rects.iter().fold(Rect::NOTHING, |all, (_, r)| all.union(r.expand(20.0)));
+    let id = egui::Id::new("hotbar");
+    crate::gui_pieces::same_on(ui.ctx(), ui.layer_id(), id, print, area.min, || {
+        for (&(i, face), &(name, held)) in rects.iter().zip(&names) {
+            hotbar_slot(painter, i, face, name, held, dark, slot);
+        }
+        took
+    });
     rects
+}
+
+fn hotbar_slot(painter: &egui::Painter, i: usize, face: Rect, name: &str, held: bool, dark: bool, slot: f32) {
+    use crate::theme;
+    if dark {
+        painter.rect_filled(face, 6.0, theme::see_through(25, 27, 29, 170));
+        if held {
+            painter.rect_stroke(face, 6, Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
+        }
+        painter.text(
+            face.left_top() + egui::vec2(8.0, 8.0),
+            Align2::CENTER_CENTER,
+            (i + 1).to_string(),
+            theme::display_bold(11.0),
+            Color32::WHITE,
+        );
+    } else {
+        theme::soft_shadow(painter, face, 7.0, 80);
+        if held {
+            let glow = egui::Shadow {
+                offset: [0, 0],
+                blur: 16,
+                spread: 2,
+                color: theme::see_through(90, 190, 255, 200),
+            };
+            painter.add(glow.as_shape(face, 7));
+        }
+        let tint = if held {
+            Color32::from_rgba_unmultiplied(214, 238, 255, 240)
+        } else {
+            Color32::from_rgba_unmultiplied(236, 244, 252, 205)
+        };
+        theme::glass(painter, face, 7.0, tint);
+        if held {
+            painter.rect_stroke(face, 7, Stroke::new(1.5, theme::ACCENT), StrokeKind::Inside);
+        }
+        let tab = face.left_top() + egui::vec2(10.0, 10.0);
+        theme::orb(painter, tab, 7.0, if held { theme::ACCENT } else { Color32::from_rgb(150, 170, 192) });
+        painter.text(
+            tab,
+            Align2::CENTER_CENTER,
+            (i + 1).to_string(),
+            theme::display_bold(10.0),
+            Color32::WHITE,
+        );
+    }
+    let ink = theme::game_text();
+    let galley = painter.layout(name.to_owned(), theme::display(12.5), ink, slot - 8.0);
+    painter.with_clip_rect(face.shrink(3.0)).galley(
+        face.center() + egui::vec2(-galley.size().x / 2.0, 6.0 - galley.size().y / 2.0),
+        galley,
+        ink,
+    );
 }
 
 #[cfg(test)]

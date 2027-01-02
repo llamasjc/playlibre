@@ -32,7 +32,7 @@ pub fn join_when_ready(url: String) {
     crate::wake::idle(false);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ChatLevel {
     #[default]
     Guest,
@@ -911,24 +911,31 @@ fn chat(ui: &mut egui::Ui, web: &mut Web, session: &mut playlibre_engine::PlaySe
                 return;
             }
             let fill = theme::see_through(20, 24, 30, if open { 190 } else { 140 });
-            egui::Frame::popup(ui.style()).fill(fill).show(ui, |ui| {
+            let lines = |ui: &mut egui::Ui| {
                 ui.set_width(width - 16.0);
-                for (who, text) in recent.into_iter().rev() {
+                for (who, text) in recent.iter().rev() {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(format!("{who}:"))
                                 .strong()
-                                .color(crate::game_menu::name_colour(&who)),
+                                .color(crate::game_menu::name_colour(who)),
                         );
-                        ui.label(RichText::new(level.shown(&text)).color(Color32::WHITE));
+                        ui.label(RichText::new(level.shown(text)).color(Color32::WHITE));
                     });
                 }
                 if hint {
                     ui.label(RichText::new("Sign in to chat").color(Color32::LIGHT_GRAY).size(12.0));
                 }
-                if !open {
-                    return;
-                }
+            };
+            if !open {
+                let print = (&recent, hint, level, fill, width.to_bits(), theme::dark());
+                crate::gui_pieces::same(ui, egui::Id::new("chat-lines"), hash(&print), |ui| {
+                    egui::Frame::popup(ui.style()).fill(fill).show(ui, lines);
+                });
+                return;
+            }
+            egui::Frame::popup(ui.style()).fill(fill).show(ui, |ui| {
+                lines(ui);
                 let field = egui::TextEdit::singleline(&mut web.draft)
                     .char_limit(playlibre_engine::chat::MAX_CHAT)
                     .hint_text("Chat")
@@ -958,31 +965,59 @@ fn top_bar(ctx: &egui::Context, web: &mut Web, view: egui::Rect, chat: bool) {
         view.min + egui::vec2(10.0, 10.0),
         egui::vec2(BAR * count + 8.0, BAR + 8.0),
     );
+    let full = full_screen(ctx);
+    let print = hash(&(
+        chat,
+        web.chat_open,
+        full,
+        theme::dark(),
+        [bar.min.x, bar.min.y, bar.max.x, bar.max.y].map(f32::to_bits),
+    ));
     egui::Area::new("game-menu-button".into()).fixed_pos(bar.min).show(ctx, |ui| {
-        theme::hud_back(ui.painter(), bar);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(bar.shrink(4.0)), |ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.horizontal(|ui| {
-                if theme::hud_button(ui, icon::LIST, "Menu", false, BAR).clicked() {
-                    web.paused = true;
-                    web.tab = MenuTab::Players;
-                }
-                if chat && theme::hud_button(ui, icon::CHAT_CIRCLE, "Chat", web.chat_open, BAR).clicked() {
-                    web.chat_open = !web.chat_open;
-                    web.focus_chat = web.chat_open;
-                }
-                let full = full_screen();
-                let glyph = if full { icon::CORNERS_IN } else { icon::CORNERS_OUT };
-                if theme::hud_button(ui, glyph, "Full screen", full, BAR).clicked() {
-                    set_full_screen(!full);
-                }
-            });
+        crate::gui_pieces::same(ui, egui::Id::new("game-menu-bar"), print, |ui| {
+            top_bar_buttons(ui, web, bar, chat, full)
         });
     });
 }
 
-fn full_screen() -> bool {
-    web_sys::window().and_then(|w| w.document()).and_then(|d| d.fullscreen_element()).is_some()
+fn top_bar_buttons(ui: &mut egui::Ui, web: &mut Web, bar: egui::Rect, chat: bool, full: bool) {
+    theme::hud_back(ui.painter(), bar);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(bar.shrink(4.0)), |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.horizontal(|ui| {
+            if theme::hud_button(ui, icon::LIST, "Menu", false, BAR).clicked() {
+                web.paused = true;
+                web.tab = MenuTab::Players;
+            }
+            if chat && theme::hud_button(ui, icon::CHAT_CIRCLE, "Chat", web.chat_open, BAR).clicked() {
+                web.chat_open = !web.chat_open;
+                web.focus_chat = web.chat_open;
+            }
+            let glyph = if full { icon::CORNERS_IN } else { icon::CORNERS_OUT };
+            if theme::hud_button(ui, glyph, "Full screen", full, BAR).clicked() {
+                set_full_screen(!full);
+            }
+        });
+    });
+}
+
+fn hash(of: &impl std::hash::Hash) -> u64 {
+    use std::hash::BuildHasher;
+    foldhash::fast::FixedState::with_seed(0x53).hash_one(of)
+}
+
+fn full_screen(ctx: &egui::Context) -> bool {
+    thread_local! {
+        static FULL: std::cell::Cell<(egui::Rect, bool)> = const { std::cell::Cell::new((egui::Rect::NOTHING, false)) };
+    }
+    let size = ctx.viewport_rect();
+    let (was, full) = FULL.get();
+    if was == size {
+        return full;
+    }
+    let full = web_sys::window().and_then(|w| w.document()).and_then(|d| d.fullscreen_element()).is_some();
+    FULL.set((size, full));
+    full
 }
 
 fn set_full_screen(on: bool) {
@@ -1185,63 +1220,74 @@ fn player_list(ui: &mut egui::Ui, tree: &InstanceTree, me: Option<InstanceId>) {
     }
     let me = me.and_then(|p| tree.name(p).ok());
     let rect = ui.max_rect();
+    let teams: Vec<_> =
+        rows.iter().filter_map(|r| r.2).map(|t| crate::game_menu::team_colour(tree, t)).collect();
+    let print = hash(&(
+        &*list,
+        &teams,
+        me,
+        theme::dark(),
+        [rect.right(), rect.top(), rect.height()].map(f32::to_bits),
+    ));
     egui::Area::new(egui::Id::new("leaderboard"))
         .fixed_pos(egui::pos2(rect.right() - 12.0, rect.top() + 12.0))
         .pivot(egui::Align2::RIGHT_TOP)
         .show(ui.ctx(), |ui| {
-            theme::game_style(ui);
-            let fill = if theme::dark() {
-                theme::see_through(25, 27, 29, 180)
-            } else {
-                theme::see_through(248, 252, 255, 230)
-            };
-            egui::Frame::popup(ui.style()).fill(fill).show(ui, |ui| {
-                egui::ScrollArea::vertical().max_height(rect.height() * 0.6).show(ui, |ui| {
-                    egui::Grid::new("leaderboard-grid").spacing([16.0, 4.0]).show(ui, |ui| {
-                        if !columns.is_empty() {
-                            ui.label("");
-                            for c in columns {
-                                ui.label(RichText::new(c).strong().color(theme::game_heading()));
-                            }
-                            ui.end_row();
-                        }
-                        let mut last_team = None;
-                        for (name, stats, team) in rows {
-                            if *team != last_team {
-                                last_team = *team;
-                                let (label, color) = match team {
-                                    Some(t) => (
-                                        tree.name(*t).unwrap_or("?").to_owned(),
-                                        crate::game_menu::team_colour(tree, *t).unwrap_or(Color32::WHITE),
-                                    ),
-                                    None => ("Neutral".to_owned(), theme::game_muted()),
-                                };
-                                ui.label(RichText::new(label).strong().color(color));
+            crate::gui_pieces::same(ui, egui::Id::new("leaderboard-rows"), print, |ui| {
+                theme::game_style(ui);
+                let fill = if theme::dark() {
+                    theme::see_through(25, 27, 29, 180)
+                } else {
+                    theme::see_through(248, 252, 255, 230)
+                };
+                egui::Frame::popup(ui.style()).fill(fill).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(rect.height() * 0.6).show(ui, |ui| {
+                        egui::Grid::new("leaderboard-grid").spacing([16.0, 4.0]).show(ui, |ui| {
+                            if !columns.is_empty() {
+                                ui.label("");
+                                for c in columns {
+                                    ui.label(RichText::new(c).strong().color(theme::game_heading()));
+                                }
                                 ui.end_row();
                             }
-                            let mine = me == Some(name.as_str());
-                            let text = RichText::new(name).color(if theme::dark() {
-                                theme::CORE_TEXT
-                            } else if mine {
-                                theme::ACCENT_DEEP
-                            } else {
-                                theme::TEXT
-                            });
-                            ui.label(if mine { text.strong() } else { text });
-                            for c in columns {
-                                let v = stats
-                                    .iter()
-                                    .find(|(n, _)| n == c)
-                                    .map(|(_, v)| v.as_str())
-                                    .unwrap_or("-");
-                                ui.label(RichText::new(v).color(if theme::dark() {
+                            let mut last_team = None;
+                            for (name, stats, team) in rows {
+                                if *team != last_team {
+                                    last_team = *team;
+                                    let (label, color) = match team {
+                                        Some(t) => (
+                                            tree.name(*t).unwrap_or("?").to_owned(),
+                                            crate::game_menu::team_colour(tree, *t).unwrap_or(Color32::WHITE),
+                                        ),
+                                        None => ("Neutral".to_owned(), theme::game_muted()),
+                                    };
+                                    ui.label(RichText::new(label).strong().color(color));
+                                    ui.end_row();
+                                }
+                                let mine = me == Some(name.as_str());
+                                let text = RichText::new(name).color(if theme::dark() {
                                     theme::CORE_TEXT
+                                } else if mine {
+                                    theme::ACCENT_DEEP
                                 } else {
-                                    theme::AMBER
-                                }));
+                                    theme::TEXT
+                                });
+                                ui.label(if mine { text.strong() } else { text });
+                                for c in columns {
+                                    let v = stats
+                                        .iter()
+                                        .find(|(n, _)| n == c)
+                                        .map(|(_, v)| v.as_str())
+                                        .unwrap_or("-");
+                                    ui.label(RichText::new(v).color(if theme::dark() {
+                                        theme::CORE_TEXT
+                                    } else {
+                                        theme::AMBER
+                                    }));
+                                }
+                                ui.end_row();
                             }
-                            ui.end_row();
-                        }
+                        });
                     });
                 });
             });
