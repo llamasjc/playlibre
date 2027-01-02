@@ -226,6 +226,7 @@ fn pump() {
     #[cfg(target_feature = "atomics")]
     crate::threads::pump();
     playlibre_engine::offload::compile_scripts();
+    crate::worker::tidy();
 }
 
 fn step() {

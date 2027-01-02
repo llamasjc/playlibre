@@ -11,6 +11,9 @@ use wasm_bindgen::prelude::*;
 
 type Done = Rc<RefCell<[VecDeque<Vec<u8>>; 1]>>;
 
+const IDLE: f64 = 20_000.0;
+const TIDY: f64 = 1000.0;
+
 #[derive(Default)]
 pub struct Slot {
     out: RefCell<Option<Option<Vec<u8>>>>,
@@ -40,12 +43,23 @@ impl Future for Wait {
     }
 }
 
+type Handlers = (Closure<dyn FnMut(web_sys::MessageEvent)>, Closure<dyn FnMut()>);
+
 struct Page {
-    worker: web_sys::Worker,
+    worker: RefCell<web_sys::Worker>,
     busy: Cell<u32>,
     queued: Cell<u32>,
     dead: Cell<bool>,
+    resting: Cell<bool>,
+    idle_since: Cell<f64>,
     calls: RefCell<HashMap<u32, Rc<Slot>>>,
+    handlers: RefCell<Option<Handlers>>,
+}
+
+impl Page {
+    fn up(&self) -> bool {
+        !self.dead.get() && !self.resting.get()
+    }
 }
 
 #[derive(Default)]
@@ -54,16 +68,64 @@ struct Pool {
     done: Done,
     lost: Rc<Cell<bool>>,
     next: Cell<u32>,
+    tidied: Cell<f64>,
 }
 
 impl Pool {
     fn page(&self) -> Option<&Rc<Page>> {
-        self.pages.iter().filter(|p| !p.dead.get()).min_by_key(|p| p.busy.get())
+        let page = self.pages.iter().filter(|p| p.up()).min_by_key(|p| p.busy.get());
+        if page.is_none_or(|p| p.busy.get() > 0)
+            && let Some(resting) = self.pages.iter().find(|p| p.resting.get() && !p.dead.get())
+            && self.wake(resting)
+        {
+            return Some(resting);
+        }
+        page
+    }
+
+    fn wake(&self, page: &Rc<Page>) -> bool {
+        let Some(worker) = spawn() else { return false };
+        *page.worker.borrow_mut() = worker;
+        page.resting.set(false);
+        page.idle_since.set(crate::wake::now());
+        listen(page, &self.done, &self.lost);
+        true
+    }
+
+    fn tidy(&self) {
+        let now = crate::wake::now();
+        if now - self.tidied.get() < TIDY {
+            return;
+        }
+        self.tidied.set(now);
+        let mut up = self.pages.iter().filter(|p| p.up()).count();
+        for page in &self.pages {
+            if up > 1 && page.up() && page.busy.get() == 0 && now - page.idle_since.get() > IDLE {
+                page.worker.borrow().terminate();
+                page.handlers.borrow_mut().take();
+                page.resting.set(true);
+                up -= 1;
+            }
+        }
     }
 }
 
+thread_local! {
+    static POOL: RefCell<Option<Rc<Pool>>> = const { RefCell::new(None) };
+}
+
+pub fn tidy() {
+    POOL.with_borrow(|pool| pool.as_ref().map(|pool| pool.tidy()));
+}
+
+fn spawn() -> Option<web_sys::Worker> {
+    let window = web_sys::window()?;
+    let spawn = js_sys::Reflect::get(&window, &"playlibreWorker".into()).ok()?;
+    spawn.dyn_ref::<js_sys::Function>()?.call0(&window).ok()?.dyn_into().ok()
+}
+
 fn post(page: &Page, message: &js_sys::Array, bytes: &js_sys::Uint8Array) -> bool {
-    page.worker.post_message_with_transfer(message, &js_sys::Array::of1(&bytes.buffer())).is_ok()
+    page.worker.borrow().post_message_with_transfer(message, &js_sys::Array::of1(&bytes.buffer())).is_ok()
 }
 
 impl offload::Worker for Pool {
@@ -130,6 +192,9 @@ fn listen(page: &Rc<Page>, done: &Done, lost: &Rc<Cell<bool>>) {
             let id = js_sys::Reflect::get(&data, &2.into()).ok().and_then(|i| i.as_f64());
             let (Some(kind), Some(bytes)) = (kind, bytes) else { return die() };
             page.busy.set(page.busy.get().saturating_sub(1));
+            if page.busy.get() == 0 {
+                page.idle_since.set(crate::wake::now());
+            }
             if let Some(id) = id {
                 let slot = page.calls.borrow_mut().remove(&(id as u32));
                 if let Some(slot) = slot {
@@ -143,11 +208,11 @@ fn listen(page: &Rc<Page>, done: &Done, lost: &Rc<Cell<bool>>) {
             }
         })
     };
-    page.worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
-    on_message.forget();
     let on_error = Closure::<dyn FnMut()>::new(die);
-    page.worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
-    on_error.forget();
+    let worker = page.worker.borrow();
+    worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+    worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    *page.handlers.borrow_mut() = Some((on_message, on_error));
 }
 
 pub fn setup() {
@@ -158,17 +223,22 @@ pub fn setup() {
     for worker in workers.iter() {
         let Ok(worker) = worker.dyn_into::<web_sys::Worker>() else { continue };
         let page = Rc::new(Page {
-            worker,
+            worker: RefCell::new(worker),
             busy: Cell::new(0),
             queued: Cell::new(0),
             dead: Cell::new(false),
+            resting: Cell::new(false),
+            idle_since: Cell::new(crate::wake::now()),
             calls: RefCell::default(),
+            handlers: RefCell::default(),
         });
         listen(&page, &pool.done, &pool.lost);
         pool.pages.push(page);
     }
     if !pool.pages.is_empty() {
-        offload::set_worker(Rc::new(pool));
+        let pool = Rc::new(pool);
+        POOL.set(Some(pool.clone()));
+        offload::set_worker(pool);
     }
 }
 

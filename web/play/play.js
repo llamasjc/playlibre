@@ -348,12 +348,15 @@ async function fetchOnce(name, again, signal) {
 
 function startWorker(url, wasm) {
   const count = Math.max(1, Math.min(8, (navigator.hardwareConcurrency || 2) - 1));
+  window.playlibreWorker = () => {
+    const worker = new Worker('/play/worker.js', { type: 'module' });
+    worker.postMessage({ url, wasm });
+    return worker;
+  };
   window.playlibreWorkers = [];
   for (let i = 0; i < count; i++) {
     try {
-      const worker = new Worker('/play/worker.js', { type: 'module' });
-      worker.postMessage({ url, wasm });
-      window.playlibreWorkers.push(worker);
+      window.playlibreWorkers.push(window.playlibreWorker());
     } catch {}
   }
 }
