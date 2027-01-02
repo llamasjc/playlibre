@@ -43,6 +43,10 @@ zstd = "0.13"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "hostname", "rustls-tls"] }
 rustrict = "0.7"
 # Game icons and screenshots, drawn again at a set size before they are kept.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+ring = "0.17"
+webpki-roots = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [lints]

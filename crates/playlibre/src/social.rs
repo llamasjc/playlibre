@@ -29,6 +29,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(4);
 const LOOKS: u32 = 15;
 
 const PICKS_EVERY: Duration = Duration::from_secs(30);
+const PUSH_EVERY: Duration = Duration::from_secs(20);
+const PUSH_RETRY: Duration = Duration::from_secs(600);
 
 /// A game by title, with its id when it has one: a published game's id, or
 /// `starter:<name>` for a starter game.
@@ -130,6 +132,9 @@ pub struct Social {
     pub party_status: Option<Result<String, String>>,
     party_changed: Slot<(PartyView, String)>,
     followed: Option<String>,
+    push_sent: Option<(String, String)>,
+    push_at: Option<Instant>,
+    push_slot: Slot<()>,
 }
 
 impl Social {
@@ -265,6 +270,7 @@ impl Platform {
             self.look_for_joined();
         }
         self.send_presence(playing);
+        self.send_push_token();
     }
 
     /// Finds the joined server on the Hub's list when it wasn't there yet.
@@ -316,6 +322,64 @@ impl Platform {
                 (charts, for_you)
             });
             *out.lock().unwrap() = Some(result);
+        });
+    }
+
+    fn send_push_token(&mut self) {
+        let social = &mut self.social;
+        if let Some(result) = social.push_slot.lock().unwrap().take()
+            && result.is_err()
+        {
+            social.push_sent = None;
+            social.push_at = Some(Instant::now() + PUSH_RETRY - PUSH_EVERY);
+        }
+        if social.push_at.is_some_and(|at| at.elapsed() < PUSH_EVERY) {
+            return;
+        }
+        social.push_at = Some(Instant::now());
+        let Some(player_id) = self.account.as_ref().map(|a| a.player_id.clone()) else { return };
+        let Some((platform, token)) = crate::push::token() else { return };
+        let sent = Some((player_id, token.clone()));
+        if self.social.push_sent == sent {
+            return;
+        }
+        self.social.push_sent = sent;
+        self.push_device(platform, token, true, Some(self.social.push_slot.clone()));
+    }
+
+    /// Stops notifications on this phone for the account signed in now.
+    pub fn push_off(&mut self) {
+        if self.social.push_sent.take().is_some()
+            && let Some((platform, token)) = crate::push::token()
+        {
+            self.push_device(platform, token, false, None);
+        }
+    }
+
+    fn push_device(
+        &mut self,
+        platform: playlibre_hub::PushPlatform,
+        token: String,
+        on: bool,
+        out: Option<Slot<()>>,
+    ) {
+        let time = self.social.clock.stamp();
+        let client = self.client();
+        let Ok(me) = crate::identity() else { return };
+        let mut device = playlibre_hub::PushDevice {
+            player_id: me.player_id(),
+            platform,
+            token,
+            on,
+            time,
+            signature: String::new(),
+        };
+        device.signature = me.sign(&playlibre_hub::push_message(&device));
+        std::thread::spawn(move || {
+            let result = client.push_device(&device);
+            if let Some(out) = out {
+                *out.lock().unwrap() = Some(result);
+            }
         });
     }
 

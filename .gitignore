@@ -4,5 +4,6 @@ target/
 packaging/android/.gradle/
 packaging/android/app/build/
 packaging/android/app/src/main/jniLibs/
+packaging/android/app/google-services.json
 # The browser player, built by packaging/web/build-player.sh
 web/player/

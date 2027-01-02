@@ -2350,6 +2350,7 @@ impl Platform {
                 }
             }
             if let Some((id, name)) = picked {
+                self.push_off();
                 let said = crate::accounts::switch_to(&id).map(|()| format!("Switched to {name}."));
                 self.account_changed(said);
             }
@@ -2362,6 +2363,7 @@ impl Platform {
                     )
                     .clicked()
             {
+                self.push_off();
                 let said = crate::accounts::sign_out(Some(&name)).map(|()| {
                     format!("Signed out of {name}. Make a new account below, or sign in to another one.")
                 });

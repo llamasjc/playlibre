@@ -186,6 +186,8 @@ pub fn delete_account(db: &Connection, player_id: &str) -> Result<(), String> {
         "played",
         "playtime",
         "presence",
+        "push_devices",
+        "push_queue",
         "rating_clock",
         "recovery_codes",
         "resets",

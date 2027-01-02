@@ -7345,6 +7345,7 @@ version = "0.1.78"
 dependencies = [
  "bevy",
  "bevy_egui",
+ "block2 0.5.1",
  "cpal",
  "data-encoding",
  "ed25519-dalek",
@@ -7353,6 +7354,7 @@ dependencies = [
  "jni 0.21.1",
  "libc",
  "mimalloc",
+ "objc2 0.5.3",
  "playlibre-analyze",
  "playlibre-avatar",
  "playlibre-engine",
@@ -7452,7 +7454,10 @@ dependencies = [
  "playlibre-avatar",
  "playlibre-bus",
  "playlibre-instance",
+ "reqwest",
+ "ring",
  "rusqlite",
+ "rustls",
  "rustrict",
  "serde",
  "serde_json",
@@ -7462,6 +7467,7 @@ dependencies = [
  "tower",
  "tower-http",
  "ureq",
+ "webpki-roots",
  "zstd",
 ]
 
@@ -8258,6 +8264,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",

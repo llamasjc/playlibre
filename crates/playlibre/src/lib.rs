@@ -116,6 +116,8 @@ mod private_join;
 #[cfg(feature = "app")]
 mod profiler;
 #[cfg(feature = "app")]
+mod push;
+#[cfg(feature = "app")]
 mod render_scale;
 #[cfg(feature = "app")]
 mod report;
@@ -894,6 +896,8 @@ fn open(args: Vec<String>) {
             .after(bevy_egui::EguiPreUpdateSet::ProcessInput)
             .before(bevy_egui::EguiPreUpdateSet::BeginPass),
     );
+    #[cfg(target_os = "ios")]
+    app.add_systems(Startup, push::start);
     #[cfg(target_os = "ios")]
     app.add_systems(
         PreUpdate,

@@ -188,6 +188,7 @@ pub fn cli(args: &[String], default_data: &Path) -> Result<(), String> {
         relay_url: flags.get("--relay-url").map(|u| u.trim().trim_end_matches('/').to_owned()),
         scanner: crate::Scanner::from_env(),
         owners_need_two_step: true,
+        push: crate::Push::from_env()?,
         ..Default::default()
     };
     match words.as_slice() {

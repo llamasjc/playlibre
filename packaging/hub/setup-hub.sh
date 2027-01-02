@@ -215,6 +215,10 @@ if [ ! -f /etc/playlibre/mail.conf ]; then
 #PLAYLIBRE_MAIL_FROM=PlayLibre <no-reply@playlibre.net>
 #PLAYLIBRE_MODERATION_KEY=your-openai-key
 #PLAYLIBRE_PHOTODNA_KEY=your-photodna-key
+#PLAYLIBRE_FCM_KEY=/etc/playlibre/firebase.json
+#PLAYLIBRE_APNS_KEY=/etc/playlibre/apns.p8
+#PLAYLIBRE_APNS_KEY_ID=ABC123DEFG
+#PLAYLIBRE_APNS_TEAM_ID=ABCDE12345
 MAIL
 fi
 

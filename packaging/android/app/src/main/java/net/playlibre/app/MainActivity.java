@@ -1,7 +1,9 @@
 package net.playlibre.app;
 
+import android.Manifest;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Process;
@@ -19,6 +21,8 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.google.androidgamesdk.GameActivity;
+import com.google.firebase.FirebaseApp;
+import com.google.firebase.messaging.FirebaseMessaging;
 
 /**
  * PlayLibre's window: the game fills the whole screen, under the notch too,
@@ -40,6 +44,7 @@ public class MainActivity extends GameActivity {
             view = view.getParent() instanceof View ? (View) view.getParent() : null;
         }
         hideSystemBars();
+        startPush();
     }
 
     /**
@@ -114,6 +119,17 @@ public class MainActivity extends GameActivity {
         }
         File place = new File(getExternalFilesDir(null), "test.rbxl");
         return place.isFile() ? place.getPath() : null;
+    }
+
+    private void startPush() {
+        if (FirebaseApp.getApps(this).isEmpty()) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 1);
+        }
+        FirebaseMessaging.getInstance().getToken().addOnSuccessListener(token -> PushService.keep(this, token));
     }
 
     private void fillCutout() {

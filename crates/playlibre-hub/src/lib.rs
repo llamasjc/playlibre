@@ -107,9 +107,11 @@ mod filter;
 mod fleet;
 mod follows;
 mod github;
+mod push;
 pub use fleet::{
     FleetOptions, PlayAnswer, PlayRequest, RegionInfo, RegionOrders, RegionPoll, RegionStart, play_message,
 };
+pub use push::{Push, PushDevice, PushPlatform, PushSent, push_message};
 mod regions;
 pub use follows::{
     FollowChange, FollowKind, Following, MAX_FOLLOWS, Notification, Notifications, NotificationsSeen,
@@ -300,6 +302,7 @@ pub struct HubOptions {
     pub relay_url: Option<String>,
     pub scanner: Option<Scanner>,
     pub owners_need_two_step: bool,
+    pub push: Push,
 }
 
 /// How often hosts should announce themselves.
@@ -1064,6 +1067,13 @@ struct Hub {
     stripe: Option<Arc<Stripe>>,
     scanner: Option<Arc<Scanner>>,
     owner_rule: owner::OwnerRule,
+    push: Arc<Push>,
+}
+
+impl FromRef<Hub> for Arc<Push> {
+    fn from_ref(hub: &Hub) -> Arc<Push> {
+        hub.push.clone()
+    }
 }
 
 impl FromRef<Hub> for Option<Arc<Moderation>> {
@@ -1287,6 +1297,7 @@ pub fn open_db(path: Option<&Path>) -> Result<Connection, String> {
     products::create_tables(&db)?;
     media::create_tables(&db)?;
     follows::create_tables(&db)?;
+    push::create_tables(&db)?;
     places::create_tables(&db)?;
     community::create_tables(&db)?;
     copyright::create_tables(&db)?;
@@ -1349,7 +1360,9 @@ fn build(db: Connection, options: HubOptions) -> (Router, Db) {
         stripe: options.stripe.map(Arc::new),
         scanner: options.scanner.map(Arc::new),
         owner_rule: owner::OwnerRule(options.owners_need_two_step),
+        push: Arc::new(options.push),
     };
+    push::start(&hub.db, hub.push.clone());
     {
         let db = hub.db.clone();
         std::thread::spawn(move || {
@@ -1511,6 +1524,7 @@ fn build(db: Connection, options: HubOptions) -> (Router, Db) {
         .route("/followers/{kind}/{target}", get(follows::get_followers))
         .route("/notifications/{id}", get(follows::get_notifications))
         .route("/notifications/seen", post(follows::notifications_seen))
+        .route("/push", post(push::change_device))
         .route("/games/{id}/places", get(places::list_places).post(places::change_place).layer(more_places))
         .route("/places/{id}", get(places::place_info))
         .route("/places/{id}/place", get(places::download_place).layer(squeezed))
@@ -3001,6 +3015,7 @@ pub fn run(addr: SocketAddr, db_path: &Path, options: HubOptions) -> Result<(), 
             }
             _ => println!("No mail settings (PLAYLIBRE_SMTP_HOST): emails are kept, but no codes are sent."),
         }
+        println!("{}", options.push.said());
         println!("Try it from an app on this computer with PLAYLIBRE_HUB=http://127.0.0.1:{}", addr.port());
         let (app, db) = build(db, options);
         store::watch(db, &tokio::runtime::Handle::current());
@@ -3899,6 +3914,10 @@ impl HubClient {
 
     pub fn change_follow(&self, change: &FollowChange) -> Result<Following, String> {
         self.post_signed("/follows", change)
+    }
+
+    pub fn push_device(&self, device: &PushDevice) -> Result<(), String> {
+        self.post_raw("/push", device).map(|_| ())
     }
 
     pub fn following(&self, player_id: &str, time: i64, signature: &str) -> Result<Following, String> {

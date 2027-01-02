@@ -154,6 +154,7 @@ pub(crate) fn notify(db: &Connection, player_id: &str, kind: &str, about: &str, 
              ORDER BY notification_id DESC LIMIT -1 OFFSET ?2)",
         params![player_id, KEEP],
     );
+    crate::push::queue(db, player_id, kind, about, text, link);
 }
 
 /// An account's name, for notification text.

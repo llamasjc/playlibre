@@ -109,6 +109,29 @@ check every message with OpenAI's free moderation API, add
 the Hub. Reported messages show in `playlibre-hub reports`;
 `playlibre-hub remove message <id>` deletes one.
 
+### Push notifications
+
+Phones get friend requests, messages and news of followed games.
+
+- **Android:** in the [Firebase console](https://console.firebase.google.com), add an
+  Android app `net.playlibre.app`, download `google-services.json` and save it as the
+  `GOOGLE_SERVICES_JSON` repository secret. Then **Project settings → Service
+  accounts → Generate new private key**, copy it to `/etc/playlibre/firebase.json`.
+- **iPhone:** in the Apple developer site, turn on **Push Notifications** for
+  `net.playlibre.app` and make the `IOS_PROFILE` provisioning profile again. Under
+  **Keys**, make a key with **Apple Push Notifications service**, copy the `.p8`
+  to `/etc/playlibre/apns.p8`, and note its key id and your team id.
+
+Then `sudo chown playlibre /etc/playlibre/firebase.json /etc/playlibre/apns.p8`,
+`sudo chmod 600` them, add to `/etc/playlibre/mail.conf` and restart the Hub:
+
+```sh
+PLAYLIBRE_FCM_KEY=/etc/playlibre/firebase.json
+PLAYLIBRE_APNS_KEY=/etc/playlibre/apns.p8
+PLAYLIBRE_APNS_KEY_ID=ABC123DEFG
+PLAYLIBRE_APNS_TEAM_ID=ABCDE12345
+```
+
 ### Buying Credits
 
 Players buy Credits with Stripe Checkout. Until it is set up, the Hub sells none.
