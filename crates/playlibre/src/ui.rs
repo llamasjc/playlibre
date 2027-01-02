@@ -402,7 +402,9 @@ pub fn editor_ui(
         && let Some(info) = adapter
     {
         editor.graphics_adapter = format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type);
-        log(engine, LogLevel::Info, format!("Graphics: {}", editor.graphics_adapter));
+        let safe = crate::graphics::safe_level();
+        let safe = if safe > 0 { format!(", safe {safe}") } else { String::new() };
+        log(engine, LogLevel::Info, format!("Graphics: {}{safe}", editor.graphics_adapter));
         let integrated = format!("{:?}", info.device_type) == "IntegratedGpu";
         if !crate::MOBILE
             && playlibre_engine::view::slow_card(&info.name, integrated)
@@ -416,10 +418,11 @@ pub fn editor_ui(
             asks.quality = quality.clone();
         }
         if crate::MOBILE
-            && playlibre_engine::view::low_end_phone(
-                &info.name,
-                crate::debugging::memory().map_or(0, |(total, _)| (total * 1_073_741_824.0) as u64),
-            )
+            && (crate::graphics::safe_level() > 0
+                || playlibre_engine::view::low_end_phone(
+                    &info.name,
+                    crate::debugging::memory().map_or(0, |(total, _)| (total * 1_073_741_824.0) as u64),
+                ))
             && let Some(q) = quality.as_mut()
         {
             q.low_end();

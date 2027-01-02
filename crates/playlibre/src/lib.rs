@@ -805,7 +805,11 @@ fn open(args: Vec<String>) {
             .set(background_threads())
             // PlayLibre has its own ways of doing what these are for, and
             // their systems would run every frame with nothing to do.
-            .set(bevy::pbr::PbrPlugin { gltf_enable_standard_materials: false, ..default() })
+            .set(bevy::pbr::PbrPlugin {
+                gltf_enable_standard_materials: false,
+                use_gpu_instance_buffer_builder: graphics::safe_level() == 0,
+                ..default()
+            })
             .disable::<bevy::gltf::GltfPlugin>()
             .disable::<bevy::animation::AnimationPlugin>()
             .disable::<bevy::text::TextPlugin>()

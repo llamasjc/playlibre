@@ -15,17 +15,25 @@ use bevy::prelude::World;
 use bevy::render::RenderPlugin;
 use bevy::render::error_handler::{ErrorType, RenderError, RenderErrorHandler, RenderErrorPolicy};
 use bevy::render::settings::{Backends, RenderCreation, WgpuLimits, WgpuSettings};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Bevy's renderer, set up for this device.
 pub fn render_plugin() -> RenderPlugin {
-    RenderPlugin { render_creation: creation(), ..Default::default() }
+    if cfg!(target_os = "android") {
+        SAFE.store(read_level(), Ordering::Relaxed);
+    }
+    RenderPlugin {
+        render_creation: creation(),
+        synchronous_pipeline_compilation: safe_level() > 0,
+        ..Default::default()
+    }
 }
 
 fn creation() -> RenderCreation {
     if cfg!(target_os = "android") {
         let _ = std::fs::remove_file(crate::server::data_dir().join("opengl"));
     }
-    let mut settings = settings(cfg!(target_os = "android") && !has_vulkan());
+    let mut settings = settings(cfg!(target_os = "android") && (safe_level() >= MOST || !has_vulkan()));
     if cfg!(target_os = "android") && settings.backends.is_none() {
         settings.backends = Some(Backends::VULKAN);
     }
@@ -97,9 +105,80 @@ fn settings(gles_only: bool) -> WgpuSettings {
 }
 
 pub fn note_crash(text: &str) {
-    if cfg!(target_os = "android") && text.contains("vulkan.") {
+    if cfg!(target_os = "android") && driver_crash(text) {
         let _ = std::fs::remove_dir_all(crate::server::data_dir().join("shaders"));
+        save_level(read_level().saturating_add(1).min(MOST));
     }
+}
+
+const MOST: u8 = 3;
+
+const DRIVERS: [&str; 9] = [
+    "vulkan.",
+    "libvulkan",
+    "libllvm-qgl",
+    "libllvm-glnext",
+    "libgsl",
+    "adreno",
+    "libmali",
+    "libGLES",
+    "libEGL",
+];
+
+static SAFE: AtomicU8 = AtomicU8::new(0);
+
+/// How far graphics are stepped down after driver crashes on Android:
+/// 1 builds pipelines one at a time on the render thread, draw data on the
+/// CPU and low graphics, 2 also drops saved shaders, 3 draws with OpenGL ES.
+/// A new version steps back up one.
+pub fn safe_level() -> u8 {
+    SAFE.load(Ordering::Relaxed)
+}
+
+fn driver_crash(text: &str) -> bool {
+    text.starts_with("The graphics card stopped working")
+        || text.lines().next().is_some_and(|l| l.ends_with(" in thread pipelines"))
+        || text.lines().any(|line| {
+            line.starts_with("pipeline ")
+                || frame(line).is_some_and(|place| DRIVERS.iter().any(|d| place.contains(d)))
+        })
+}
+
+fn frame(line: &str) -> Option<&str> {
+    let (tag, place) = line.split_once(' ')?;
+    let digits = tag.strip_prefix('#').or_else(|| tag.strip_prefix('u'))?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(place)
+}
+
+fn level_file() -> std::path::PathBuf {
+    crate::server::data_dir().join("safe-graphics")
+}
+
+fn read_level() -> u8 {
+    let text = std::fs::read_to_string(level_file()).unwrap_or_default();
+    let (level, moved) = level_for(&text, crate::update::VERSION);
+    if moved {
+        save_level(level);
+    }
+    level
+}
+
+fn level_for(text: &str, version: &str) -> (u8, bool) {
+    let mut words = text.split_whitespace();
+    let (Some(saved), Some(level)) = (words.next(), words.next().and_then(|l| l.parse::<u8>().ok())) else {
+        return (0, false);
+    };
+    let level = level.min(MOST);
+    if saved == version { (level, false) } else { (level.saturating_sub(1), true) }
+}
+
+fn save_level(level: u8) {
+    if level == 0 {
+        let _ = std::fs::remove_file(level_file());
+        return;
+    }
+    let _ = std::fs::create_dir_all(crate::server::data_dir());
+    let _ = std::fs::write(level_file(), format!("{} {level}\n", crate::update::VERSION));
 }
 
 /// Whether the device has a Vulkan graphics card. Android's Vulkan library
@@ -229,6 +308,27 @@ mod tests {
     fn a_lost_card_says_why() {
         let text = crash_text(&ErrorType::DeviceLost, " lost \n");
         assert!(text.starts_with("The graphics card stopped working (DeviceLost). lost"));
+    }
+
+    #[test]
+    fn driver_crashes_are_told_apart() {
+        assert!(driver_crash("PlayLibre stopped (SIGSEGV) in thread pipelines\n"));
+        assert!(driver_crash("PlayLibre stopped (SIGSEGV)\n\nversion 1\n#00 libllvm-qgl.so+0x1f2c4\n"));
+        assert!(driver_crash("PlayLibre stopped (SIGSEGV)\n\n#00 0x1\nu03 vulkan.adreno.so+0x88\n"));
+        assert!(driver_crash("PlayLibre stopped (SIGBUS)\npipeline mesh_preprocess\n"));
+        assert!(driver_crash(&crash_text(&ErrorType::DeviceLost, "lost")));
+        assert!(!driver_crash("PlayLibre stopped (SIGSEGV)\n\n#00 libplaylibre.so+0x10\nu00 libc.so+0x4\n"));
+        assert!(!driver_crash("index out of bounds at crates/playlibre/src/ui.rs:10"));
+        assert!(!driver_crash("a pipeline of parts at u3 vulkan."));
+    }
+
+    #[test]
+    fn new_versions_step_back_up() {
+        assert_eq!(level_for("", "1.0"), (0, false));
+        assert_eq!(level_for("1.0 2\n", "1.0"), (2, false));
+        assert_eq!(level_for("0.9 2\n", "1.0"), (1, true));
+        assert_eq!(level_for("1.0 9", "1.0"), (MOST, false));
+        assert_eq!(level_for("1.0 x", "1.0"), (0, false));
     }
 
     #[test]

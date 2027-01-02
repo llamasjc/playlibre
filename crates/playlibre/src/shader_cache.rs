@@ -18,7 +18,7 @@ impl Plugin for ShaderCachePlugin {
     fn finish(&self, app: &mut App) {
         let Some(render) = app.get_sub_app_mut(RenderApp) else { return };
         render.add_systems(Render, follow_look.in_set(RenderSystems::Prepare));
-        if crate::smoke::seconds().is_some() {
+        if crate::smoke::seconds().is_some() || crate::graphics::safe_level() > 1 {
             return;
         }
         let world = render.world_mut();
@@ -72,7 +72,7 @@ fn follow_look(
     }
     let one_thread = adapter.is_some_and(|info| {
         info.backend == wgpu::Backend::Gl || (info.vendor == 0x5143 && !cfg!(target_os = "android"))
-    });
+    }) || crate::graphics::safe_level() > 0;
     pipelines.bypass_change_detection().set_synchronous(one_thread || *sync > 0);
     *sync = sync.saturating_sub(1);
 }
