@@ -7,7 +7,9 @@ use bevy::camera::CameraOutputMode;
 use bevy::core_pipeline::FullscreenShader;
 use bevy::core_pipeline::oit::OrderIndependentTransparencySettings;
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
-use bevy::core_pipeline::tonemapping::{Tonemapping, prepare_view_tonemapping_pipelines};
+use bevy::core_pipeline::tonemapping::{
+    Tonemapping, TonemappingSmooth, TonemappingToOutput, prepare_view_tonemapping_pipelines,
+};
 use bevy::core_pipeline::upscaling::upscaling;
 use bevy::post_process::dof::DepthOfField;
 use bevy::prelude::*;
@@ -51,6 +53,13 @@ pub(crate) fn build(app: &mut App) {
                 .chain()
                 .in_set(RenderSystems::Prepare)
                 .before(prepare_view_tonemapping_pipelines)
+                .ambiguous_with_all(),
+        )
+        .add_systems(
+            Render,
+            take_over
+                .in_set(RenderSystems::Prepare)
+                .after(prepare_view_tonemapping_pipelines)
                 .ambiguous_with_all(),
         )
         .add_systems(Core3d, finish.after(Core3dSystems::PostProcess).before(upscaling));
@@ -136,30 +145,74 @@ struct Finishing {
 }
 
 /// Takes over the copy to the screen, once its pipeline is ready.
+#[allow(clippy::type_complexity)]
 fn prepare(
     mut commands: Commands,
     cache: Res<PipelineCache>,
     mut pipelines: ResMut<SpecializedRenderPipelines<FinishPipeline>>,
     pipeline: Res<FinishPipeline>,
-    mut views: Query<(Entity, &Finish, &ViewTarget, &mut ExtractedCamera)>,
+    mut views: Query<(Entity, &Finish, &mut ViewTarget, &mut ExtractedCamera, Option<&Tonemapping>)>,
+    later: Query<(), NothingLater>,
 ) {
-    for (entity, finish, target, mut camera) in &mut views {
-        commands.entity(entity).remove::<Finishing>();
+    for (entity, finish, mut target, mut camera, tonemapping) in &mut views {
+        commands.entity(entity).remove::<(Finishing, TonemappingSmooth)>();
         if !finish.smooth && finish.sharpness == 0 {
             continue;
         }
-        let CameraOutputMode::Write { blend_state: None, clear_color } = camera.output_mode else { continue };
-        let Some(format) = target.out_texture_view_format() else { continue };
-        if camera.sorted_camera_index_for_target > 0 {
+        if finish.sharpness == 0
+            && camera.hdr
+            && tonemapping.is_some_and(|t| t.is_enabled())
+            && later.contains(entity)
+            && camera.sorted_camera_index_for_target == 0
+            && matches!(camera.output_mode, CameraOutputMode::Write { blend_state: None, .. })
+        {
+            target.end_with_tonemapping();
+            commands.entity(entity).insert(TonemappingSmooth);
             continue;
         }
-        let id = pipelines.specialize(&cache, &pipeline, (*finish, format));
-        if cache.get_render_pipeline(id).is_none() {
-            continue;
-        }
-        camera.output_mode = CameraOutputMode::Skip;
-        commands.entity(entity).insert(Finishing { pipeline: id, clear: clear_color });
+        take(&mut commands, &cache, &mut pipelines, &pipeline, entity, finish, &target, &mut camera);
     }
+}
+
+#[allow(clippy::type_complexity)]
+fn take_over(
+    mut commands: Commands,
+    cache: Res<PipelineCache>,
+    mut pipelines: ResMut<SpecializedRenderPipelines<FinishPipeline>>,
+    pipeline: Res<FinishPipeline>,
+    mut views: Query<
+        (Entity, &Finish, &ViewTarget, &mut ExtractedCamera),
+        (With<TonemappingSmooth>, Without<TonemappingToOutput>),
+    >,
+) {
+    for (entity, finish, target, mut camera) in &mut views {
+        commands.entity(entity).remove::<TonemappingSmooth>();
+        take(&mut commands, &cache, &mut pipelines, &pipeline, entity, finish, target, &mut camera);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn take(
+    commands: &mut Commands,
+    cache: &PipelineCache,
+    pipelines: &mut SpecializedRenderPipelines<FinishPipeline>,
+    pipeline: &FinishPipeline,
+    entity: Entity,
+    finish: &Finish,
+    target: &ViewTarget,
+    camera: &mut ExtractedCamera,
+) {
+    let CameraOutputMode::Write { blend_state: None, clear_color } = camera.output_mode else { return };
+    let Some(format) = target.out_texture_view_format() else { return };
+    if camera.sorted_camera_index_for_target > 0 {
+        return;
+    }
+    let id = pipelines.specialize(cache, pipeline, (*finish, format));
+    if cache.get_render_pipeline(id).is_none() {
+        return;
+    }
+    camera.output_mode = CameraOutputMode::Skip;
+    commands.entity(entity).insert(Finishing { pipeline: id, clear: clear_color });
 }
 
 type NothingLater = (

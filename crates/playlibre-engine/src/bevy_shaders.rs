@@ -31,7 +31,7 @@ const PHONE_SURFACE: [(&str, &str); 5] = [
         "return on.diffuse * (saturate(dot(on.N, L)) * strength / PI) * colour.rgb;",
     ),
     ("const RELIEF: bool = true;", "const RELIEF: bool = false;"),
-    ("for (var i = 0u; i < 4u; i++) {", "for (var i = 0u; i < select(4u, 2u, fine < 0.25); i++) {"),
+    ("for (var i = 0u; i < 4u; i++) {", "for (var i = 0u; i < select(4u, 2u, fine < 0.5); i++) {"),
 ];
 
 fn surface(phone: bool) -> String {
@@ -48,24 +48,13 @@ struct Patch {
     swaps: &'static [(&'static str, &'static str)],
 }
 
-const PATCHES: [Patch; 3] = [
+const PATCHES: [Patch; 2] = [
     Patch {
         mark: "fn F_Schlick_vec(",
         swaps: &[(
             "* pow(1.0 - VdotH, 5.0);",
             "* ((1.0 - VdotH) * (1.0 - VdotH) * (1.0 - VdotH) * (1.0 - VdotH) * (1.0 - VdotH));",
         )],
-    },
-    Patch {
-        mark: "hdr_color = textureSample(hdr_texture, hdr_sampler, in.uv);",
-        swaps: &[
-            ("    output_rgb = powsafe(output_rgb.rgb, 1.0 / 2.2);\n", ""),
-            (
-                "output_rgb = output_rgb + screen_space_dither(in.position.xy);",
-                "output_rgb = max(output_rgb + 2.2 * screen_space_dither(in.position.xy) * sqrt(output_rgb), vec3(0.0));",
-            ),
-            ("    output_rgb = powsafe(output_rgb.rgb, 2.2);\n", ""),
-        ],
     },
     Patch {
         mark: "fn sample_input_3x3_tent(",
@@ -95,7 +84,7 @@ const LEAN_BLOOM: (&str, &str) = (
 fn patched(text: &str, patch: &Patch) -> String {
     let text = text.replace("\r\n", "\n");
     let text = patch.swaps.iter().fold(text, |text, (from, to)| text.replace(from, to));
-    if LEAN && patch.mark == PATCHES[2].mark { text.replace(LEAN_BLOOM.0, LEAN_BLOOM.1) } else { text }
+    if LEAN && patch.mark == PATCHES[1].mark { text.replace(LEAN_BLOOM.0, LEAN_BLOOM.1) } else { text }
 }
 
 pub(crate) fn build(app: &mut App) {

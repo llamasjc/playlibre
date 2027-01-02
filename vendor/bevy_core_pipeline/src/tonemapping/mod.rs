@@ -42,6 +42,9 @@ pub struct TonemappingBloom {
 #[derive(Component, Clone)]
 pub struct TonemappingBloomTexture(pub TextureView);
 
+#[derive(Component, Clone, Copy)]
+pub struct TonemappingSmooth;
+
 pub fn bloom_in_tonemapping(bloom: Option<&TonemappingBloom>, tonemapping: Option<&Tonemapping>) -> bool {
     bloom.is_some_and(|b| b.blend > 0.0) && tonemapping.is_some_and(|t| t.is_enabled())
 }
@@ -192,6 +195,7 @@ pub struct TonemappingPipelineKey {
     tonemapping: Tonemapping,
     flags: TonemappingPipelineKeyFlags,
     bloom: Option<bool>,
+    smooth: bool,
 }
 
 impl SpecializedRenderPipeline for TonemappingPipeline {
@@ -214,6 +218,10 @@ impl SpecializedRenderPipeline for TonemappingPipeline {
             if energy_conserving {
                 shader_defs.push("BLOOM_ENERGY_CONSERVING".into());
             }
+        }
+
+        if key.smooth {
+            shader_defs.push("SMOOTH".into());
         }
 
         if let DebandDither::Enabled = key.deband_dither {
@@ -313,9 +321,9 @@ pub fn init_tonemapping_pipeline(
             (0, uniform_buffer::<ViewUniform>(true)),
             (
                 1,
-                texture_2d(TextureSampleType::Float { filterable: false }),
+                texture_2d(TextureSampleType::Float { filterable: true }),
             ),
-            (2, sampler(SamplerBindingType::NonFiltering)),
+            (2, sampler(SamplerBindingType::Filtering)),
         ),
     );
     let lut_layout_entries = get_lut_bind_group_layout_entries();
@@ -331,7 +339,11 @@ pub fn init_tonemapping_pipeline(
     let bloom_bind_group =
         BindGroupLayoutDescriptor::new("tonemapping_bloom_bind_group_layout", &bloom_entries);
 
-    let sampler = render_device.create_sampler(&SamplerDescriptor::default());
+    let sampler = render_device.create_sampler(&SamplerDescriptor {
+        min_filter: FilterMode::Linear,
+        mag_filter: FilterMode::Linear,
+        ..Default::default()
+    });
     let bloom_sampler = render_device.create_sampler(&SamplerDescriptor {
         min_filter: FilterMode::Linear,
         mag_filter: FilterMode::Linear,
@@ -371,9 +383,12 @@ pub fn prepare_view_tonemapping_pipelines(
         Option<&DebandDither>,
         Option<&TonemappingBloom>,
         Has<TonemappingToOutput>,
+        Has<TonemappingSmooth>,
     )>,
 ) {
-    for (entity, view, target, camera, tonemapping, dither, bloom, to_output) in &mut view_targets {
+    for (entity, view, target, camera, tonemapping, dither, bloom, to_output, smooth) in
+        &mut view_targets
+    {
         if to_output {
             commands.entity(entity).remove::<TonemappingToOutput>();
         }
@@ -402,6 +417,7 @@ pub fn prepare_view_tonemapping_pipelines(
             bloom: bloom
                 .filter(|_| bloom_in_tonemapping(bloom, tonemapping))
                 .map(|b| b.energy_conserving),
+            smooth: false,
         };
         let mut pipeline = pipelines.specialize(&pipeline_cache, &upscaling_pipeline, key);
 
@@ -411,6 +427,7 @@ pub fn prepare_view_tonemapping_pipelines(
             && let CameraOutputMode::Write { clear_color, .. } = camera.output_mode
         {
             key.target_format = format;
+            key.smooth = smooth;
             let last = pipelines.specialize(&pipeline_cache, &upscaling_pipeline, key);
             if pipeline_cache.get_render_pipeline(last).is_some() {
                 pipeline = last;

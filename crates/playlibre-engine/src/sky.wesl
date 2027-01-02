@@ -19,11 +19,19 @@ struct SkyLook {
 @group(3) @binding(0) var<uniform> look: SkyLook;
 
 fn to_srgb(c: half3) -> half3 {
+@if(LEAN) {
+    return sqrt(max(c, half3(0.0)));
+} @else {
     return select(1.055 * pow(c, half3(1.0 / 2.4)) - 0.055, c * 12.92, c <= half3(0.0031308));
+}
 }
 
 fn to_linear(c: half3) -> half3 {
+@if(LEAN) {
+    return c * c;
+} @else {
     return select(pow((c + 0.055) / 1.055, half3(2.4)), c / 12.92, c <= half3(0.04045));
+}
 }
 
 fn sky(dir: vec3<f32>) -> vec3<f32> {

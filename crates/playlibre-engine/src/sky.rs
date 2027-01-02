@@ -116,6 +116,11 @@ impl Material for SkyMaterial {
         {
             target.blend = None;
         }
+        if crate::bevy_shaders::LEAN
+            && let Some(fragment) = descriptor.fragment.as_mut()
+        {
+            fragment.shader_defs.push("LEAN".into());
+        }
         Ok(())
     }
 

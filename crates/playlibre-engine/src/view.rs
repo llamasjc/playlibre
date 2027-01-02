@@ -3240,7 +3240,7 @@ fn auto_quality(
         smooth: quality.smoothing() && !quality.msaa() && !smaa && !temporal,
         sharpness: match quality.sharpen() {
             _ if temporal => 0,
-            false if quality.msaa() || !quality.smoothing() || WEBGL => 0,
+            false if quality.msaa() || !quality.smoothing() || WEB => 0,
             false => 25,
             true => 40,
         },
