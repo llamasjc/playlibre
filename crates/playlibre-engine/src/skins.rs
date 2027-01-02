@@ -22,8 +22,19 @@ pub struct SkinModel {
     pub indices: Vec<u32>,
     pub rough: Vec<Vec<u32>>,
     pub bones: Vec<(String, CFrame)>,
+    pub parents: Vec<Option<u16>>,
     pub size: Vec3,
 }
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Slots {
+    pub bones: Vec<u16>,
+    pub near: Vec<u16>,
+    pub far: Vec<u16>,
+    pub far_used: Vec<bool>,
+}
+
+const SMALL_BONE: f32 = 0.1;
 
 fn pv(v: playlibre_instance::Vec3) -> Vec3 {
     Vec3::new(v.x, v.y, v.z)
@@ -64,6 +75,8 @@ pub fn parse_skinned(bytes: &[u8]) -> Option<SkinModel> {
         let len = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
         String::from_utf8_lossy(&rest[..len]).into_owned()
     };
+    let parents: Vec<Option<u16>> =
+        bones.iter().map(|b| b.parent.get().filter(|p| (*p as usize) < bones.len())).collect();
     let bones: Vec<(String, CFrame)> = bones
         .iter()
         .map(|b| {
@@ -134,6 +147,7 @@ pub fn parse_skinned(bytes: &[u8]) -> Option<SkinModel> {
         indices,
         rough,
         bones,
+        parents,
         size: hi - lo,
     })
 }
@@ -173,6 +187,59 @@ impl SkinModel {
             }
         }
         reaches
+    }
+
+    pub fn slots(&self, reaches: &[f32], scale: Vec3) -> Slots {
+        let n = self.bones.len();
+        let mut weighted = vec![false; n];
+        for (j, w) in self.joints.iter().zip(&self.weights) {
+            for (j, w) in j.iter().zip(w) {
+                if *w > 0.0 && (*j as usize) < n {
+                    weighted[*j as usize] = true;
+                }
+            }
+        }
+        let small = (self.size * scale).max_element() * SMALL_BONE;
+        let fold = |b: usize| -> usize {
+            let mut at = b;
+            for _ in 0..n {
+                if reaches.get(at).copied().unwrap_or(0.0) >= small {
+                    break;
+                }
+                match self.parents.get(at).copied().flatten() {
+                    Some(p) if p as usize != at => at = p as usize,
+                    _ => break,
+                }
+            }
+            at
+        };
+        let to: Vec<usize> = (0..n).map(|b| if weighted[b] { fold(b) } else { b }).collect();
+        let mut needed = vec![false; n];
+        for b in 0..n {
+            if weighted[b] {
+                needed[b] = true;
+                needed[to[b]] = true;
+            }
+        }
+        if !needed.iter().any(|x| *x) && n > 0 {
+            needed[0] = true;
+        }
+        let bones: Vec<u16> = (0..n).filter(|b| needed[*b]).map(|b| b as u16).collect();
+        let mut slot = vec![0u16; n];
+        for (i, b) in bones.iter().enumerate() {
+            slot[*b as usize] = i as u16;
+        }
+        let mut far_used = vec![false; bones.len()];
+        for b in 0..n {
+            if weighted[b] {
+                far_used[slot[to[b]] as usize] = true;
+            }
+        }
+        Slots { near: slot.clone(), far: (0..n).map(|b| slot[to[b]]).collect(), bones, far_used }
+    }
+
+    pub fn joints_for(&self, map: &[u16]) -> Vec<[u16; 4]> {
+        self.joints.iter().map(|j| j.map(|b| map.get(b as usize).copied().unwrap_or(0))).collect()
     }
 
     pub fn to_mesh(&self, scale: Vec3, lift: f32) -> Mesh {
@@ -236,6 +303,8 @@ struct View {
     model: Arc<SkinModel>,
     drawn: Entity,
     joints: Vec<Entity>,
+    slots: Slots,
+    far: bool,
     follows: Vec<Follow>,
     rig: skin::Rig,
     now: Vec<CFrame>,
@@ -405,11 +474,19 @@ pub(crate) fn draw_skins(
         let scale = transform.scale / model.size.max(Vec3::splat(1e-4));
         let lift = skin::layer_lift(&tree, part).unwrap_or(0.0);
         let rest = model.rest(scale);
-        let mesh = meshes.add(model.to_mesh(scale, lift));
+        let reaches = model.reaches(&rest, scale, lift);
+        let slots = model.slots(&reaches, scale);
+        let mut made = model.to_mesh(scale, lift);
+        made.insert_attribute(
+            Mesh::ATTRIBUTE_JOINT_INDEX,
+            VertexAttributeValues::Uint16x4(model.joints_for(&slots.near)),
+        );
+        let mesh = meshes.add(made);
         let inverse = bindposes.add(SkinnedMeshInverseBindposes::from(
-            rest.iter().map(|r| to_mat(*r).inverse()).collect::<Vec<_>>(),
+            slots.bones.iter().map(|b| to_mat(rest[*b as usize]).inverse()).collect::<Vec<_>>(),
         ));
-        let joint_list: Vec<Entity> = rest
+        let joint_list: Vec<Entity> = slots
+            .bones
             .iter()
             .map(|_| commands.spawn((SkinJoint, Transform::IDENTITY, GlobalTransform::IDENTITY)).id())
             .collect();
@@ -427,7 +504,6 @@ pub(crate) fn draw_skins(
             .id();
         let names: Vec<String> = model.bones.iter().map(|(n, _)| n.clone()).collect();
         let follows = skin::bind(&tree, part, &names);
-        let reaches = model.reaches(&rest, scale, lift);
         skins.views.insert(
             entity,
             View {
@@ -436,6 +512,8 @@ pub(crate) fn draw_skins(
                 model,
                 drawn,
                 joints: joint_list,
+                slots,
+                far: false,
                 rig: skin::Rig::new(&tree, &follows),
                 follows,
                 now: Vec::new(),
@@ -477,14 +555,18 @@ pub(crate) fn draw_skins(
             {
                 view.lift = lift;
                 *m = view.model.to_mesh_at(view.scale, lift, view.level);
+                let map = if view.far { &view.slots.far } else { &view.slots.near };
+                m.insert_attribute(
+                    Mesh::ATTRIBUTE_JOINT_INDEX,
+                    VertexAttributeValues::Uint16x4(view.model.joints_for(map)),
+                );
                 view.reaches = view.model.reaches(&view.rest, view.scale, lift);
             }
         }
         let Ok((_, _, appearance, transform, _)) = parts.get(*entity) else { continue };
         let appearance = *appearance;
-        if let Some((at, scale)) = looking
-            && !view.model.rough.is_empty()
-        {
+        let mut refold = false;
+        if let Some((at, scale)) = looking {
             let ratio = at.distance(transform.translation) * scale / transform.scale.max_element().max(0.1);
             let level = level_for(ratio, view.model.rough.len(), view.level);
             if level != view.level
@@ -493,22 +575,44 @@ pub(crate) fn draw_skins(
                 view.level = level;
                 m.insert_indices(Indices::U32(view.model.level(level).to_vec()));
             }
+            let far = eye.is_some() && level_for(ratio, 1, usize::from(view.far)) == 1;
+            if far != view.far
+                && view.slots.near != view.slots.far
+                && let Some(mut m) = meshes.get_mut(&view.mesh)
+            {
+                view.far = far;
+                let map = if far { &view.slots.far } else { &view.slots.near };
+                m.insert_attribute(
+                    Mesh::ATTRIBUTE_JOINT_INDEX,
+                    VertexAttributeValues::Uint16x4(view.model.joints_for(map)),
+                );
+                view.rig.forget();
+                refold = true;
+            }
         }
         let part_cf = cframe_of(transform);
         let part_at = |id: InstanceId| -> Option<CFrame> {
             let e = entities.0.get(&id)?;
             parts.get(*e).ok().map(|(_, _, _, t, _)| cframe_of(t))
         };
-        let due = eye.is_none_or(|e| {
-            crate::thin::due(skins.frame, entity.to_bits(), e.every(part_cf.pos, 4.0)) || view.now.is_empty()
-        });
+        let due = refold
+            || eye.is_none_or(|e| {
+                crate::thin::due(skins.frame, entity.to_bits(), e.every(part_cf.pos, 4.0))
+                    || view.now.is_empty()
+            });
         if due && view.rig.pose(&tree, part_cf, &view.rest, &part_at, &mut view.now) {
             let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
-            for ((j, cf), reach) in view.joints.iter().zip(&view.now).zip(&view.reaches) {
+            for (cf, reach) in view.now.iter().zip(&view.reaches) {
                 if *reach > 0.0 {
                     lo = lo.min(pv(cf.pos) - *reach);
                     hi = hi.max(pv(cf.pos) + *reach);
                 }
+            }
+            for (i, (j, b)) in view.joints.iter().zip(&view.slots.bones).enumerate() {
+                if view.far && !view.slots.far_used[i] {
+                    continue;
+                }
+                let Some(cf) = view.now.get(*b as usize) else { continue };
                 if let Ok((mut t, mut g)) = joints.get_mut(*j) {
                     let fresh = to_transform(*cf);
                     t.set_if_neq(fresh);
@@ -593,6 +697,7 @@ mod tests {
             indices: vec![0, 1, 2, 1, 2, 3],
             rough: vec![vec![0, 1, 3]],
             bones: vec![("Root".into(), CFrame::IDENTITY)],
+            parents: vec![None],
             size: Vec3::ONE,
         };
         assert_eq!(model.level(0).len(), 6);
@@ -600,5 +705,34 @@ mod tests {
         assert_eq!(model.level(5).len(), 3);
         let mesh = model.to_mesh_at(Vec3::ONE, 0.0, 1);
         assert_eq!(mesh.indices().map(|i| i.len()), Some(3));
+    }
+
+    #[test]
+    fn far_skins_fold_small_bones_and_drop_unused_ones() {
+        let at = |x: f32| CFrame::new(iv(Vec3::new(x, 0.0, 0.0)), Rotation::IDENTITY);
+        let model = SkinModel {
+            positions: vec![Vec3::new(-1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.6, 0.0, 0.0)],
+            normals: vec![Vec3::Y; 3],
+            uvs: vec![[0.0; 2]; 3],
+            joints: vec![[0; 4], [1, 0, 0, 0], [2, 0, 0, 0]],
+            weights: vec![[1.0, 0.0, 0.0, 0.0]; 3],
+            indices: vec![0, 1, 2],
+            rough: vec![],
+            bones: vec![
+                ("Root".into(), at(0.0)),
+                ("Arm".into(), at(1.0)),
+                ("Finger".into(), at(1.5)),
+                ("Spare".into(), at(0.0)),
+            ],
+            parents: vec![None, Some(0), Some(1), Some(0)],
+            size: Vec3::splat(4.0),
+        };
+        let rest = model.rest(Vec3::ONE);
+        let slots = model.slots(&model.reaches(&rest, Vec3::ONE, 0.0), Vec3::ONE);
+        assert_eq!(slots.bones, [0, 1, 2]);
+        assert_eq!(slots.near, [0, 1, 2, 0]);
+        assert_eq!(slots.far, [0, 1, 1, 0]);
+        assert_eq!(slots.far_used, [true, true, false]);
+        assert_eq!(model.joints_for(&slots.far)[2], [1, 0, 0, 0]);
     }
 }

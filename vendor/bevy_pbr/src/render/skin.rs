@@ -93,6 +93,17 @@ pub struct SkinUniforms {
     /// We use this as part of our heuristic to decide whether to use
     /// fine-grained change detection.
     total_joints: usize,
+    written: Option<(usize, usize)>,
+    written_before: Option<(usize, usize)>,
+}
+
+impl SkinUniforms {
+    fn mark(&mut self, index: usize) {
+        self.written = Some(match self.written {
+            Some((lo, hi)) => (lo.min(index), hi.max(index + 1)),
+            None => (index, index + 1),
+        });
+    }
 }
 
 pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Commands) {
@@ -125,6 +136,8 @@ pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Command
         allocator: Allocator::new(MAX_TOTAL_JOINTS),
         skin_uniform_info: MainEntityHashMap::default(),
         total_joints: 0,
+        written: None,
+        written_before: None,
     };
 
     commands.insert_resource(res);
@@ -184,6 +197,17 @@ pub fn prepare_skins(
         return;
     }
 
+    let written = uniform.written.take();
+    let span = match (written, uniform.written_before) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+        (a, b) => a.or(b),
+    };
+    uniform.written_before = written;
+    let Some((lo, hi)) = span else {
+        return;
+    };
+    let hi = hi.min(uniform.current_staging_buffer.len());
+
     // Swap current and previous buffers.
     mem::swap(&mut uniform.current_buffer, &mut uniform.prev_buffer);
 
@@ -192,7 +216,9 @@ pub fn prepare_skins(
     // if skins use uniform buffers on this platform.
     let needed_size = (uniform.current_staging_buffer.len() as u64 + MAX_JOINTS as u64)
         * size_of::<Mat4>() as u64;
+    let mut whole = false;
     if uniform.current_buffer.size() < needed_size {
+        whole = true;
         let mut new_size = uniform.current_buffer.size();
         while new_size < needed_size {
             // 1.5× growth factor.
@@ -233,11 +259,14 @@ pub fn prepare_skins(
 
     // Write the data from `uniform.current_staging_buffer` into
     // `uniform.current_buffer`.
-    render_queue.write_buffer(
-        &uniform.current_buffer,
-        0,
-        bytemuck::must_cast_slice(&uniform.current_staging_buffer[..]),
-    );
+    let (lo, hi) = if whole { (0, uniform.current_staging_buffer.len()) } else { (lo, hi) };
+    if lo < hi {
+        render_queue.write_buffer(
+            &uniform.current_buffer,
+            (lo * size_of::<Mat4>()) as u64,
+            bytemuck::must_cast_slice(&uniform.current_staging_buffer[lo..hi]),
+        );
+    }
 
     // We don't need to write `uniform.prev_buffer` because we already wrote it
     // last frame, and the data should still be on the GPU.
@@ -386,7 +415,7 @@ fn extract_joints_for_skin(
     }
 
     // Fetch information about the skin.
-    let Some(skin_uniform_info) = skin_uniforms.skin_uniform_info.get(&skin_entity) else {
+    let Some(offset) = skin_uniforms.skin_uniform_info.get(&skin_entity).map(|i| i.offset() as usize) else {
         return;
     };
     let Some(skinned_mesh_inverse_bindposes) =
@@ -408,8 +437,9 @@ fn extract_joints_for_skin(
         };
 
         let joint_matrix = joint_transform.affine() * *skinned_mesh_inverse_bindpose;
-        skin_uniforms.current_staging_buffer[skin_uniform_info.offset() as usize + joint_index] =
-            joint_matrix;
+        let index = offset + joint_index;
+        skin_uniforms.current_staging_buffer[index] = joint_matrix;
+        skin_uniforms.mark(index);
     }
 }
 
@@ -471,6 +501,7 @@ fn add_skin(
                 .resize(buffer_index + 1, Mat4::IDENTITY);
         }
         skin_uniforms.current_staging_buffer[buffer_index] = joint_matrix;
+        skin_uniforms.mark(buffer_index);
     }
 
     // Record the number of joints.
