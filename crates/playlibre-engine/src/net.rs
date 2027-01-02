@@ -73,7 +73,9 @@ pub const DEFAULT_PORT: u16 = 7420;
 /// 20: moves can go as changes from where two acked ones put them, and a
 ///     player's own moves go as binary datagrams.
 /// 21: the world a joining player is sent goes as bytes (see [`rep::write`]).
-pub const PROTOCOL: u64 = 21;
+/// 22: a player's own moves go as bytes on the connection too, and moves
+///     over the connection go every other step.
+pub const PROTOCOL: u64 = 22;
 /// Messages longer than this many bytes are sent compressed.
 const PACK_OVER: usize = 256;
 pub(crate) const COMPRESS_OVER: usize = 4096;
@@ -99,8 +101,8 @@ const ON_WAY: usize = 16 * 1024;
 const RATE_TIME: Duration = Duration::from_secs(1);
 /// How many frames apart a joined computer says how far it has got.
 const GOT_EVERY: u64 = 3;
-/// Moves that go over the connection: at most one this often, and no more
-/// than this many the host hasn't said it took in.
+/// How often a character standing still says where it is, and how many
+/// moves on the connection the host may not have said it took in.
 const MOVES_EVERY: Duration = Duration::from_millis(50);
 /// How often a joined computer says on the datagram lane that its character
 /// turned or changed speed without going anywhere, and which way the player
@@ -109,7 +111,7 @@ const TURNS_EVERY: Duration = Duration::from_millis(15);
 /// How often it says there where its character went, which is somewhere else
 /// in every frame while it walks: about 60 times a second.
 const STEPS_EVERY: Duration = Duration::from_millis(12);
-const MOVES_ON_WAY: usize = 6;
+const MOVES_ON_WAY: usize = 12;
 const ACKS_EVERY: Duration = Duration::from_millis(50);
 const ACKS_AT_ONCE: usize = 8;
 const READ_BUDGET: usize = 1024 * 1024;
@@ -1212,6 +1214,10 @@ fn unpack(deflated: &[u8], limit: usize, typed: bool) -> Unpacked {
     if typed && line.first() == Some(&snap::MARK) {
         return Unpacked::Moves(line);
     }
+    if line.first() == Some(&snap::MOVE) {
+        return snap::read_move(&line)
+            .map_or(Unpacked::Broken, |m| Unpacked::Message(move_message(&m), line.len()));
+    }
     if typed && line.first() == Some(&rep::MARK) {
         return rep::read_bytes(&line).map_or(Unpacked::Broken, |rep| Unpacked::Rep(rep.ops, line.len()));
     }
@@ -1817,8 +1823,7 @@ pub(crate) struct Joined {
     /// (once it has said it takes them), and when the last one went.
     moves_on_way: VecDeque<u64>,
     moves_heard: bool,
-    move_sent: Option<Instant>,
-    fast_move: Option<(Instant, [f32; 8])>,
+    last_move: Option<(Instant, [f32; 8])>,
     /// How often the host was asked what its clock reads, and when last.
     clock_asks: (u32, Option<Instant>),
     carry_on: Option<(Vec3, f32, Vec3)>,
@@ -2646,11 +2651,13 @@ impl StepChanges {
             all.sort_unstable_by_key(|(_, bits, _)| bits & 0xFFFF_FFFF);
             all
         });
+        let fast = peer.lane_ready(udp, now);
+        let (every, odd) = if fast { (step, false) } else { (step / 2, step % 2 == 1) };
         let moves: Vec<(u64, snap::Values)> = quantized
             .iter()
             .filter(|(i, ..)| {
                 let m = &motion[*i];
-                !theirs(m.id) && near.is_none_or(|at| nearby(step, m, at, peer.near))
+                !theirs(m.id) && (m.stop || !odd) && near.is_none_or(|at| nearby(every, m, at, peer.near))
             })
             .map(|(_, bits, q)| (*bits, *q))
             .collect();
@@ -2658,7 +2665,7 @@ impl StepChanges {
             return;
         }
         let clock = clock_json(self.clock);
-        if peer.lane_ready(udp, now) {
+        if fast {
             let written = peer.snaps.write_quantized(step, clock, &moves, Some(lane::ROOM));
             if written.bodies.len() <= MOTION_DATAGRAMS {
                 for body in &written.bodies {
@@ -4309,10 +4316,16 @@ impl Joined {
 
     /// Whether a move may go over the connection now: a slow upload
     /// otherwise piles moves up ahead of everything else sent.
-    fn move_due(&self, now: Instant) -> bool {
-        self.move_sent.is_none_or(|at| now.saturating_duration_since(at) >= MOVES_EVERY)
-            && (!self.moves_heard || self.moves_on_way.len() < MOVES_ON_WAY)
-            && self.conn.unsent_len() < 2048
+    fn move_due(&self) -> bool {
+        (!self.moves_heard || self.moves_on_way.len() < MOVES_ON_WAY) && self.conn.unsent_len() < 2048
+    }
+
+    fn sent_move(&mut self, now: Instant, row: [f32; 8]) {
+        self.last_move = Some((now, row));
+        if self.moves_on_way.len() >= MOVES_ON_WAY * 4 {
+            self.moves_on_way.pop_front();
+        }
+        self.moves_on_way.push_back(self.moves);
     }
 
     fn send_fast(&mut self, message: &Json, now: Instant) -> bool {
@@ -4476,6 +4489,23 @@ pub(crate) fn set_fields(
             let _ = tree.add_tag(id, tag);
         }
     }
+}
+
+fn move_message(m: &snap::Move) -> Json {
+    json!({
+        "t": "move",
+        "part": m.part,
+        "at": m.at,
+        "m": m.model,
+        "seq": m.seq,
+        "n": m.n,
+        "w": m.warps,
+        "pos": m.pos,
+        "yaw": m.yaw,
+        "vel": m.vel,
+        "on": m.on,
+        "warp": false,
+    })
 }
 
 fn move_json(input: CharacterInput) -> Json {
@@ -4779,8 +4809,7 @@ impl PlaySession {
             watching,
             moves_on_way: VecDeque::new(),
             moves_heard: false,
-            move_sent: None,
-            fast_move: None,
+            last_move: None,
             clock_asks: (0, None),
             carry_on: None,
         }));
@@ -5387,20 +5416,7 @@ impl PlaySession {
                         .collect();
                     peer.fast_in.push(json!({ "t": "pm", "n": n, "p": p }));
                 } else if let Some(m) = snap::read_move(&body) {
-                    peer.fast_in.push(json!({
-                        "t": "move",
-                        "part": m.part,
-                        "at": m.at,
-                        "m": m.model,
-                        "seq": m.seq,
-                        "n": m.n,
-                        "w": m.warps,
-                        "pos": m.pos,
-                        "yaw": m.yaw,
-                        "vel": m.vel,
-                        "on": m.on,
-                        "warp": false,
-                    }));
+                    peer.fast_in.push(move_message(&m));
                 } else if let Ok(message) = serde_json::from_slice::<Json>(&body) {
                     peer.fast_in.push(message);
                 }
@@ -7374,7 +7390,7 @@ impl PlaySession {
         };
         let now = Instant::now();
         let fast = joined.fast_up(now);
-        if !warped && !fast && !joined.move_due(now) {
+        if !warped && !fast && !joined.move_due() {
             return;
         }
         let yaw = crate::character::upright_yaw(
@@ -7384,8 +7400,7 @@ impl PlaySession {
         let on = Footing::of(&tree.borrow(), &self.physics, c) as u8;
         let row = [pos.x, pos.y, pos.z, yaw, v.x, v.y, v.z, f32::from(on)];
         if !warped
-            && fast
-            && joined.fast_move.is_some_and(|(at, was)| {
+            && joined.last_move.is_some_and(|(at, was)| {
                 let every = match was {
                     _ if was[..3] != row[..3] => STEPS_EVERY,
                     _ if was == row => MOVES_EVERY,
@@ -7404,7 +7419,7 @@ impl PlaySession {
         let at = joined.on.and_then(|part| crate::ride::spot_on(&tree.borrow(), part, pos));
         joined.on = joined.on.filter(|_| at.is_some());
         let part = joined.on.and_then(|part| joined.back.get(&part)).copied();
-        if !warped && fast {
+        if !warped {
             let body = snap::write_move(&snap::Move {
                 model,
                 seq: joined.teleports,
@@ -7417,9 +7432,16 @@ impl PlaySession {
                 part,
                 at: at.map(|p| [p.x, p.y, p.z]),
             });
-            if body.is_some_and(|body| joined.send_fast_bytes(&body, now)) {
-                joined.fast_move = Some((now, row));
-                return;
+            if let Some(body) = body {
+                if fast && joined.send_fast_bytes(&body, now) {
+                    joined.last_move = Some((now, row));
+                    return;
+                }
+                if let Some(packed) = deflate(&body) {
+                    joined.conn.send_encoded(&packed);
+                    joined.sent_move(now, row);
+                    return;
+                }
             }
         }
         let message = json!({
@@ -7441,14 +7463,10 @@ impl PlaySession {
         // warp (a script moving us) has to arrive, so it goes the sure way.
         let sent_fast = !warped && joined.send_fast(&message, now);
         if sent_fast {
-            joined.fast_move = Some((now, row));
+            joined.last_move = Some((now, row));
         } else {
             joined.conn.send(&message);
-            joined.move_sent = Some(now);
-            if joined.moves_on_way.len() >= MOVES_ON_WAY * 4 {
-                joined.moves_on_way.pop_front();
-            }
-            joined.moves_on_way.push_back(joined.moves);
+            joined.sent_move(now, row);
         }
     }
 
@@ -8068,7 +8086,7 @@ mod tests {
         }
         assert_eq!(
             (PROTOCOL, hash),
-            (21, 16103249109964775563),
+            (22, 16103249109964775563),
             "a class's starting values changed: raise PROTOCOL and put the new pair here"
         );
     }
@@ -8204,6 +8222,29 @@ mod tests {
         guest.unsent[last] ^= 1;
         let got = deliver(&mut host, &mut guest, |c, _| c.closed);
         assert!(got.is_empty() && host.closed);
+    }
+
+    #[test]
+    fn own_moves_go_as_bytes_on_the_connection() {
+        let m = snap::Move {
+            model: 42,
+            seq: 1,
+            n: 7,
+            warps: 0,
+            pos: [1.5, 3.0, -2.25],
+            yaw: 90.0,
+            vel: [16.0, 0.0, 0.0],
+            on: 1,
+            part: None,
+            at: None,
+        };
+        let packed = deflate(&snap::write_move(&m).unwrap()).unwrap();
+        let Some(Unpacked::Message(message, _)) = parse_line(&packed, 1 << 20, false) else { panic!() };
+        assert_eq!(message["t"], "move");
+        assert_eq!(message["m"], 42);
+        assert_eq!(message["n"], 7);
+        assert_eq!(message["warp"], false);
+        assert_eq!(vec3_from(message.get("pos")), Some(Vec3::new(1.5, 3.0, -2.25)));
     }
 
     #[test]
