@@ -827,6 +827,7 @@ fn update_particles(
     mut painter: Painter,
     cameras: Query<(&GlobalTransform, Option<&Projection>), With<crate::view::CameraRig>>,
     quality: Option<Res<crate::view::GraphicsQuality>>,
+    fog: Option<Res<crate::view::FogEnd>>,
     mut images: Option<ResMut<Assets<Image>>>,
     mut pictures: Local<EffectPictures>,
     mut puff: Local<Option<(u32, Handle<Image>)>>,
@@ -848,7 +849,8 @@ fn update_particles(
     let eye = camera.map(|t| t.translation());
     let eye_turn = camera.map_or(Quat::IDENTITY, |t| t.rotation());
     let ahead = eye_turn * Vec3::NEG_Z;
-    let reach = quality.as_ref().map_or(500.0, |q| q.particle_reach());
+    let reach =
+        quality.as_ref().map_or(500.0, |q| q.particle_reach()).min(fog.map_or(f32::INFINITY, |f| f.0));
     let thin = eye.filter(|_| quality.as_ref().is_some_and(|q| q.lean())).map(|e| {
         crate::thin::Eye::new(
             playlibre_instance::Vec3::new(e.x, e.y, e.z),

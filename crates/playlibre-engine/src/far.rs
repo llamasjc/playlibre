@@ -218,6 +218,10 @@ fn set_range(
     };
 }
 
+fn fogged((near, far): (f32, f32), end: f32) -> (f32, f32) {
+    (near.min(end * 0.6), far.min(end))
+}
+
 fn level(at: f32, now: u8, (near, far): (f32, f32)) -> u8 {
     let up = |d: f32, on: bool| if on { at >= d * SLACK } else { at >= d };
     if up(far, now >= 2) {
@@ -238,6 +242,7 @@ pub(crate) fn far_detail(
     clusters: Query<(Entity, &FarShape, &Visibility, Option<&VisibilityRange>), With<Cluster>>,
     mut drawn: Query<(&mut Visibility, Option<&VisibilityRange>), Without<Cluster>>,
     quality: Option<Res<crate::view::GraphicsQuality>>,
+    fog: Option<Res<crate::view::FogEnd>>,
     cameras: Query<&GlobalTransform, With<crate::view::CameraRig>>,
     beat: Res<crate::beat::Beat>,
     time: Res<Time>,
@@ -246,6 +251,7 @@ pub(crate) fn far_detail(
     state.frame = state.frame.wrapping_add(u32::from(beat.due()));
     let frame = state.frame;
     let reach = quality.as_ref().map_or((400.0, 1000.0), |q| q.far_detail());
+    let reach = fog.map_or(reach, |f| fogged(reach, f.0));
 
     if beat.due() && frame.is_multiple_of(CHECK_EVERY) {
         let mut found: FastMap<IVec3, Vec<(Entity, &FarShape)>> = FastMap::default();
@@ -499,6 +505,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fog_brings_rough_levels_in() {
+        assert_eq!(fogged((250.0, 620.0), f32::INFINITY), (250.0, 620.0));
+        assert_eq!(fogged((250.0, 620.0), 300.0), (180.0, 300.0));
+        assert_eq!(fogged((250.0, 620.0), 1000.0), (250.0, 620.0));
     }
 
     #[test]

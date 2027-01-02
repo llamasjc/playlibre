@@ -1495,6 +1495,8 @@ impl Plugin for RenderPlugin {
                 crate::terrain_view::sync_terrain.after(EngineSet::Sync).after(refresh_camera_global),
             )
             .add_systems(Update, update_lighting.after(EngineSet::Sync))
+            .add_systems(Update, fit_shadows.after(update_lighting).after(auto_quality))
+            .init_resource::<FogEnd>()
             .init_resource::<GraphicsQuality>()
             .init_resource::<SelfFade>()
             .add_systems(Update, auto_quality.after(EngineSet::Sync))
@@ -3212,7 +3214,7 @@ fn auto_quality(
     mut images: ResMut<Assets<Image>>,
     mut coming: ResMut<crate::rehearse::Rehearsing>,
     gpu: Option<(Res<bevy::render::renderer::RenderAdapter>, Res<bevy::render::renderer::RenderDevice>)>,
-    mut sun: Query<(&mut DirectionalLight, &mut bevy::light::CascadeShadowConfig), With<Sun>>,
+    mut sun: Query<&mut DirectionalLight, With<Sun>>,
     mut commands: Commands,
 ) {
     use crate::rehearse::Next;
@@ -3362,22 +3364,48 @@ fn auto_quality(
         coming.0 = Some((shown, default()));
         return;
     }
-    let (cascades, size) = quality.shadow_detail();
+    let (_, size) = quality.shadow_detail();
     if shadow_map.size != size {
         shadow_map.size = size;
     }
     if point_map.size != quality.light_shadow_size() {
         point_map.size = quality.light_shadow_size();
     }
-    for (mut light, mut config) in &mut sun {
+    for mut light in &mut sun {
         light.shadow_maps_enabled = quality.shadows();
-        *config = bevy::light::CascadeShadowConfigBuilder {
-            num_cascades: cascades.min(bevy::pbr::MAX_CASCADES_PER_LIGHT),
-            first_cascade_far_bound: 50.0,
-            maximum_distance: quality.shadow_distance(),
-            ..default()
+    }
+}
+
+#[derive(Resource, Clone, Copy, PartialEq, Debug)]
+pub struct FogEnd(pub f32);
+
+impl Default for FogEnd {
+    fn default() -> Self {
+        FogEnd(f32::INFINITY)
+    }
+}
+
+fn shadow_reach(quality: &GraphicsQuality, fog: f32) -> f32 {
+    quality.shadow_distance().min(fog).max(60.0)
+}
+
+fn fit_shadows(
+    quality: Res<GraphicsQuality>,
+    fog: Res<FogEnd>,
+    mut sun: Query<&mut bevy::light::CascadeShadowConfig, With<Sun>>,
+) {
+    let (cascades, _) = quality.shadow_detail();
+    let config = bevy::light::CascadeShadowConfigBuilder {
+        num_cascades: cascades.min(bevy::pbr::MAX_CASCADES_PER_LIGHT),
+        first_cascade_far_bound: 50.0,
+        maximum_distance: shadow_reach(&quality, fog.0),
+        ..default()
+    }
+    .build();
+    for mut now in &mut sun {
+        if now.bounds != config.bounds {
+            *now = config.clone();
         }
-        .build();
     }
 }
 
@@ -3526,6 +3554,7 @@ fn update_lighting(
     mut commands: Commands,
     mut reflected: Local<Reflection>,
     quality: Option<Res<GraphicsQuality>>,
+    mut hidden: ResMut<FogEnd>,
 ) {
     let (shadows, shift_top, shift_bottom, specular, sky_share, softness) = {
         let tree = engine.tree.borrow();
@@ -3629,6 +3658,7 @@ fn update_lighting(
     let horizon = haze.map_or(look.horizon, |air| air.over(look.horizon, look.daylight)).to_srgba();
     let glare = haze.map_or(0.0, |air| air.glow()) * look.daylight * 0.3;
     let misty = haze.is_some() || fog_end < edge;
+    hidden.set_if_neq(FogEnd(if haze.is_none() && fog_end < edge { fog_end } else { f32::INFINITY }));
     let (fog_colour, falloff) = match haze {
         // The haze is lit by the sky: grey-white by day, a dim moonlit
         // grey at night (a bright haze at night washes the world out, a
@@ -5979,6 +6009,7 @@ fn sync_lights(
     cameras: Query<(&GlobalTransform, &bevy::camera::primitives::Frustum), With<CameraRig>>,
     grids: Query<(Entity, Option<&bevy::light::cluster::ClusterConfig>), With<CameraRig>>,
     quality: Res<GraphicsQuality>,
+    fog: Res<FogEnd>,
     time: Res<Time>,
     mut dropped: Local<HashSet<InstanceId>>,
     mut lamps: Local<Lamps>,
@@ -5988,7 +6019,8 @@ fn sync_lights(
     let eye = cameras.iter().next().map(|t| t.0.translation());
     let ahead = cameras.iter().next().filter(|_| quality.lean()).map(|t| *t.0.forward());
     let view = cameras.iter().next().filter(|_| quality.lean()).map(|t| *t.1);
-    let (most, reach, shadowed) = (quality.lights(), quality.light_reach(), quality.light_shadows());
+    let (most, reach, shadowed) =
+        (quality.lights(), quality.light_reach().min(fog.0), quality.light_shadows());
     let picked = lamps.picked.is_some_and(|(at, facing, m, r, s)| {
         let near = match (at, eye) {
             (Some(a), Some(b)) => a.distance_squared(b) < if phone { 4.0 } else { 1.0 },
