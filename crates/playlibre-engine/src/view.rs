@@ -2898,11 +2898,11 @@ impl GraphicsQuality {
     /// Whether edges are smoothed with MSAA, which draws each pixel four
     /// times; otherwise they are smoothed after drawing (SMAA or FXAA).
     pub fn msaa(&self) -> bool {
-        self.look() >= 8 && !self.ambient_occlusion() && !cfg!(target_os = "android")
+        self.look() >= 8 && !self.browser && !self.ambient_occlusion() && !cfg!(target_os = "android")
     }
 
     pub fn smaa(&self) -> bool {
-        self.smoothing() && !self.msaa() && !self.phone && !WEB && self.look() >= 6
+        self.smoothing() && !self.msaa() && !self.phone && !self.browser && !WEB && self.look() >= 6
     }
 
     pub fn upscaled(&self) -> bool {
@@ -7199,6 +7199,8 @@ mod tests {
         assert_eq!(mid.shadow_filter(), bevy::light::ShadowFilteringMethod::Hardware2x2);
         assert!(q.blob_shadows() && !pc.blob_shadows() && !mid.blob_shadows());
         assert!(!GraphicsQuality::new(false, 5).browser().phone().blob_shadows());
+        let good = GraphicsQuality::new(false, 10).browser();
+        assert!(good.smoothing() && !good.msaa() && !good.smaa());
         let good = GraphicsQuality::new(false, 8).browser();
         assert_eq!(good.particles_each(), 400);
         assert_eq!(good.smallest_caster(), 0.0);

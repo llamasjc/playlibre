@@ -101,6 +101,10 @@ impl SpecializedRenderPipeline for FinishPipeline {
         let mut constants = Vec::new();
         if finish.smooth {
             shader_defs.push("SMOOTH".into());
+            if cfg!(target_arch = "wasm32") {
+                constants.push(("ITERATIONS".into(), 8.0));
+                constants.push(("SUBPIXEL_QUALITY".into(), 0.25));
+            }
         }
         if finish.sharpness > 0 {
             shader_defs.push("SHARPEN".into());
