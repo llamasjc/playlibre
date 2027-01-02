@@ -73,6 +73,30 @@ jobs:
           gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$obj" > /dev/null
           echo "Tagged $GITHUB_SHA as $tag"
           out release true; out tag "$tag"; out version "$version"
+      - name: Secrets
+        if: steps.version.outputs.release == 'true'
+        env:
+          HAVE: >-
+            SIGNPATH_API_TOKEN=${{ secrets.SIGNPATH_API_TOKEN != '' }}
+            SIGNPATH_ORGANIZATION_ID=${{ secrets.SIGNPATH_ORGANIZATION_ID != '' }}
+            MACOS_CERTIFICATE=${{ secrets.MACOS_CERTIFICATE != '' }}
+            MACOS_CERTIFICATE_PASSWORD=${{ secrets.MACOS_CERTIFICATE_PASSWORD != '' }}
+            APP_STORE_CONNECT_KEY=${{ secrets.APP_STORE_CONNECT_KEY != '' }}
+            APP_STORE_CONNECT_KEY_ID=${{ secrets.APP_STORE_CONNECT_KEY_ID != '' }}
+            APP_STORE_CONNECT_ISSUER_ID=${{ secrets.APP_STORE_CONNECT_ISSUER_ID != '' }}
+            IOS_CERTIFICATE=${{ secrets.IOS_CERTIFICATE != '' }}
+            IOS_CERTIFICATE_PASSWORD=${{ secrets.IOS_CERTIFICATE_PASSWORD != '' }}
+            IOS_PROFILE=${{ secrets.IOS_PROFILE != '' }}
+            ANDROID_KEYSTORE=${{ secrets.ANDROID_KEYSTORE != '' }}
+            ANDROID_KEYSTORE_PASSWORD=${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+            ANDROID_KEY_ALIAS=${{ secrets.ANDROID_KEY_ALIAS != '' }}
+            ANDROID_KEY_PASSWORD=${{ secrets.ANDROID_KEY_PASSWORD != '' }}
+            PLAY_SERVICE_ACCOUNT=${{ secrets.PLAY_SERVICE_ACCOUNT != '' }}
+            UPDATE_KEY=${{ secrets.UPDATE_KEY != '' }}
+        run: |
+          for kv in $HAVE; do
+            [[ "${kv#*=}" == true ]] || echo "::warning::${kv%=*} is not set"
+          done
 
   build:
     name: Build (${{ matrix.name }})
@@ -351,6 +375,9 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          KEY: ${{ secrets.APP_STORE_CONNECT_KEY }}
         run: |
           dir="playlibre-$VERSION-macos-universal"
           app="$dir/PlayLibre.app"
@@ -384,7 +411,14 @@ jobs:
             "$dir.dmg" "$dir/"
           if [[ "$NOTARIZE" == true ]]; then
             codesign --force --timestamp --sign "Developer ID Application" "$dir.dmg"
-            xcrun notarytool submit "$dir.dmg" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+            if [[ -n "$KEY" ]]; then
+              printf '%s\n' "$KEY" > "$RUNNER_TEMP/key.p8"
+              auth=(--key "$RUNNER_TEMP/key.p8" --key-id "$KEY_ID" --issuer "$ISSUER_ID")
+            else
+              auth=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD")
+            fi
+            xcrun notarytool submit "$dir.dmg" "${auth[@]}" --wait
+            rm -f "$RUNNER_TEMP/key.p8"
             xcrun stapler staple "$dir.dmg"
             xcrun stapler staple "$app"
           fi

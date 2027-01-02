@@ -78,22 +78,31 @@ workflow**. The files are attached to that run as downloadable artifacts.
 If a release goes wrong, delete it and its tag on GitHub, fix the problem, and
 push the tag again.
 
-## Running a downloaded build
+## Signing and stores
 
-- **Windows:** unzip and double-click `playlibre.exe`. SmartScreen may warn
-  that the app is from an unknown publisher, because it isn't code-signed:
-  choose **More info → Run anyway**.
-- **macOS:** unzip and open `PlayLibre.app`. It is not notarized by Apple, so
-  the first time, open it and click **Open Anyway** in **System Settings →
-  Privacy & Security**, or run
-  `xattr -dr com.apple.quarantine PlayLibre.app`.
-- **Linux:** `tar xzf playlibre-*.tar.gz` and run `./playlibre`. It needs a
-  Vulkan driver, plus Wayland or X11, which desktop installs already have.
+Each release signs and uploads what it has secrets for, and warns about the
+rest. Add them under **Settings → Secrets and variables → Actions**.
+
+| Secret | What it is |
+| --- | --- |
+| `SIGNPATH_API_TOKEN`, `SIGNPATH_ORGANIZATION_ID` | [SignPath](https://signpath.org) (free for open source), project `playlibre`, policy `release-signing`: signs the Windows installers |
+| `MACOS_CERTIFICATE`, `MACOS_CERTIFICATE_PASSWORD` | Developer ID Application certificate as a base64 `.p12`, and its password |
+| `APP_STORE_CONNECT_KEY`, `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID` | App Store Connect API key (`.p8` text, App Manager role): notarizes the Mac app and uploads to TestFlight |
+| `IOS_CERTIFICATE`, `IOS_CERTIFICATE_PASSWORD` | Apple Distribution certificate as a base64 `.p12`, and its password |
+| `IOS_PROFILE` | App Store provisioning profile for `net.playlibre.app`, base64 |
+| `ANDROID_KEYSTORE`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` | the Android release key (base64 `.jks`) |
+| `PLAY_SERVICE_ACCOUNT` | Google Play service account JSON with release rights on `net.playlibre.app`: uploads the `.aab` to the internal track |
+| `UPDATE_KEY` | signs `latest.json` for app updates |
+
+`APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD` still notarize instead
+when there is no API key.
+
+The first `.aab` has to be uploaded by hand in the Play Console, with Play App
+Signing using the existing Android key, and the app has to exist in App Store
+Connect before TestFlight accepts a build.
 
 ## Not done yet
 
-- Code signing for Windows and notarization for macOS (both need paid
-  certificates; add them as repository secrets when there are some).
 - The ARM builds for Linux and Windows haven't been tried on ARM hardware
   yet. ARM copies update only to ARM builds
   (`windows-aarch64`, `appimage-aarch64` and `deb-aarch64` in
