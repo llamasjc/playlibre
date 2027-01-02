@@ -955,6 +955,7 @@ fn view_pixels(
     loop {
         match pack {
             ETC2 => data.extend(crate::etc::encode(&level, w, h, !solid)),
+            BC => data.extend(crate::bc::encode(&level, w, h, !solid)),
             ASTC => data.extend(astc_encode(&level, w, h, !solid)?),
             _ => data.extend_from_slice(&level),
         }
@@ -968,6 +969,8 @@ fn view_pixels(
         (ASTC, _, _) => ASTC_FORMAT,
         (ETC2, true, _) => TextureFormat::Etc2Rgb8UnormSrgb,
         (ETC2, false, _) => TextureFormat::Etc2Rgba8UnormSrgb,
+        (BC, true, _) => TextureFormat::Bc1RgbaUnormSrgb,
+        (BC, false, _) => TextureFormat::Bc3RgbaUnormSrgb,
         (_, _, true) => TextureFormat::Rgba8Unorm,
         (_, _, false) => TextureFormat::Rgba8UnormSrgb,
     };
@@ -996,12 +999,14 @@ fn view_image(
 }
 
 #[cfg(feature = "view")]
-const FORMATS: [TextureFormat; 5] = [
+const FORMATS: [TextureFormat; 7] = [
     TextureFormat::Rgba8UnormSrgb,
     TextureFormat::Rgba8Unorm,
     TextureFormat::Etc2Rgb8UnormSrgb,
     TextureFormat::Etc2Rgba8UnormSrgb,
     ASTC_FORMAT,
+    TextureFormat::Bc1RgbaUnormSrgb,
+    TextureFormat::Bc3RgbaUnormSrgb,
 ];
 
 #[cfg(feature = "view")]
@@ -1158,6 +1163,8 @@ const PLAIN: u8 = 0;
 const ETC2: u8 = 1;
 #[cfg(feature = "view")]
 const ASTC: u8 = 2;
+#[cfg(feature = "view")]
+const BC: u8 = 3;
 
 #[cfg(feature = "view")]
 const ASTC_BLOCK: u32 = 6;
@@ -1194,8 +1201,10 @@ fn astc_encode(_: &[u8], _: u32, _: u32, _: bool) -> Option<Vec<u8>> {
 }
 
 #[cfg(feature = "view")]
-fn pick_pack(phone: bool, astc: bool, formats: CompressedImageFormats) -> u8 {
-    if !phone {
+fn pick_pack(phone: bool, web: bool, astc: bool, formats: CompressedImageFormats) -> u8 {
+    if web && !phone && formats.contains(CompressedImageFormats::BC) {
+        BC
+    } else if !phone && !web {
         PLAIN
     } else if astc && formats.contains(CompressedImageFormats::ASTC_LDR) {
         ASTC
@@ -1209,7 +1218,7 @@ fn pick_pack(phone: bool, astc: bool, formats: CompressedImageFormats) -> u8 {
 #[cfg(feature = "view")]
 pub fn use_gpu_formats(formats: CompressedImageFormats, phone: bool) {
     let phone = phone || cfg!(any(target_os = "android", target_os = "ios"));
-    PACK.store(pick_pack(phone, HAS_ASTC, formats), Ordering::Relaxed);
+    PACK.store(pick_pack(phone, crate::physics::WEB, HAS_ASTC, formats), Ordering::Relaxed);
 }
 
 #[cfg(feature = "view")]
@@ -1526,11 +1535,17 @@ mod tests {
         use_gpu_formats(CompressedImageFormats::NONE, true);
         assert_eq!(PACK.load(Ordering::Relaxed), PLAIN);
         let both = CompressedImageFormats::ETC2 | CompressedImageFormats::ASTC_LDR;
-        assert_eq!(pick_pack(false, true, both), PLAIN);
-        assert_eq!(pick_pack(true, true, both), ASTC);
-        assert_eq!(pick_pack(true, false, both), ETC2);
-        assert_eq!(pick_pack(true, true, CompressedImageFormats::ETC2), ETC2);
-        assert_eq!(pick_pack(true, true, CompressedImageFormats::NONE), PLAIN);
+        assert_eq!(pick_pack(false, false, true, both), PLAIN);
+        assert_eq!(pick_pack(true, false, true, both), ASTC);
+        assert_eq!(pick_pack(true, false, false, both), ETC2);
+        assert_eq!(pick_pack(true, false, true, CompressedImageFormats::ETC2), ETC2);
+        assert_eq!(pick_pack(true, false, true, CompressedImageFormats::NONE), PLAIN);
+        let all = both | CompressedImageFormats::BC;
+        assert_eq!(pick_pack(false, false, false, all), PLAIN);
+        assert_eq!(pick_pack(false, true, false, all), BC);
+        assert_eq!(pick_pack(false, true, false, both), ETC2);
+        assert_eq!(pick_pack(false, true, false, CompressedImageFormats::NONE), PLAIN);
+        assert_eq!(pick_pack(true, true, false, all), ETC2);
         if cfg!(any(target_os = "android", target_os = "ios")) {
             return;
         }
@@ -1553,6 +1568,25 @@ mod tests {
         assert_eq!(image.texture_descriptor.format, TextureFormat::Etc2Rgb8UnormSrgb);
         let bumps = view_pixels(solid, 8, 8, ImageSampler::linear(), true, ETC2, MAX_SIDE).unwrap();
         assert_eq!(bumps.texture_descriptor.format, TextureFormat::Rgba8Unorm);
+    }
+
+    #[test]
+    fn bc_levels_are_whole_blocks() {
+        let pixels = vec![200u8; 162 * 252 * 4];
+        let image = view_pixels(pixels, 162, 252, ImageSampler::linear(), false, BC, MAX_SIDE).unwrap();
+        assert_eq!(image.texture_descriptor.format, TextureFormat::Bc3RgbaUnormSrgb);
+        assert_eq!((image.width(), image.height()), (160, 252));
+        let blocks: u32 =
+            (0..8).map(|l| (160u32 >> l).max(1).div_ceil(4) * (252u32 >> l).max(1).div_ceil(4)).sum();
+        assert_eq!(image.data.as_ref().map(Vec::len), Some(blocks as usize * 16));
+        let solid = [[90u8, 120, 30, 255]; 64].concat();
+        let image = view_pixels(solid, 8, 8, ImageSampler::linear(), false, BC, MAX_SIDE).unwrap();
+        assert_eq!(image.texture_descriptor.format, TextureFormat::Bc1RgbaUnormSrgb);
+        let bytes = bytes_for(&format!("{BUILT_IN}baize")).unwrap();
+        let (image, full, solid) = view_picture_now(&bytes, ImageSampler::linear(), 256, BC).unwrap();
+        let (back, _, _) = picture_done(picture_bytes(&image, full, solid), ImageSampler::linear()).unwrap();
+        assert_eq!(back.texture_descriptor.format, image.texture_descriptor.format);
+        assert_eq!(back.data, image.data);
     }
 
     #[cfg(target_arch = "x86_64")]

@@ -24,6 +24,8 @@ pub mod aside;
 mod astc;
 #[cfg(feature = "view")]
 pub mod audio;
+#[cfg(feature = "view")]
+mod bc;
 mod beat;
 #[cfg(feature = "view")]
 pub mod between;
