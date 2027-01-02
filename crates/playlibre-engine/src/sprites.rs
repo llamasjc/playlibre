@@ -322,6 +322,7 @@ pub(crate) struct Batch {
     size: Option<(Shape, usize)>,
     paint: Option<PaintKey>,
     shadowed: bool,
+    hidden: bool,
 }
 
 impl Batch {
@@ -330,6 +331,15 @@ impl Batch {
             commands.entity(entity).despawn();
         }
         *self = Self::default();
+    }
+
+    pub(crate) fn hide(&mut self, commands: &mut Commands) {
+        if let Some(entity) = self.entity
+            && !self.hidden
+        {
+            commands.entity(entity).insert(Visibility::Hidden);
+            self.hidden = true;
+        }
     }
 }
 
@@ -403,7 +413,7 @@ impl Painter<'_, '_> {
         let fewest = if shape == Shape::Strip { 2 } else { 1 };
         if count < fewest || full || !(low.is_finite() && high.is_finite()) {
             sprites.texels.truncate(start);
-            batch.clear(&mut self.commands);
+            batch.hide(&mut self.commands);
             return;
         }
         let kind = u32::from(shape == Shape::Strip) << 31;
@@ -452,6 +462,10 @@ impl Painter<'_, '_> {
             }
             if let Some(material) = material {
                 p.0 = material;
+            }
+            if batch.hidden {
+                self.commands.entity(entity).insert(Visibility::Inherited);
+                batch.hidden = false;
             }
             if batch.shadowed != paint.shadowed {
                 let mut entity = self.commands.entity(entity);

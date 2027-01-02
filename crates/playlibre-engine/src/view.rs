@@ -6787,33 +6787,67 @@ fn draw_blasts(
     engine: NonSend<EngineState>,
     mut commands: Commands,
     meshes: Option<Res<PartMeshes>>,
+    quality: Option<Res<GraphicsQuality>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    visuals: Query<Entity, With<BlastVisual>>,
+    mut visuals: Query<(&mut Transform, &mut Visibility), With<BlastVisual>>,
+    mut pool: Local<Vec<(Entity, Handle<StandardMaterial>)>>,
 ) {
-    for entity in &visuals {
-        commands.entity(entity).despawn();
-    }
-    let (Some(session), Some(meshes)) = (engine.session.as_ref().map(|s| s.shown()), meshes) else { return };
-    for blast in session.blasts() {
+    let blasts = match (engine.session.as_ref().map(|s| s.shown()), meshes.as_ref()) {
+        (Some(session), Some(_)) => session.blasts(),
+        _ => &[],
+    };
+    let most = if quality.as_ref().is_some_and(|q| q.lean()) { LEAN_BLASTS } else { usize::MAX };
+    let blasts = &blasts[blasts.len().saturating_sub(most)..];
+    for (i, blast) in blasts.iter().enumerate() {
         let t = (blast.age / crate::session::BLAST_TIME).clamp(0.0, 1.0);
         let size = blast.radius.max(0.5) * 2.0 * (0.3 + 0.7 * t.sqrt());
         let alpha = (1.0 - t) * 0.85;
+        let colour = Color::srgba(1.0, 0.55, 0.1, alpha);
+        let emissive = LinearRgba::rgb(6.0 * (1.0 - t), 2.5 * (1.0 - t), 0.3);
+        let place = Transform::from_translation(to_bevy(blast.position)).with_scale(Vec3::splat(size));
+        if let Some((entity, material)) = pool.get(i)
+            && let Ok((mut transform, mut visibility)) = visuals.get_mut(*entity)
+        {
+            transform.set_if_neq(place);
+            visibility.set_if_neq(Visibility::Inherited);
+            if let Some(mut m) = materials.get_mut(material) {
+                m.base_color = colour;
+                m.emissive = emissive;
+            }
+            continue;
+        }
+        let Some(meshes) = meshes.as_ref() else { break };
         let material = materials.add(StandardMaterial {
-            base_color: Color::srgba(1.0, 0.55, 0.1, alpha),
-            emissive: LinearRgba::rgb(6.0 * (1.0 - t), 2.5 * (1.0 - t), 0.3),
+            base_color: colour,
+            emissive,
             alpha_mode: AlphaMode::Blend,
             unlit: true,
             ..default()
         });
-        commands.spawn((
-            BlastVisual,
-            Mesh3d(meshes.ball.clone()),
-            MeshMaterial3d(material),
-            Transform::from_translation(to_bevy(blast.position)).with_scale(Vec3::splat(size)),
-            bevy::light::NotShadowCaster,
-        ));
+        let entity = commands
+            .spawn((
+                BlastVisual,
+                Mesh3d(meshes.ball.clone()),
+                MeshMaterial3d(material.clone()),
+                place,
+                bevy::light::NotShadowCaster,
+                bevy::light::NotShadowReceiver,
+            ))
+            .id();
+        if i < pool.len() {
+            pool[i] = (entity, material);
+        } else {
+            pool.push((entity, material));
+        }
+    }
+    for (entity, _) in pool.iter().skip(blasts.len()) {
+        if let Ok((_, mut visibility)) = visuals.get_mut(*entity) {
+            visibility.set_if_neq(Visibility::Hidden);
+        }
     }
 }
+
+const LEAN_BLASTS: usize = 8;
 
 #[cfg(test)]
 mod tests {

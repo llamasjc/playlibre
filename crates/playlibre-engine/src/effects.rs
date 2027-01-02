@@ -16,6 +16,9 @@ use crate::view::{EngineSet, EngineState};
 /// Most particles one emitter keeps alive at once.
 const MAX_PARTICLES: usize = 400;
 
+const PUFF: u32 = 64;
+const LEAN_PUFF: u32 = 32;
+
 pub struct EffectsPlugin;
 
 impl Plugin for EffectsPlugin {
@@ -826,14 +829,15 @@ fn update_particles(
     quality: Option<Res<crate::view::GraphicsQuality>>,
     mut images: Option<ResMut<Assets<Image>>>,
     mut pictures: Local<EffectPictures>,
-    mut puff: Local<Option<Handle<Image>>>,
+    mut puff: Local<Option<(u32, Handle<Image>)>>,
     mut order: Local<Vec<u64>>,
 ) {
     pictures.refresh(images.as_deref_mut());
-    if puff.is_none()
+    let side = if quality.as_ref().is_some_and(|q| q.lean()) { LEAN_PUFF } else { PUFF };
+    if puff.as_ref().is_none_or(|(s, _)| *s != side)
         && let Some(images) = images.as_deref_mut()
     {
-        *puff = Some(images.add(puff_image(64)));
+        *puff = Some((side, images.add(puff_image(side))));
     }
     let raw_dt = time.delta_secs().min(0.1);
     let bursts: HashMap<InstanceId, u32> = engine.emits.drain(..).fold(HashMap::new(), |mut m, (id, n)| {
@@ -973,7 +977,7 @@ fn update_particles(
                 continue;
             }
             let book = if own.is_some() { s.flipbook } else { Flipbook::NONE };
-            let picture = own.or_else(|| puff.clone().filter(|_| !s.look.cube));
+            let picture = own.or_else(|| puff.as_ref().map(|(_, p)| p.clone()).filter(|_| !s.look.cube));
             // A picture draws each particle as a card showing it.
             let carded = picture.is_some();
             let frames = book.frames().max(1);
@@ -1017,7 +1021,7 @@ fn update_particles(
                         p.pos += p.vel * dt;
                     }
                 }
-                batch.clear(&mut painter.commands);
+                batch.hide(&mut painter.commands);
                 continue;
             }
             let push = s.accel * dt;
@@ -1064,9 +1068,9 @@ fn update_particles(
                     let mut look = s.look.at(t);
                     if let Some(e) = fade {
                         look.alpha *= near_fade(size / (e.distance(p.pos) * lens));
-                        if look.alpha <= 0.0 {
-                            continue;
-                        }
+                    }
+                    if !paint.opaque && look.alpha * brightest < UNSEEN {
+                        continue;
                     }
                     let colour = pack_colour(look, brightest);
                     let (turn, frame) = if carded {
@@ -1100,6 +1104,8 @@ fn update_particles(
         false
     });
 }
+
+const UNSEEN: f32 = 0.5 / 255.0;
 
 /// Emitters smaller than this share of a phone's screen draw their
 /// see-through particles in any order.
