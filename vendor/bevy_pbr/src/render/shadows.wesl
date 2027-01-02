@@ -375,6 +375,7 @@ fn fetch_directional_shadow(
     );
 
     // Blend with the next cascade, if there is one.
+    @if(!WEBGL2) {
     let next_near_bound = (1.0 - (*light).cascades_overlap_proportion) * this_far_bound;
     if (cascade_index + 1u < (*light).num_cascades && depth >= next_near_bound) {
         let next_shadow = sample_directional_cascade(
@@ -385,6 +386,7 @@ fn fetch_directional_shadow(
             frag_coord_xy,
         );
         shadow = mix(shadow, next_shadow, (depth - next_near_bound) / (this_far_bound - next_near_bound));
+    }
     }
     return mix(shadow, 1.0, smoothstep(0.4 * last, last, depth));
 }
