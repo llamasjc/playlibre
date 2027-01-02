@@ -19,6 +19,8 @@ const CHECK_EVERY: u32 = 30;
 const STABLE: u8 = 2;
 const SEND_FRAMES: u32 = 10;
 const SLACK: f32 = 0.9;
+const FADE: f32 = 0.4;
+const BAND: f32 = 256.0;
 
 #[derive(Default)]
 pub(crate) struct Rough {
@@ -176,6 +178,7 @@ struct Area {
     hi: Vec3,
     from: u32,
     level: u8,
+    fade: Option<(u8, f32)>,
 }
 
 #[derive(Resource, Default)]
@@ -184,6 +187,35 @@ pub(crate) struct FarAreas {
     areas: FastMap<IVec3, Area>,
     material: Option<Handle<StandardMaterial>>,
     old: Vec<(Entity, u32)>,
+}
+
+fn fade_in(d: f32, t: f32) -> VisibilityRange {
+    let x = d - t * BAND;
+    VisibilityRange { start_margin: x..x + BAND, end_margin: d + 2.0 * BAND..d + 3.0 * BAND, use_aabb: false }
+}
+
+fn fade_out(d: f32, t: f32) -> VisibilityRange {
+    let x = d - t * BAND;
+    VisibilityRange { start_margin: -2.0..-1.0, end_margin: x..x + BAND, use_aabb: false }
+}
+
+fn step(t: f32) -> f32 {
+    ((t * 16.0).ceil() / 16.0).clamp(1.0 / 16.0, 1.0)
+}
+
+fn set_range(
+    commands: &mut Commands,
+    entity: Entity,
+    now: Option<&VisibilityRange>,
+    want: Option<VisibilityRange>,
+) {
+    if now == want.as_ref() {
+        return;
+    }
+    match want {
+        Some(range) => commands.entity(entity).insert(range),
+        None => commands.entity(entity).remove::<VisibilityRange>(),
+    };
 }
 
 fn level(at: f32, now: u8, (near, far): (f32, f32)) -> u8 {
@@ -203,11 +235,12 @@ pub(crate) fn far_detail(
     mut state: ResMut<FarAreas>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    clusters: Query<(Entity, &FarShape, &Visibility, Has<VisibilityRange>), With<Cluster>>,
-    mut drawn: Query<&mut Visibility, Without<Cluster>>,
+    clusters: Query<(Entity, &FarShape, &Visibility, Option<&VisibilityRange>), With<Cluster>>,
+    mut drawn: Query<(&mut Visibility, Option<&VisibilityRange>), Without<Cluster>>,
     quality: Option<Res<crate::view::GraphicsQuality>>,
     cameras: Query<&GlobalTransform, With<crate::view::CameraRig>>,
     beat: Res<crate::beat::Beat>,
+    time: Res<Time>,
 ) {
     let state = &mut *state;
     state.frame = state.frame.wrapping_add(u32::from(beat.due()));
@@ -243,6 +276,7 @@ pub(crate) fn far_detail(
                 hi: Vec3::ZERO,
                 from: u32::MAX,
                 level: 0,
+                fade: None,
             });
             if now == area.members || area.making.is_some() {
                 area.stable = 0;
@@ -322,39 +356,57 @@ pub(crate) fn far_detail(
     }
 
     let eyes: Vec<Vec3> = cameras.iter().map(GlobalTransform::translation).collect();
+    let d = eyes.first().map(|eye| eye.length());
+    let dt = time.delta_secs() / FADE;
     for area in state.areas.values_mut() {
-        let near =
-            eyes.iter().map(|eye| eye.clamp(area.lo, area.hi).distance(*eye)).fold(f32::INFINITY, f32::min);
-        let mut want = if frame >= area.from { level(near, area.level, reach) } else { 0 };
-        if want == 2 && area.meshes[1].is_none() {
-            want = 1;
-        }
-        if want == 1 && area.meshes[0].is_none() {
-            want = 0;
-        }
-        if want != area.level {
-            for (k, mesh) in area.meshes.iter().enumerate() {
-                if let Some(mesh) = mesh
-                    && let Ok(mut shown) = drawn.get_mut(*mesh)
-                {
-                    *shown =
-                        if usize::from(want) == k + 1 { Visibility::Visible } else { Visibility::Hidden };
-                }
+        if let Some((_, t)) = &mut area.fade {
+            *t += dt;
+            if *t >= 1.0 || d.is_none() {
+                area.fade = None;
             }
-            area.level = want;
+        }
+        if area.fade.is_none() {
+            let near = eyes
+                .iter()
+                .map(|eye| eye.clamp(area.lo, area.hi).distance(*eye))
+                .fold(f32::INFINITY, f32::min);
+            let mut want = if frame >= area.from { level(near, area.level, reach) } else { 0 };
+            if want == 2 && area.meshes[1].is_none() {
+                want = 1;
+            }
+            if want == 1 && area.meshes[0].is_none() {
+                want = 0;
+            }
+            if want != area.level {
+                area.fade = d.map(|_| (area.level, 0.0));
+                area.level = want;
+            }
+        }
+        for (k, mesh) in area.meshes.iter().enumerate() {
+            let Some(mesh) = mesh else { continue };
+            let Ok((mut shown, range)) = drawn.get_mut(*mesh) else { continue };
+            let at = k as u8 + 1;
+            let (show, want) = match (area.fade, d) {
+                (Some((_, t)), Some(d)) if at == area.level => (true, Some(fade_in(d, step(t)))),
+                (Some((from, t)), Some(d)) if at == from => (true, Some(fade_out(d, step(t)))),
+                _ => (at == area.level, None),
+            };
+            set_range(&mut commands, *mesh, range, want);
+            shown.set_if_neq(if show { Visibility::Visible } else { Visibility::Hidden });
         }
     }
 
-    for (entity, shape, _, ranged) in &clusters {
-        let hide = state
-            .areas
-            .get(&shape.cell)
-            .is_some_and(|a| a.level > 0 && a.members.binary_search(&entity).is_ok());
-        if hide && !ranged {
-            commands.entity(entity).insert(VisibilityRange::abrupt(0.0, 0.0));
-        } else if !hide && ranged {
-            commands.entity(entity).remove::<VisibilityRange>();
-        }
+    for (entity, shape, _, range) in &clusters {
+        let want = match state.areas.get(&shape.cell) {
+            Some(a) if a.members.binary_search(&entity).is_ok() => match (a.fade, d) {
+                (Some((0, t)), Some(d)) if a.level > 0 => Some(fade_out(d, step(t))),
+                (Some((from, t)), Some(d)) if from > 0 && a.level == 0 => Some(fade_in(d, step(t))),
+                _ if a.level > 0 => Some(VisibilityRange::abrupt(0.0, 0.0)),
+                _ => None,
+            },
+            _ => None,
+        };
+        set_range(&mut commands, entity, range, want);
     }
 }
 
@@ -418,6 +470,34 @@ mod tests {
             all.triangles.len()
         );
         assert!(!far.triangles.is_empty());
+    }
+
+    fn dither(d: f32, r: &VisibilityRange) -> i32 {
+        let (x, y, z, w) = (r.start_margin.start, r.start_margin.end, r.end_margin.start, r.end_margin.end);
+        let (offset, lo, hi) = if d >= z { (0, z, w) } else { (-16, x, y) };
+        offset + (((d - lo) / (hi - lo) * 16.0).round() as i32).clamp(0, 16)
+    }
+
+    fn drawn(level: i32, threshold: i32) -> bool {
+        level == 0
+            || !(level <= -16 || level >= 16)
+                && !(level >= 0 && level + threshold >= 16 || level < 0 && 1 + level + threshold <= 0)
+    }
+
+    #[test]
+    fn fades_cover_every_pixel_once() {
+        for d in [12.0, 300.0, 2500.0, 9000.0] {
+            for i in 0..=16 {
+                let t = step(i as f32 / 16.0);
+                for lag in [-3.0, 0.0, 3.0] {
+                    let (a, b) = (dither(d + lag, &fade_in(d, t)), dither(d + lag, &fade_out(d, t)));
+                    for threshold in 0..16 {
+                        let shown = [drawn(a, threshold), drawn(b, threshold)];
+                        assert!(shown[0] != shown[1], "d {d} t {t} lag {lag} threshold {threshold}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
