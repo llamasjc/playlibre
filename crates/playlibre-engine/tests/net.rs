@@ -1141,6 +1141,35 @@ fn players_chat_with_bad_words_hidden() {
     assert_eq!(guest_heard, vec![(host_name, "hi Bea".to_owned())]);
 }
 
+#[test]
+fn muted_players_are_not_heard() {
+    let heard = |key: &'static str| {
+        let tree = Rc::new(RefCell::new(game()));
+        let mut host = PlaySession::host(tree, 0, None, true).unwrap();
+        host.set_guest_lookup(Box::new(move |_| Some(key.to_owned())));
+        host.set_chat_muted(Box::new(|account| account == "muted-key"));
+        let port = host.host_address().unwrap().port();
+        let mut guest = PlaySession::join(
+            Rc::new(RefCell::new(InstanceTree::new())),
+            &format!("127.0.0.1:{port}"),
+            "Bea",
+        )
+        .unwrap();
+        until(&mut host, &mut guest, CharacterInput::default(), |_, g| g.character().is_some());
+        guest.say("hi");
+        let mut heard = Vec::new();
+        for _ in 0..120 {
+            host.step(DT, CharacterInput::default());
+            guest.step(DT, CharacterInput::default());
+            heard.extend(host.take_chat().into_iter().map(|(_, s)| s));
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        heard
+    };
+    assert_eq!(heard("someone-else"), vec!["hi".to_owned()]);
+    assert!(heard("muted-key").is_empty());
+}
+
 const ADMIN_SCRIPT: &str = r#"
     local Players = game:GetService("Players")
     local admins = { "Bea", "Player1" }

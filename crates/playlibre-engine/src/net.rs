@@ -1347,6 +1347,7 @@ pub(crate) struct Hosting {
     /// How long a joined computer may say nothing before it is let go.
     silence: Duration,
     log_access: Option<LogAccess>,
+    chat_muted: Option<ChatMuted>,
     recent_log: VecDeque<Json>,
     /// When joined computers were last told the host's clock.
     clock_told: Option<Instant>,
@@ -1392,6 +1393,8 @@ pub enum KnownUserId {
 pub type UserIdLookup = Box<dyn Fn(&str) -> KnownUserId + Send + Sync>;
 
 pub type LogAccess = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
+pub type ChatMuted = Box<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Someone removed from a hosted game.
 #[derive(Debug, Clone, PartialEq)]
@@ -4676,6 +4679,7 @@ impl PlaySession {
             user_ids: None,
             silence: SILENCE_LIMIT,
             log_access: None,
+            chat_muted: None,
             recent_log: VecDeque::new(),
             clock_told: None,
             rewind: Default::default(),
@@ -5204,6 +5208,12 @@ impl PlaySession {
     pub fn set_log_access(&mut self, access: LogAccess) {
         if let Link::Host(host) = &mut self.link {
             host.log_access = Some(access);
+        }
+    }
+
+    pub fn set_chat_muted(&mut self, muted: ChatMuted) {
+        if let Link::Host(host) = &mut self.link {
+            host.chat_muted = Some(muted);
         }
     }
 
@@ -5787,6 +5797,10 @@ impl PlaySession {
                         if let Some(text) =
                             message.get("s").and_then(Json::as_str).and_then(crate::chat::clean)
                             && peer.chat.spend(1.0, now)
+                            && !host
+                                .chat_muted
+                                .as_ref()
+                                .is_some_and(|muted| peer.account.as_deref().is_some_and(muted))
                         {
                             if self.avatars.iter().any(|a| !a.remote) {
                                 self.chat.hear(player, text.clone());

@@ -5831,6 +5831,8 @@ fn apply(action: Action, engine: &mut EngineState, editor: &mut Editor, now: f64
                                     crate::identity().ok().map(|me| me.player_id()),
                                     None,
                                 ));
+                                session
+                                    .set_chat_muted(crate::server::chat_muted(playlibre_hub::hub_address()));
                                 editor.tunnel = Some(Tunnel::Host(tunnel));
                                 if let Ok(me) = crate::identity() {
                                     let game = editor.file.as_ref().and_then(|f| f.file_stem()).map_or_else(

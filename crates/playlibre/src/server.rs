@@ -370,6 +370,32 @@ pub(crate) fn log_access(
     })
 }
 
+pub(crate) fn chat_muted(address: String) -> playlibre_engine::net::ChatMuted {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    const KNOWN_FOR: Duration = Duration::from_secs(60);
+    let known: Arc<Mutex<HashMap<String, (Instant, bool)>>> = Arc::default();
+    Box::new(move |account: &str| {
+        let mut list = known.lock().unwrap();
+        let cached = list.get(account).copied();
+        if let Some((at, muted)) = cached
+            && at.elapsed() < KNOWN_FOR
+        {
+            return muted;
+        }
+        let muted = cached.is_some_and(|(_, m)| m);
+        list.insert(account.to_owned(), (Instant::now(), muted));
+        let (known, address, account) = (known.clone(), address.clone(), account.to_owned());
+        std::thread::spawn(move || {
+            if let Ok(rule) = HubClient::new(&address).chat_rule(&account) {
+                let muted = rule.chat == playlibre_hub::Chat::Off || rule.muted_secs.is_some_and(|s| s > 0);
+                known.lock().unwrap().insert(account, (Instant::now(), muted));
+            }
+        });
+        muted
+    })
+}
+
 /// Reserves a server's code from `ReserveServer` on the Hub, so only the
 /// players the game sends there get in.
 pub(crate) fn reserve(hub: &HubClient, identity: &Identity, game_id: &str, code: String) {
@@ -532,7 +558,8 @@ pub fn run(
         HubUse::At(address) => address.clone(),
         HubUse::None => playlibre_hub::hub_address(),
     };
-    session.set_log_access(log_access(address, None, game_id.clone()));
+    session.set_log_access(log_access(address.clone(), None, game_id.clone()));
+    session.set_chat_muted(chat_muted(address));
     say(format!("Hosting {game} on port {port}. Getting a join code…"));
 
     let hub = match hub {
