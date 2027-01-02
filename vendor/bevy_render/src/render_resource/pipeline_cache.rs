@@ -593,6 +593,14 @@ impl PipelineCache {
                 let mut shader_cache = shader_cache.lock().unwrap();
                 let mut layout_cache = layout_cache.lock().unwrap();
 
+                let _compiling = set_compiling(
+                    descriptor.label.as_deref(),
+                    descriptor
+                        .fragment
+                        .as_ref()
+                        .map_or(&descriptor.vertex.shader_defs, |f| &f.shader_defs),
+                );
+
                 let vertex_module = match shader_cache.get(
                     id,
                     descriptor.vertex.shader.id(),
@@ -652,14 +660,6 @@ impl PipelineCache {
                     .iter()
                     .map(|(k, v)| (k.as_ref(), *v))
                     .collect();
-
-                set_compiling(
-                    descriptor.label.as_deref(),
-                    descriptor
-                        .fragment
-                        .as_ref()
-                        .map_or(&descriptor.vertex.shader_defs, |f| &f.shader_defs),
-                );
 
                 let descriptor = RawRenderPipelineDescriptor {
                     multiview_mask: None,
@@ -724,6 +724,8 @@ impl PipelineCache {
                 let mut shader_cache = shader_cache.lock().unwrap();
                 let mut layout_cache = layout_cache.lock().unwrap();
 
+                let _compiling =
+                    set_compiling(descriptor.label.as_deref(), &descriptor.shader_defs);
                 let compute_module =
                     match shader_cache.get(id, descriptor.shader.id(), &descriptor.shader_defs) {
                         Ok(module) => module,
@@ -743,7 +745,6 @@ impl PipelineCache {
                     .iter()
                     .map(|(k, v)| (k.as_ref(), *v))
                     .collect();
-                set_compiling(descriptor.label.as_deref(), &descriptor.shader_defs);
                 let descriptor = RawComputePipelineDescriptor {
                     label: descriptor.label.as_deref(),
                     layout: layout.as_ref().map(|layout| -> &PipelineLayout { layout }),
@@ -1242,7 +1243,8 @@ static COMPILING_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::Atom
 static COMPILING: [core::sync::atomic::AtomicU8; 1024] =
     [const { core::sync::atomic::AtomicU8::new(0) }; 1024];
 
-fn set_compiling(label: Option<&str>, defs: &[ShaderDefVal]) {
+#[must_use]
+fn set_compiling(label: Option<&str>, defs: &[ShaderDefVal]) -> Compiling {
     use core::sync::atomic::Ordering::Relaxed;
     let mut text = String::from(label.unwrap_or("?"));
     for def in defs {
@@ -1259,6 +1261,15 @@ fn set_compiling(label: Option<&str>, defs: &[ShaderDefVal]) {
         slot.store(*byte, Relaxed);
     }
     COMPILING_LEN.store(bytes.len(), Relaxed);
+    Compiling
+}
+
+struct Compiling;
+
+impl Drop for Compiling {
+    fn drop(&mut self) {
+        COMPILING_LEN.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 pub fn compiling(out: &mut [u8]) -> &[u8] {
