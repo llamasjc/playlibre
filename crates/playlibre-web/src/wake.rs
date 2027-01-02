@@ -96,6 +96,9 @@ thread_local! {
     static SEEN: Cell<(f64, f64)> = const { Cell::new((0.0, 1000.0 / 60.0)) };
     static OPENED: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
     static SHOWN: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
+    static WINDOW: Option<web_sys::Window> = web_sys::window();
+    static DOCUMENT: Option<web_sys::Document> = web_sys::window().and_then(|w| w.document());
+    static PERFORMANCE: Option<web_sys::Performance> = web_sys::window().and_then(|w| w.performance());
 }
 
 pub fn timings() -> (f64, f64) {
@@ -320,10 +323,12 @@ fn shown(at: f64) -> f64 {
 }
 
 fn later(what: &Closure<dyn FnMut()>, wait: i32) -> bool {
-    web_sys::window().is_some_and(|window| {
-        window
-            .set_timeout_with_callback_and_timeout_and_arguments_0(what.as_ref().unchecked_ref(), wait)
-            .is_ok()
+    WINDOW.with(|window| {
+        window.as_ref().is_some_and(|window| {
+            window
+                .set_timeout_with_callback_and_timeout_and_arguments_0(what.as_ref().unchecked_ref(), wait)
+                .is_ok()
+        })
     })
 }
 
@@ -348,17 +353,19 @@ fn keep_asking() {
 }
 
 fn request(frame: &Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>>) {
-    if let (Some(window), Some(frame)) = (web_sys::window(), frame.borrow().as_ref()) {
-        let _ = window.request_animation_frame(frame.as_ref().unchecked_ref());
-    }
+    WINDOW.with(|window| {
+        if let (Some(window), Some(frame)) = (window, frame.borrow().as_ref()) {
+            let _ = window.request_animation_frame(frame.as_ref().unchecked_ref());
+        }
+    });
 }
 
 pub fn now() -> f64 {
-    web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now())
+    PERFORMANCE.with(|p| p.as_ref().map_or(0.0, |p| p.now()))
 }
 
 fn hidden() -> bool {
-    web_sys::window().and_then(|w| w.document()).is_some_and(|d| d.hidden())
+    DOCUMENT.with(|d| d.as_ref().is_some_and(|d| d.hidden()))
 }
 
 pub fn nudge() {
