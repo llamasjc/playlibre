@@ -2611,6 +2611,23 @@ function reportCard(q) {
       el('button', { class: 'chip', disabled: mod.busy, onclick: () => step('ban', { hours: Number(banFor.value) }, 'Banned.') }, icon(ICON.lock), 'Ban')));
 }
 
+function reviewPanel(list, first) {
+  return el('div', {},
+    el('h2', { class: 'section' }, `Review (${list.length})`),
+    el('div', { class: 'hats' },
+      el('button', { class: `chip${first ? '' : ' on'}`, disabled: mod.busy, onclick: () => first && moderate('review_after', {}, 'Review after.') }, 'Review after'),
+      el('button', { class: `chip${first ? ' on' : ''}`, disabled: mod.busy, onclick: () => !first && moderate('review_first', {}, 'Review first.') }, 'Review first')),
+    list.length ? list.map((w) => el('div', { class: 'person' },
+      el('div', { class: 'what' },
+        el('span', { class: 'tag kind' }, KINDS[w.kind] || w.kind), ' ',
+        w.kind === 'game' ? el('a', { href: gameHrefOf(w.target) }, el('b', {}, w.name)) : el('b', {}, w.name),
+        el('small', { class: 'soft' }, ' · ', w.creator_id ? playerLink(w.creator_id, w.creator) : 'Someone', ` · ${ago(w.secs_ago)}`),
+        w.held && el('span', { class: 'tag admin', style: 'margin-left:6px' }, 'Hidden')),
+      el('div', { class: 'buttons' },
+        el('button', { class: 'chip', disabled: mod.busy, onclick: () => moderate('approve', { kind: w.kind, target: w.target }, 'Approved.') }, icon(ICON.check), 'Approve'),
+        el('button', { class: 'chip', disabled: mod.busy, onclick: () => moderate('remove', { kind: w.kind, target: w.target }, 'Taken down.') }, icon(ICON.trash), 'Take down')))) : el('p', { class: 'soft' }, 'Nothing new.'));
+}
+
 function penaltyRow(p, action, done) {
   return el('div', { class: 'person' },
     el('div', { class: 'what' }, playerLink(p.player_id, p.name),
@@ -2704,6 +2721,7 @@ function moderationPage() {
   out.push(appeals.length ? appeals.map(appealCard) : el('div', { class: 'empty' }, 'No appeals.'));
   out.push(el('h2', { class: 'section' }, `Reports (${b.reports.length})`));
   out.push(b.reports.length ? b.reports.map(reportCard) : el('div', { class: 'empty' }, 'Nothing reported.'));
+  out.push(reviewPanel(b.review || [], b.review_first));
   out.push(el('div', { class: 'columns' },
     el('div', {}, el('h2', { class: 'subhead' }, `Banned (${b.banned.length})`), b.banned.map((p) => penaltyRow(p, 'unban', 'Unbanned.'))),
     el('div', {}, el('h2', { class: 'subhead' }, `Muted (${b.muted.length})`), b.muted.map((p) => penaltyRow(p, 'unmute', 'Unmuted.')))));

@@ -41,6 +41,9 @@ pub const HUB_HELP: &str = "\
   remove <kind> <id>           take one down for good (kind: game, item,
                                comment, message
                                or group)
+  review                       list new games and hats waiting for review
+  review first|after           hide new ones until approved, or only list them
+  approve <kind> <id>          take one off the review list (kind: game or item)
   accounts [search]            list accounts
   owners                       list the Hub's owners (its admins)
   owner add|remove <name or player id>
@@ -239,6 +242,43 @@ pub fn cli(args: &[String], default_data: &Path) -> Result<(), String> {
             crate::take_down(&db, kind, id)?;
             crate::moderate::log(&db, "", crate::ModAction::Remove, kind, id, "", "", "", None, 0);
             println!("{kind} {id} is gone.");
+            Ok(())
+        }
+        ["review"] => {
+            let db = crate::open_db(Some(&data))?;
+            println!("Review {}.", if crate::review::first(&db) { "first" } else { "after" });
+            for w in crate::review::waiting(&db, 1000) {
+                println!(
+                    "{:<5} {:<24} {:<30} {:<20}{}",
+                    w.kind,
+                    w.target,
+                    w.name,
+                    w.creator.as_deref().unwrap_or("?"),
+                    if w.held { " held" } else { "" }
+                );
+            }
+            Ok(())
+        }
+        ["review", how @ ("first" | "after")] => {
+            crate::review::set_first(&crate::open_db(Some(&data))?, *how == "first")?;
+            println!("Review {how}.");
+            Ok(())
+        }
+        ["approve", kind, id] => {
+            let db = crate::open_db(Some(&data))?;
+            let c = crate::ModChange {
+                moderator_id: String::new(),
+                action: crate::ModAction::Approve,
+                kind: (*kind).to_owned(),
+                target: (*id).to_owned(),
+                player_id: String::new(),
+                reason: String::new(),
+                hours: 0,
+                time: 0,
+                signature: String::new(),
+            };
+            crate::moderate::apply(&db, "", &c)?;
+            println!("{kind} {id} is approved.");
             Ok(())
         }
         ["accounts", search @ ..] => {

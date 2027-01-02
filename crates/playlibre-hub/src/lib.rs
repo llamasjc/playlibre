@@ -192,10 +192,12 @@ pub use products::{
 };
 mod ratings;
 mod recovery;
+mod review;
 pub use recovery::{
     RECOVERY_CODES, RecoveryAsk, RecoveryCodes, ResetAsk, ResetFinish, SIGNED_OUT, Session, SessionInfo,
     SessionStart, SignOutEverywhere, recovery_message, session_message, sign_out_message,
 };
+pub use review::Waiting;
 mod scan;
 pub use scan::Scanner;
 pub mod scrub;
@@ -1279,6 +1281,7 @@ pub fn open_db(path: Option<&Path>) -> Result<Connection, String> {
     tax::create_tables(&db)?;
     scan::create_tables(&db)?;
     library::create_tables(&db)?;
+    review::create_tables(&db)?;
     recovery::finish_moves(&db).map_err(|e| format!("could not finish moving accounts: {e}"))?;
     recovery::keep_user_ids(&db).map_err(|e| format!("could not settle players' ids: {e}"))?;
     // Hubs from before game numbers: number every game there is.
@@ -1617,7 +1620,8 @@ fn hidden_sql(kind: &str, column: &str) -> String {
     format!(
         "((SELECT COUNT(*) FROM reports r WHERE r.kind = '{kind}' AND r.target = {column}) >= {HIDE_AFTER_REPORTS}
           AND NOT EXISTS (SELECT 1 FROM cleared c WHERE c.kind = '{kind}' AND c.target = {column})
-         OR EXISTS (SELECT 1 FROM copyright_holds h WHERE h.kind = '{kind}' AND h.target = {column}))"
+         OR EXISTS (SELECT 1 FROM copyright_holds h WHERE h.kind = '{kind}' AND h.target = {column})
+         OR EXISTS (SELECT 1 FROM review v WHERE v.kind = '{kind}' AND v.target = {column} AND v.held = 1))"
     )
 }
 
@@ -1888,7 +1892,9 @@ async fn publish(
             manage::keep_version(&db, id, version + 1, &title, &game.place, now).map_err(internal)?;
             manage::keep_host_place(&db, id, version + 1, game.host_place.as_deref()).map_err(internal)?;
             copies::keep(&db, id, &owner, &prints).map_err(internal)?;
-            follows::game_published(&db, id, &title, author_id.as_deref(), false);
+            if !review::queue(&db, "game", id, false) {
+                follows::game_published(&db, id, &title, author_id.as_deref(), false);
+            }
             Ok(Json(Published { game_id: id.to_owned(), version: version as u32 + 1 }))
         }
         None => {
@@ -1905,7 +1911,9 @@ async fn publish(
             manage::keep_version(&db, &id, 1, &title, &game.place, now).map_err(internal)?;
             manage::keep_host_place(&db, &id, 1, game.host_place.as_deref()).map_err(internal)?;
             copies::keep(&db, &id, &owner, &prints).map_err(internal)?;
-            follows::game_published(&db, &id, &title, author_id.as_deref(), true);
+            if !review::queue(&db, "game", &id, true) {
+                follows::game_published(&db, &id, &title, author_id.as_deref(), true);
+            }
             Ok(Json(Published { game_id: id, version: 1 }))
         }
     }
@@ -2107,6 +2115,7 @@ async fn share_item(
         params![item_id, item.creator_id, name, item.kind, data, now()],
     )
     .map_err(internal)?;
+    review::queue(&db, "item", &item_id, true);
     let creator: Option<String> = db
         .query_row("SELECT name FROM accounts WHERE player_id = ?1", params![item.creator_id], |r| r.get(0))
         .optional()
@@ -2422,6 +2431,7 @@ pub fn take_down(db: &Connection, kind: &str, target: &str) -> Result<(), String
         copies::forget(db, target);
         manage::forget(db, target);
     }
+    review::forget(db, kind, target);
     Ok(())
 }
 

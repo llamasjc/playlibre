@@ -84,6 +84,9 @@ pub enum ModAction {
     HostBan,
     /// Lets them host again.
     HostUnban,
+    Approve,
+    ReviewFirst,
+    ReviewAfter,
 }
 
 impl ModAction {
@@ -103,6 +106,9 @@ impl ModAction {
             ModAction::ShutDown => "shut_down",
             ModAction::HostBan => "host_ban",
             ModAction::HostUnban => "host_unban",
+            ModAction::Approve => "approve",
+            ModAction::ReviewFirst => "review_first",
+            ModAction::ReviewAfter => "review_after",
         }
     }
 }
@@ -300,6 +306,10 @@ pub struct Dashboard {
     /// The newest files put in the creators' library, to look over.
     #[serde(default)]
     pub uploads: Vec<crate::LibraryItem>,
+    #[serde(default)]
+    pub review: Vec<crate::review::Waiting>,
+    #[serde(default)]
+    pub review_first: bool,
 }
 
 /// A player who may add hats to the catalog.
@@ -597,7 +607,21 @@ pub fn dashboard(db: &Connection) -> Dashboard {
         })
         .collect();
     let uploads = crate::library::recent_uploads(db, 60);
-    Dashboard { reports, banned, muted, log, appeals, hat_makers, community, host_bans, uploads }
+    let review = crate::review::waiting(db, 200);
+    let review_first = crate::review::first(db);
+    Dashboard {
+        reports,
+        banned,
+        muted,
+        log,
+        appeals,
+        hat_makers,
+        community,
+        host_bans,
+        uploads,
+        review,
+        review_first,
+    }
 }
 
 fn log_entries(db: &Connection, filter: &str, player_id: &str, limit: i64) -> Vec<LogEntry> {
@@ -767,6 +791,23 @@ pub fn apply(db: &Connection, moderator_id: &str, c: &ModChange) -> Result<(), S
         ModAction::HostUnban => {
             player = who()?;
             crate::community::unban_host(db, &player)?;
+        }
+        ModAction::Approve => {
+            if kind != "game" && kind != "item" {
+                return Err("pick a game or item".into());
+            }
+            player = found.as_ref().and_then(|f| f.1.clone()).unwrap_or_default();
+            if crate::review::approve(db, kind, target)? && kind == "game" {
+                let title: String = db
+                    .query_row("SELECT title FROM games WHERE game_id = ?1", params![target], |r| r.get(0))
+                    .map_err(|e| e.to_string())?;
+                let author = (!player.is_empty()).then_some(player.as_str());
+                crate::follows::game_published(db, target, &title, author, true);
+            }
+        }
+        ModAction::ReviewFirst | ModAction::ReviewAfter => {
+            player = String::new();
+            crate::review::set_first(db, c.action == ModAction::ReviewFirst)?;
         }
         ModAction::HatMaker | ModAction::NoHatMaker => {
             player = owner::set_hat_maker(db, &who()?, c.action == ModAction::HatMaker)?;
