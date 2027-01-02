@@ -5,6 +5,9 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
 ## Unreleased
 
+- **Private servers:** invite anyone with a link. The owner copies the
+  invite link from the game's page, turns it off or makes a new one,
+  removes invited players, and chooses whether friends can join too.
 - **Physics:** characters meet cylinders as their real round shape.
 - **Android:** the app installs over older copies again. Phones with a copy
   from before 0.1.39 said the package appears to be invalid, because newer

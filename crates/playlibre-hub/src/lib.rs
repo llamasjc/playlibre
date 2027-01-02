@@ -115,7 +115,7 @@ pub use follows::{
     follow_message, follows_message, notifications_message, notifications_seen_message,
 };
 pub use places::{
-    MAX_PLACES, MAX_PRIVATE_SERVERS, PlaceChange, PlaceInfo, PrivateAction, PrivateServer,
+    MAX_PLACES, MAX_PRIVATE_SERVERS, PlaceChange, PlaceInfo, PrivateAction, PrivateMember, PrivateServer,
     PrivateServerChange, ReserveRequest, place_download_id, place_message, private_server_message,
     private_servers_message, reserve_message,
 };
@@ -2781,7 +2781,7 @@ async fn play(
     fleet.play(&db, &request, who).map(Json).map_err(|e| match e {
         fleet::PlayError::BadRequest(why) => (StatusCode::BAD_REQUEST, why.to_owned()),
         fleet::PlayError::NotAllowed => {
-            (StatusCode::FORBIDDEN, "only its owner and their friends play on that private server".into())
+            (StatusCode::FORBIDDEN, "you aren't invited to that private server".into())
         }
         fleet::PlayError::UnknownGame => (StatusCode::NOT_FOUND, "the Hub doesn't know that game".into()),
         fleet::PlayError::NoSuchServer => (StatusCode::NOT_FOUND, "there is no such server".into()),

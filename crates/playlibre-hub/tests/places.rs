@@ -185,6 +185,47 @@ fn places_and_servers_of_their_own() {
     assert_eq!(flag("--private-owner"), maker_id);
     assert_eq!(flag("--game"), game);
 
+    // Anyone with its invite link joins it, until the owner turns the link
+    // off or removes them; friends stop seeing it once the owner says so.
+    let change = |key: &[u8; 32], action: PrivateAction, code: &str, name: &str| {
+        let mut c = PrivateServerChange {
+            player_id: player_id_of(key),
+            action,
+            game_id: String::new(),
+            name: name.into(),
+            code: code.into(),
+            time: ms(),
+            signature: String::new(),
+        };
+        c.signature = sign(key, &private_server_message(&c));
+        hub.change_private_server(&c)
+    };
+    let invite = mine[0].invite.clone();
+    assert!(!invite.is_empty());
+    let stranger_id = player_id_of(&stranger);
+    assert!(change(&stranger, PrivateAction::Join, "nosuchinvite123", "").is_err());
+    let joined = change(&stranger, PrivateAction::Join, &invite, "").unwrap();
+    assert_eq!(joined[0].code, code);
+    assert!(joined[0].invite.is_empty());
+    assert!(play(&hub, &stranger, ask("ticketinvited")).is_ok());
+    let theirs = change(&maker, PrivateAction::Link, &code, "").unwrap();
+    assert_eq!(theirs[0].members[0].player_id, stranger_id);
+    assert_ne!(theirs[0].invite, invite);
+    assert!(change(&friend, PrivateAction::Join, &invite, "").is_err());
+    assert!(change(&stranger, PrivateAction::Kick, &code, &stranger_id).is_err());
+    let theirs = change(&maker, PrivateAction::Kick, &code, &stranger_id).unwrap();
+    assert!(theirs[0].members.is_empty());
+    assert!(play(&hub, &stranger, ask("ticketkicked")).is_err());
+    change(&maker, PrivateAction::FriendsOff, &code, "").unwrap();
+    assert!(play(&hub, &friend, ask("ticketnofriends")).is_err());
+    let time = ms();
+    let seen = hub
+        .private_servers(&friend_id, time, &sign(&friend, &private_servers_message(&friend_id, time)))
+        .unwrap();
+    assert!(seen.is_empty());
+    let theirs = change(&maker, PrivateAction::Unlink, &code, "").unwrap();
+    assert!(theirs[0].invite.is_empty());
+
     // A reserved server of another place: anyone the game sends with its
     // code, once one of the game's servers has reserved it.
     let reserved = |ticket: &str| PlayRequest {

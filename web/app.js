@@ -1369,6 +1369,11 @@ function game() {
   if (canonical.startsWith('/games/') && location.pathname !== canonical) {
     history.replaceState(null, '', canonical + location.search + location.hash);
   }
+  const invite = new URLSearchParams(location.search).get('invite');
+  if (invite && session) {
+    history.replaceState(null, '', location.pathname);
+    setTimeout(() => changePrivateServer('join', '', '', invite, "You're in. Press Play on it under Private servers."));
+  }
   const best = bestServer(entry.servers);
   const hostable = entry.source !== 'live';
   const stats = [[count(entry.playing), 'Playing'], [String(entry.servers.length), 'Servers']];
@@ -1387,6 +1392,7 @@ function game() {
     : entry.byId ? el('a', { href: `/user/${entry.byId}` }, `By ${entry.by}`) : el('div', { style: 'color:var(--link)' }, `By ${entry.by}`);
   const out = [
     back,
+    invite && !session && el('div', { class: 'status' }, "You're invited to a private server. ", el('a', { href: '/sign-in' }, 'Sign in'), ' and open the link again to join.'),
     el('div', { class: 'hero' },
       el('div', { class: 'pic' }, gameIcon(440, 248, entry.key, entry.game)),
       el('div', {},
@@ -4090,7 +4096,7 @@ function passesPanel(entry) {
         } }, credits(p.price)))))));
 }
 
-// --- Private servers: a server of a game for its owner and their friends ---
+// --- Private servers: a server of a game for its owner, those they invite, and their friends ---
 
 let privates = { who: null, list: null, busy: false, name: '' };
 
@@ -4129,19 +4135,30 @@ function privateServersPanel(entry) {
   if (!session || entry.game?.private) return null;
   const list = (loadPrivateServers() || []).filter((p) => p.game_id === entry.key);
   const name = el('input', { type: 'text', maxlength: 50, value: privates.name, placeholder: `Such as ${session.name || 'My'}'s server`, oninput: (e) => { privates.name = e.target.value; } });
+  const inviteLink = (p) => `${location.origin}${gameHref(entry)}?invite=${encodeURIComponent(p.invite)}`;
+  const mine = (p) => p.owner_id === session.playerId;
   return el('div', { class: 'about' }, el('div', { class: 'caps' }, 'Private servers'),
-    el('p', { class: 'note' }, 'A server of your own: only you and your friends can play on it.'),
-    list.length ? el('div', { class: 'versions' }, list.map((p) => el('div', { class: 'person' },
-      el('div', { class: 'what' }, el('b', {}, p.name), el('small', { class: 'soft' }, `${p.owner_id === session.playerId ? 'Yours' : `${p.owner}'s`}${p.players ? ` · ${p.players} playing` : ''}`)),
-      el('div', { class: 'buttons' },
-        el('button', { class: 'chip', onclick: () => launch(appLink('private', `${entry.key}:${p.code}`), `Joining ${p.name}.`) }, icon(ICON.play), 'Play'),
-        p.owner_id === session.playerId && el('button', { class: 'chip', disabled: privates.busy, onclick: (e) => {
-          const b = e.currentTarget;
-          if (b.dataset.sure) changePrivateServer('remove', '', '', p.code, `Removed ${p.name}.`);
-          else { b.dataset.sure = '1'; b.replaceChildren(icon(ICON.trash), ' Remove?'); }
-        } }, icon(ICON.trash), 'Remove'))))) : null,
+    el('p', { class: 'note' }, 'A server of your own: only you, your friends and those you invite can play on it.'),
+    list.length ? el('div', { class: 'versions' }, list.map((p) => el('div', {},
+      el('div', { class: 'person' },
+        el('div', { class: 'what' }, el('b', {}, p.name), el('small', { class: 'soft' }, `${mine(p) ? 'Yours' : `${p.owner}'s`}${p.players ? ` · ${p.players} playing` : ''}`)),
+        el('div', { class: 'buttons' },
+          el('button', { class: 'chip', onclick: () => launch(appLink('private', `${entry.key}:${p.code}`), `Joining ${p.name}.`) }, icon(ICON.play), 'Play'),
+          mine(p) && p.invite && el('button', { class: 'chip', onclick: () => { navigator.clipboard?.writeText(inviteLink(p)); flash = { text: 'Invite link copied.' }; render(); } }, icon(ICON.userPlus), 'Copy invite link'),
+          mine(p) && el('button', { class: 'chip', disabled: privates.busy, onclick: () => changePrivateServer(p.invite ? 'unlink' : 'link', '', '', p.code, p.invite ? 'Invite link turned off.' : 'New invite link made.') }, p.invite ? 'Turn link off' : 'Make link'),
+          !mine(p) && el('button', { class: 'chip', disabled: privates.busy, onclick: () => changePrivateServer('leave', '', '', p.code, `Left ${p.name}.`) }, icon(ICON.x), 'Leave'),
+          mine(p) && el('button', { class: 'chip', disabled: privates.busy, onclick: (e) => {
+            const b = e.currentTarget;
+            if (b.dataset.sure) changePrivateServer('remove', '', '', p.code, `Removed ${p.name}.`);
+            else { b.dataset.sure = '1'; b.replaceChildren(icon(ICON.trash), ' Remove?'); }
+          } }, icon(ICON.trash), 'Remove'))),
+      mine(p) && el('label', { class: 'soft' }, el('input', { type: 'checkbox', checked: p.friends, disabled: privates.busy, onchange: (e) => changePrivateServer(e.target.checked ? 'friends-on' : 'friends-off', '', '', p.code, e.target.checked ? 'Your friends can join it.' : 'Only those you invite can join it.') }), ' Friends can join'),
+      mine(p) && (p.members || []).map((m) => el('div', { class: 'person' },
+        el('div', { class: 'what' }, el('a', { href: `/user/${m.player_id}` }, m.name), el('small', { class: 'soft' }, 'Invited')),
+        el('div', { class: 'buttons' },
+          el('button', { class: 'chip', disabled: privates.busy, onclick: () => changePrivateServer('kick', '', m.player_id, p.code, `${m.name} can't join it any more.`) }, icon(ICON.userMinus), 'Remove'))))))) : null,
     el('div', { class: 'form-actions' }, name,
-      el('button', { class: 'btn small', disabled: privates.busy, onclick: () => name.value.trim() && changePrivateServer('create', entry.key, name.value.trim(), '', `Made ${name.value.trim()}. Your friends see it here too.`) }, icon(ICON.check), 'Make one')));
+      el('button', { class: 'btn small', disabled: privates.busy, onclick: () => name.value.trim() && changePrivateServer('create', entry.key, name.value.trim(), '', `Made ${name.value.trim()}. Copy its invite link to bring others.`) }, icon(ICON.check), 'Make one')));
 }
 
 async function changePass(gameId, c, said) {

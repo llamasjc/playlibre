@@ -212,6 +212,8 @@ pub fn delete_account(db: &Connection, player_id: &str) -> Result<(), String> {
         "DELETE FROM trades WHERE from_id = ?1 OR to_id = ?1",
         "DELETE FROM party_invites WHERE from_id = ?1",
         "DELETE FROM serials WHERE owner_id = ?1",
+        "DELETE FROM private_members WHERE player_id = ?1
+            OR code IN (SELECT code FROM private_servers WHERE owner_id = ?1)",
         "DELETE FROM private_servers WHERE owner_id = ?1",
         "DELETE FROM resale WHERE seller_id = ?1",
         "DELETE FROM servers WHERE host_id = ?1 OR account_id = ?1",
