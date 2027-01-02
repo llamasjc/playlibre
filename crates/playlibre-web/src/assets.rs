@@ -69,6 +69,11 @@ pub fn start(hub: &str) {
     playlibre_engine::pictures::set_hub_assets(std::path::PathBuf::new(), fetch);
     playlibre_engine::pictures::set_hub_ahead(fetch_ahead);
     playlibre_engine::pictures::set_library(look_up);
+    playlibre_engine::pictures::set_picture_fetch(fetch_picture);
+}
+
+fn fetch_picture(file: String) {
+    ask(Ask::Picture(file));
 }
 
 fn look_up(number: String) {
@@ -87,6 +92,7 @@ enum Ask {
     Library(String),
     Asset(String),
     Ahead(String),
+    Picture(String),
 }
 
 static ASKED: Mutex<Vec<Ask>> = Mutex::new(Vec::new());
@@ -103,6 +109,7 @@ pub fn pump() {
             Ask::Library(number) => look_up_now(number),
             Ask::Asset(hash) => fetch_now(hash),
             Ask::Ahead(hash) => AHEAD.with_borrow_mut(|a| a.push_back(hash)),
+            Ask::Picture(file) => picture_now(file),
         }
     }
     while FETCHING.get() == 0 && WARMING.get() < WARM_AT_ONCE {
@@ -147,6 +154,14 @@ fn look_up_now(number: String) {
             Some(format!("{}{hash}.{ending}", playlibre_engine::pictures::HUB_ASSET))
         });
         playlibre_engine::pictures::library_found(&number, address);
+    });
+}
+
+fn picture_now(file: String) {
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Some(bytes) = get(&format!("/player/pictures/{file}?v={}", version())).await {
+            playlibre_engine::pictures::picture_arrived(file, bytes);
+        }
     });
 }
 

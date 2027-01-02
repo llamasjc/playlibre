@@ -187,6 +187,9 @@ if [ "$part" != webgpu ]; then
     fonts=("$out/NotoSansSC-Regular.otf" "$out/emoji.bin")
     cp "$root/crates/playlibre/assets/fonts/NotoSansSC-Regular.otf" "$root/crates/playlibre/assets/emoji/emoji.bin" "$out/"
     if [ -z "$quick" ]; then compress "${fonts[@]}"; fi
+    mkdir -p "$out/pictures"
+    grep -o 'picture!("[^"]*")' "$root/crates/playlibre-engine/src/pictures.rs" | cut -d'"' -f2 \
+        | sed "s#^\.\./#$root/crates/playlibre-engine/#" | xargs cp -t "$out/pictures/"
 fi
 if [ "$part" != webgl ]; then
     for kind in $kinds; do build "$kind" playlibre_web_webgpu --no-default-features --features webgpu; done

@@ -42,106 +42,161 @@ use bevy::render::render_resource::TextureFormat;
 pub const BUILT_IN: &str = playlibre_instance::animation::BUILT_IN;
 use playlibre_instance::animation::built_in_name;
 
-/// Built-in pictures, by name after [`BUILT_IN`].
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! picture {
+    ($path:literal) => {
+        include_bytes!($path)
+    };
+}
+
+#[cfg(target_arch = "wasm32")]
+macro_rules! picture {
+    ($path:literal) => {
+        $path.as_bytes()
+    };
+}
+
+/// Built-in pictures, by name after [`BUILT_IN`]. In a browser each holds
+/// its file's path instead, fetched when first used (see [`set_picture_fetch`]).
 pub const PICTURES: &[(&str, &[u8])] = &[
-    ("coin", include_bytes!("../assets/coin.png")),
-    ("smile", include_bytes!("../assets/smile.png")),
-    ("star", include_bytes!("../assets/star.png")),
-    ("arrow", include_bytes!("../assets/arrow.png")),
-    ("checker", include_bytes!("../assets/checker.png")),
-    ("chess-wk", include_bytes!("../assets/chess-wk.png")),
-    ("chess-wq", include_bytes!("../assets/chess-wq.png")),
-    ("chess-wr", include_bytes!("../assets/chess-wr.png")),
-    ("chess-wb", include_bytes!("../assets/chess-wb.png")),
-    ("chess-wn", include_bytes!("../assets/chess-wn.png")),
-    ("chess-wp", include_bytes!("../assets/chess-wp.png")),
-    ("chess-bk", include_bytes!("../assets/chess-bk.png")),
-    ("chess-bq", include_bytes!("../assets/chess-bq.png")),
-    ("chess-br", include_bytes!("../assets/chess-br.png")),
-    ("chess-bb", include_bytes!("../assets/chess-bb.png")),
-    ("chess-bn", include_bytes!("../assets/chess-bn.png")),
-    ("chess-bp", include_bytes!("../assets/chess-bp.png")),
-    ("baize", include_bytes!("../assets/cards/baize.jpg")),
-    ("card-10c", include_bytes!("../assets/cards/card-10c.png")),
-    ("card-10d", include_bytes!("../assets/cards/card-10d.png")),
-    ("card-10h", include_bytes!("../assets/cards/card-10h.png")),
-    ("card-10s", include_bytes!("../assets/cards/card-10s.png")),
-    ("card-2c", include_bytes!("../assets/cards/card-2c.png")),
-    ("card-2d", include_bytes!("../assets/cards/card-2d.png")),
-    ("card-2h", include_bytes!("../assets/cards/card-2h.png")),
-    ("card-2s", include_bytes!("../assets/cards/card-2s.png")),
-    ("card-3c", include_bytes!("../assets/cards/card-3c.png")),
-    ("card-3d", include_bytes!("../assets/cards/card-3d.png")),
-    ("card-3h", include_bytes!("../assets/cards/card-3h.png")),
-    ("card-3s", include_bytes!("../assets/cards/card-3s.png")),
-    ("card-4c", include_bytes!("../assets/cards/card-4c.png")),
-    ("card-4d", include_bytes!("../assets/cards/card-4d.png")),
-    ("card-4h", include_bytes!("../assets/cards/card-4h.png")),
-    ("card-4s", include_bytes!("../assets/cards/card-4s.png")),
-    ("card-5c", include_bytes!("../assets/cards/card-5c.png")),
-    ("card-5d", include_bytes!("../assets/cards/card-5d.png")),
-    ("card-5h", include_bytes!("../assets/cards/card-5h.png")),
-    ("card-5s", include_bytes!("../assets/cards/card-5s.png")),
-    ("card-6c", include_bytes!("../assets/cards/card-6c.png")),
-    ("card-6d", include_bytes!("../assets/cards/card-6d.png")),
-    ("card-6h", include_bytes!("../assets/cards/card-6h.png")),
-    ("card-6s", include_bytes!("../assets/cards/card-6s.png")),
-    ("card-7c", include_bytes!("../assets/cards/card-7c.png")),
-    ("card-7d", include_bytes!("../assets/cards/card-7d.png")),
-    ("card-7h", include_bytes!("../assets/cards/card-7h.png")),
-    ("card-7s", include_bytes!("../assets/cards/card-7s.png")),
-    ("card-8c", include_bytes!("../assets/cards/card-8c.png")),
-    ("card-8d", include_bytes!("../assets/cards/card-8d.png")),
-    ("card-8h", include_bytes!("../assets/cards/card-8h.png")),
-    ("card-8s", include_bytes!("../assets/cards/card-8s.png")),
-    ("card-9c", include_bytes!("../assets/cards/card-9c.png")),
-    ("card-9d", include_bytes!("../assets/cards/card-9d.png")),
-    ("card-9h", include_bytes!("../assets/cards/card-9h.png")),
-    ("card-9s", include_bytes!("../assets/cards/card-9s.png")),
-    ("card-ac", include_bytes!("../assets/cards/card-ac.png")),
-    ("card-ad", include_bytes!("../assets/cards/card-ad.png")),
-    ("card-ah", include_bytes!("../assets/cards/card-ah.png")),
-    ("card-as", include_bytes!("../assets/cards/card-as.png")),
-    ("card-back", include_bytes!("../assets/cards/card-back.png")),
-    ("card-jc", include_bytes!("../assets/cards/card-jc.png")),
-    ("card-jd", include_bytes!("../assets/cards/card-jd.png")),
-    ("card-jh", include_bytes!("../assets/cards/card-jh.png")),
-    ("card-js", include_bytes!("../assets/cards/card-js.png")),
-    ("card-kc", include_bytes!("../assets/cards/card-kc.png")),
-    ("card-kd", include_bytes!("../assets/cards/card-kd.png")),
-    ("card-kh", include_bytes!("../assets/cards/card-kh.png")),
-    ("card-ks", include_bytes!("../assets/cards/card-ks.png")),
-    ("card-qc", include_bytes!("../assets/cards/card-qc.png")),
-    ("card-qd", include_bytes!("../assets/cards/card-qd.png")),
-    ("card-qh", include_bytes!("../assets/cards/card-qh.png")),
-    ("card-qs", include_bytes!("../assets/cards/card-qs.png")),
-    ("c4-green", include_bytes!("../assets/connect4/c4-green.png")),
-    ("c4-hole", include_bytes!("../assets/connect4/c4-hole.png")),
-    ("c4-red", include_bytes!("../assets/connect4/c4-red.png")),
-    ("c4-top", include_bytes!("../assets/connect4/c4-top.png")),
-    ("draughts-black-king", include_bytes!("../assets/draughts/draughts-black-king.png")),
-    ("chess-wood-wk", include_bytes!("../assets/chess-wood-wk.png")),
-    ("chess-wood-wq", include_bytes!("../assets/chess-wood-wq.png")),
-    ("chess-wood-wr", include_bytes!("../assets/chess-wood-wr.png")),
-    ("chess-wood-wb", include_bytes!("../assets/chess-wood-wb.png")),
-    ("chess-wood-wn", include_bytes!("../assets/chess-wood-wn.png")),
-    ("chess-wood-wp", include_bytes!("../assets/chess-wood-wp.png")),
-    ("chess-wood-bk", include_bytes!("../assets/chess-wood-bk.png")),
-    ("chess-wood-bq", include_bytes!("../assets/chess-wood-bq.png")),
-    ("chess-wood-br", include_bytes!("../assets/chess-wood-br.png")),
-    ("chess-wood-bb", include_bytes!("../assets/chess-wood-bb.png")),
-    ("chess-wood-bn", include_bytes!("../assets/chess-wood-bn.png")),
-    ("chess-wood-bp", include_bytes!("../assets/chess-wood-bp.png")),
-    ("draughts-wood-white", include_bytes!("../assets/draughts/draughts-wood-white.png")),
-    ("draughts-wood-white-king", include_bytes!("../assets/draughts/draughts-wood-white-king.png")),
-    ("draughts-wood-black", include_bytes!("../assets/draughts/draughts-wood-black.png")),
-    ("draughts-wood-black-king", include_bytes!("../assets/draughts/draughts-wood-black-king.png")),
-    ("draughts-black", include_bytes!("../assets/draughts/draughts-black.png")),
-    ("draughts-white-king", include_bytes!("../assets/draughts/draughts-white-king.png")),
-    ("draughts-white", include_bytes!("../assets/draughts/draughts-white.png")),
+    ("coin", picture!("../assets/coin.png")),
+    ("smile", picture!("../assets/smile.png")),
+    ("star", picture!("../assets/star.png")),
+    ("arrow", picture!("../assets/arrow.png")),
+    ("checker", picture!("../assets/checker.png")),
+    ("chess-wk", picture!("../assets/chess-wk.png")),
+    ("chess-wq", picture!("../assets/chess-wq.png")),
+    ("chess-wr", picture!("../assets/chess-wr.png")),
+    ("chess-wb", picture!("../assets/chess-wb.png")),
+    ("chess-wn", picture!("../assets/chess-wn.png")),
+    ("chess-wp", picture!("../assets/chess-wp.png")),
+    ("chess-bk", picture!("../assets/chess-bk.png")),
+    ("chess-bq", picture!("../assets/chess-bq.png")),
+    ("chess-br", picture!("../assets/chess-br.png")),
+    ("chess-bb", picture!("../assets/chess-bb.png")),
+    ("chess-bn", picture!("../assets/chess-bn.png")),
+    ("chess-bp", picture!("../assets/chess-bp.png")),
+    ("baize", picture!("../assets/cards/baize.jpg")),
+    ("card-10c", picture!("../assets/cards/card-10c.png")),
+    ("card-10d", picture!("../assets/cards/card-10d.png")),
+    ("card-10h", picture!("../assets/cards/card-10h.png")),
+    ("card-10s", picture!("../assets/cards/card-10s.png")),
+    ("card-2c", picture!("../assets/cards/card-2c.png")),
+    ("card-2d", picture!("../assets/cards/card-2d.png")),
+    ("card-2h", picture!("../assets/cards/card-2h.png")),
+    ("card-2s", picture!("../assets/cards/card-2s.png")),
+    ("card-3c", picture!("../assets/cards/card-3c.png")),
+    ("card-3d", picture!("../assets/cards/card-3d.png")),
+    ("card-3h", picture!("../assets/cards/card-3h.png")),
+    ("card-3s", picture!("../assets/cards/card-3s.png")),
+    ("card-4c", picture!("../assets/cards/card-4c.png")),
+    ("card-4d", picture!("../assets/cards/card-4d.png")),
+    ("card-4h", picture!("../assets/cards/card-4h.png")),
+    ("card-4s", picture!("../assets/cards/card-4s.png")),
+    ("card-5c", picture!("../assets/cards/card-5c.png")),
+    ("card-5d", picture!("../assets/cards/card-5d.png")),
+    ("card-5h", picture!("../assets/cards/card-5h.png")),
+    ("card-5s", picture!("../assets/cards/card-5s.png")),
+    ("card-6c", picture!("../assets/cards/card-6c.png")),
+    ("card-6d", picture!("../assets/cards/card-6d.png")),
+    ("card-6h", picture!("../assets/cards/card-6h.png")),
+    ("card-6s", picture!("../assets/cards/card-6s.png")),
+    ("card-7c", picture!("../assets/cards/card-7c.png")),
+    ("card-7d", picture!("../assets/cards/card-7d.png")),
+    ("card-7h", picture!("../assets/cards/card-7h.png")),
+    ("card-7s", picture!("../assets/cards/card-7s.png")),
+    ("card-8c", picture!("../assets/cards/card-8c.png")),
+    ("card-8d", picture!("../assets/cards/card-8d.png")),
+    ("card-8h", picture!("../assets/cards/card-8h.png")),
+    ("card-8s", picture!("../assets/cards/card-8s.png")),
+    ("card-9c", picture!("../assets/cards/card-9c.png")),
+    ("card-9d", picture!("../assets/cards/card-9d.png")),
+    ("card-9h", picture!("../assets/cards/card-9h.png")),
+    ("card-9s", picture!("../assets/cards/card-9s.png")),
+    ("card-ac", picture!("../assets/cards/card-ac.png")),
+    ("card-ad", picture!("../assets/cards/card-ad.png")),
+    ("card-ah", picture!("../assets/cards/card-ah.png")),
+    ("card-as", picture!("../assets/cards/card-as.png")),
+    ("card-back", picture!("../assets/cards/card-back.png")),
+    ("card-jc", picture!("../assets/cards/card-jc.png")),
+    ("card-jd", picture!("../assets/cards/card-jd.png")),
+    ("card-jh", picture!("../assets/cards/card-jh.png")),
+    ("card-js", picture!("../assets/cards/card-js.png")),
+    ("card-kc", picture!("../assets/cards/card-kc.png")),
+    ("card-kd", picture!("../assets/cards/card-kd.png")),
+    ("card-kh", picture!("../assets/cards/card-kh.png")),
+    ("card-ks", picture!("../assets/cards/card-ks.png")),
+    ("card-qc", picture!("../assets/cards/card-qc.png")),
+    ("card-qd", picture!("../assets/cards/card-qd.png")),
+    ("card-qh", picture!("../assets/cards/card-qh.png")),
+    ("card-qs", picture!("../assets/cards/card-qs.png")),
+    ("c4-green", picture!("../assets/connect4/c4-green.png")),
+    ("c4-hole", picture!("../assets/connect4/c4-hole.png")),
+    ("c4-red", picture!("../assets/connect4/c4-red.png")),
+    ("c4-top", picture!("../assets/connect4/c4-top.png")),
+    ("draughts-black-king", picture!("../assets/draughts/draughts-black-king.png")),
+    ("chess-wood-wk", picture!("../assets/chess-wood-wk.png")),
+    ("chess-wood-wq", picture!("../assets/chess-wood-wq.png")),
+    ("chess-wood-wr", picture!("../assets/chess-wood-wr.png")),
+    ("chess-wood-wb", picture!("../assets/chess-wood-wb.png")),
+    ("chess-wood-wn", picture!("../assets/chess-wood-wn.png")),
+    ("chess-wood-wp", picture!("../assets/chess-wood-wp.png")),
+    ("chess-wood-bk", picture!("../assets/chess-wood-bk.png")),
+    ("chess-wood-bq", picture!("../assets/chess-wood-bq.png")),
+    ("chess-wood-br", picture!("../assets/chess-wood-br.png")),
+    ("chess-wood-bb", picture!("../assets/chess-wood-bb.png")),
+    ("chess-wood-bn", picture!("../assets/chess-wood-bn.png")),
+    ("chess-wood-bp", picture!("../assets/chess-wood-bp.png")),
+    ("draughts-wood-white", picture!("../assets/draughts/draughts-wood-white.png")),
+    ("draughts-wood-white-king", picture!("../assets/draughts/draughts-wood-white-king.png")),
+    ("draughts-wood-black", picture!("../assets/draughts/draughts-wood-black.png")),
+    ("draughts-wood-black-king", picture!("../assets/draughts/draughts-wood-black-king.png")),
+    ("draughts-black", picture!("../assets/draughts/draughts-black.png")),
+    ("draughts-white-king", picture!("../assets/draughts/draughts-white-king.png")),
+    ("draughts-white", picture!("../assets/draughts/draughts-white.png")),
 ];
 
 static FOLDERS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(target_arch = "wasm32")]
+struct LatePictures {
+    fetch: Option<fn(String)>,
+    got: Vec<(String, Option<std::sync::Arc<[u8]>>)>,
+}
+
+#[cfg(target_arch = "wasm32")]
+static LATE_PICTURES: Mutex<LatePictures> = Mutex::new(LatePictures { fetch: None, got: Vec::new() });
+
+/// Fetches the file of a built-in picture, by name, when a game first uses it.
+#[cfg(target_arch = "wasm32")]
+pub fn set_picture_fetch(fetch: fn(String)) {
+    LATE_PICTURES.lock().unwrap_or_else(|e| e.into_inner()).fetch = Some(fetch);
+}
+
+/// The file of a built-in picture came.
+#[cfg(target_arch = "wasm32")]
+pub fn picture_arrived(file: String, bytes: Vec<u8>) {
+    let mut late = LATE_PICTURES.lock().unwrap_or_else(|e| e.into_inner());
+    late.got.retain(|(f, _)| *f != file);
+    late.got.push((file, Some(bytes.into())));
+    drop(late);
+    hub_asset_arrived();
+}
+
+#[cfg(target_arch = "wasm32")]
+fn late_picture(path: &[u8]) -> Option<Vec<u8>> {
+    let path = std::str::from_utf8(path).ok()?;
+    let file = path.rsplit('/').next()?;
+    let mut late = LATE_PICTURES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, got)) = late.got.iter().find(|(f, _)| f == file) {
+        return got.as_ref().map(|b| b.to_vec());
+    }
+    let fetch = late.fetch?;
+    late.got.push((file.to_owned(), None));
+    drop(late);
+    fetch(file.to_owned());
+    None
+}
 
 /// The biggest picture, sound or model file read.
 pub const MAX_FILE: u64 = 64 * 1024 * 1024;
@@ -506,7 +561,11 @@ pub fn bytes_for(name: &str) -> Option<Vec<u8>> {
         return None;
     }
     if let Some(built_in) = built_in_name(name) {
-        return PICTURES.iter().find(|(n, _)| *n == built_in).map(|(_, b)| b.to_vec());
+        let (_, bytes) = PICTURES.iter().find(|(n, _)| *n == built_in)?;
+        #[cfg(target_arch = "wasm32")]
+        return late_picture(bytes);
+        #[cfg(not(target_arch = "wasm32"))]
+        return Some(bytes.to_vec());
     }
     if let Some(rest) = name.strip_prefix(HUB_ASSET) {
         return hub_asset(rest);
