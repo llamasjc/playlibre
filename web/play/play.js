@@ -206,7 +206,7 @@ function webgpu() {
     if (webgl2() && webglFaster()) return false;
     try {
       const found = await Promise.race([navigator.gpu?.requestAdapter(), sleep(3000)]);
-      window.playlibreCard = found?.info?.vendor;
+      window.playlibreCard = [found?.info?.vendor || '', found?.info?.architecture || ''].join(' ').trim();
       if (found && (found.info?.isFallbackAdapter || found.isFallbackAdapter) && webgl2()) return false;
       return !!found;
     } catch {

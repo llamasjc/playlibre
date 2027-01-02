@@ -3122,7 +3122,7 @@ pub fn slow_card(name: &str, integrated: bool) -> bool {
 
 fn built_in(name: &str) -> bool {
     let intel = name.contains("Intel") && !name.contains("Arc");
-    intel && ["HD Graphics", "UHD Graphics", "Iris", "Xe Graphics"].iter().any(|n| name.contains(n))
+    intel && name.contains("Graphics")
         || ["Radeon(TM) Graphics", "Radeon Graphics", "Radeon Vega", "Mali", "PowerVR", "Adreno"]
             .iter()
             .any(|n| name.contains(n))
@@ -3138,9 +3138,33 @@ pub fn low_end_card(name: &str) -> bool {
         .nth(1)
         .and_then(|r| r.split_whitespace().next())
         .and_then(|n| n.parse::<u32>().ok());
-    intel && (name.contains("HD Graphics") && !name.contains("UHD") || matches!(number, Some(600 | 605)))
+    let adreno = name.split("Adreno").nth(1).map(|r| r.replace("(TM)", "")).and_then(|r| {
+        r.trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse::<u32>()
+            .ok()
+    });
+    intel
+        && (name.contains("HD Graphics") && !name.contains("UHD")
+            || matches!(number, Some(600 | 605))
+            || ["(GLK", "(APL", "(JSL", "(EHL", "(ADL-N", "(TWL"].iter().any(|n| name.contains(n)))
         || name.contains("Mali")
         || name.contains("PowerVR")
+        || adreno.is_some_and(|n| n < 700)
+}
+
+pub fn low_end_adapter(vendor: &str, architecture: &str, chromebook: bool) -> bool {
+    match vendor {
+        "arm" | "img-tec" | "mediatek" => true,
+        "qualcomm" => ["adreno-4", "adreno-5", "adreno-6"].iter().any(|a| architecture.starts_with(a)),
+        "intel" => {
+            matches!(architecture, "gen-7" | "gen-8")
+                || chromebook && matches!(architecture, "gen-9" | "gen-11" | "")
+        }
+        _ => chromebook,
+    }
 }
 
 pub fn low_end_phone(name: &str, memory: u64) -> bool {
@@ -7747,6 +7771,21 @@ mod tests {
         assert!(low_end_card("Intel(R) UHD Graphics 600"));
         assert!(!low_end_card("Intel(R) UHD Graphics 620"));
         assert!(!low_end_card("Intel(R) Iris(R) Xe Graphics"));
+        assert!(slow_card("Mesa Intel(R) Graphics (ADL-N)", false));
+        assert!(low_end_card("ANGLE (Intel, Mesa Intel(R) UHD Graphics 600 (GLK 2), OpenGL ES 3.2)"));
+        assert!(low_end_card("ANGLE (Intel, Mesa Intel(R) UHD Graphics (JSL), OpenGL ES 3.2)"));
+        assert!(low_end_card("ANGLE (Intel, Mesa Intel(R) Graphics (ADL-N), OpenGL ES 3.2)"));
+        assert!(low_end_card("ANGLE (ARM, Mali-G72, OpenGL ES 3.2)"));
+        assert!(low_end_card("ANGLE (Qualcomm, Adreno (TM) 618, OpenGL ES 3.2)"));
+        assert!(!low_end_card("Qualcomm(R) Adreno(TM) X1-85 GPU"));
+        assert!(!low_end_card("ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), OpenGL ES 3.2)"));
+        assert!(low_end_adapter("arm", "valhall", false));
+        assert!(low_end_adapter("qualcomm", "adreno-6xx", true));
+        assert!(!low_end_adapter("qualcomm", "adreno-7xx", false));
+        assert!(low_end_adapter("intel", "gen-9", true));
+        assert!(!low_end_adapter("intel", "gen-9", false));
+        assert!(!low_end_adapter("intel", "xe-lpg", true));
+        assert!(!low_end_adapter("nvidia", "", false));
         let mut q = GraphicsQuality::default();
         q.set_target(COMPUTER_FPS);
         q.look = Some(6);

@@ -79,7 +79,8 @@ use bevy::render::render_resource::BlendState;
 use bevy::render::renderer::RenderAdapterInfo;
 use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
 use playlibre_engine::view::{
-    EnginePlugin, EngineState, GraphicsQuality, RenderPlugin, Upkeep, low_end_card, slow_card,
+    EnginePlugin, EngineState, GraphicsQuality, RenderPlugin, Upkeep, low_end_adapter, low_end_card,
+    slow_card,
 };
 use playlibre_instance::InstanceTree;
 use wasm_bindgen::prelude::*;
@@ -254,17 +255,26 @@ fn check_card(
 ) {
     let Some(card) = card.filter(|_| !*done) else { return };
     *done = true;
-    let intel = || {
-        let vendor = web_sys::window().and_then(|w| js_sys::Reflect::get(&w, &"playlibreCard".into()).ok());
-        vendor.and_then(|v| v.as_string()).is_some_and(|v| v == "intel")
-    };
+    let adapter = web_sys::window()
+        .and_then(|w| js_sys::Reflect::get(&w, &"playlibreCard".into()).ok())
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    let (vendor, architecture) = adapter.split_once(' ').unwrap_or((&adapter, ""));
+    let chromebook =
+        web_sys::window().and_then(|w| w.navigator().user_agent().ok()).is_some_and(|ua| ua.contains("CrOS"));
     let kind = format!("{:?}", card.device_type);
-    let slow = slow_card(&card.name, kind == "IntegratedGpu") || card.name.is_empty() && intel();
+    let unnamed = card.name.is_empty();
+    let low_adapter = unnamed && low_end_adapter(vendor, architecture, chromebook);
+    let slow = chromebook
+        || slow_card(&card.name, kind == "IntegratedGpu")
+        || unnamed && vendor == "intel"
+        || low_adapter;
     if kind == "Cpu" {
         quality.software();
     } else if slow && !quality.is_phone() {
         quality.weak_card();
-        if low_end_card(&card.name) {
+        if low_adapter || low_end_card(&card.name) || chromebook && !unnamed && !slow_card(&card.name, false)
+        {
             quality.low_end();
         }
     }
