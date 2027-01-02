@@ -1714,7 +1714,7 @@ impl MaterialTextures {
 }
 
 /// A unit block, its texture upright on every side.
-fn block_mesh() -> Mesh {
+pub(crate) fn block_mesh() -> Mesh {
     use bevy::mesh::VertexAttributeValues;
     let mut mesh = Mesh::from(Cuboid::new(1.0, 1.0, 1.0));
     let uvs = match (mesh.attribute(Mesh::ATTRIBUTE_POSITION), mesh.attribute(Mesh::ATTRIBUTE_NORMAL)) {

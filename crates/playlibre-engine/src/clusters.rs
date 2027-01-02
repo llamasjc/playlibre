@@ -13,7 +13,7 @@
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::primitives::Aabb;
 use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
-use bevy::math::Affine3A;
+use bevy::math::{Affine3A, DMat2, DVec2};
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
@@ -148,6 +148,13 @@ pub(crate) struct Clusters {
     groups: FastMap<Key, Vec<Entity>>,
     /// Groups found last time round, waiting to be merged.
     ready: Vec<(Key, Vec<Entity>)>,
+    /// The parts whose sides hid some of a cluster's, by cluster, and the
+    /// other way round: a change to one breaks the cluster up.
+    leans: EntityHashMap<Vec<Entity>>,
+    leaners: EntityHashMap<Vec<Entity>>,
+    /// Solid blocks that joined clusters, by area, for hiding other
+    /// clusters' sides against.
+    solid: FastMap<IVec3, EntityHashMap<(Transform, Vec3, Vec3)>>,
 }
 
 struct Swap {
@@ -214,7 +221,9 @@ pub(crate) fn cluster_parts(
     state.frame = state.frame.wrapping_add(u32::from(beat.due()));
     let frame = state.frame;
     let mut broken: Vec<Entity> = Vec::new();
+    let mut touched: Vec<Entity> = Vec::new();
     for gone in removed.read() {
+        touched.push(gone);
         state.calm.remove(&gone);
         state.loose.remove(&gone);
         if let Some(cluster) = state.member_of.remove(&gone) {
@@ -222,6 +231,7 @@ pub(crate) fn cluster_parts(
         }
     }
     for entity in changes.of(CHANGES) {
+        touched.push(entity);
         let Ok((.., anchored, _)) = parts.get(entity) else { continue };
         let member = state.member_of.get(&entity);
         let calm = state.calm.entry(entity).or_default();
@@ -240,12 +250,20 @@ pub(crate) fn cluster_parts(
         }
     }
     for entity in std::mem::take(&mut state.kept_apart) {
+        touched.push(entity);
         // Shown or hidden by something else (first person): it draws on its own.
         let calm = state.calm.entry(entity).or_default();
         calm.since = frame;
         calm.restless += 10;
         if let Some(cluster) = state.member_of.get(&entity) {
             broken.push(*cluster);
+        }
+    }
+    for entity in touched {
+        for cluster in state.leaners.get(&entity).into_iter().flatten() {
+            if clusters.get(*cluster).is_ok_and(|c| state.by_key.get(&c.key) == Some(cluster)) {
+                broken.push(*cluster);
+            }
         }
     }
     broken.sort_unstable();
@@ -345,6 +363,14 @@ pub(crate) fn cluster_parts(
     for (old, at) in retired {
         if frame >= at {
             commands.entity(old).despawn();
+            for part in state.leans.remove(&old).unwrap_or_default() {
+                if let Some(list) = state.leaners.get_mut(&part) {
+                    list.retain(|c| *c != old);
+                    if list.is_empty() {
+                        state.leaners.remove(&part);
+                    }
+                }
+            }
         } else {
             state.retired.push((old, at));
         }
@@ -444,8 +470,9 @@ pub(crate) fn cluster_parts(
         // A see-through wall shows the sides inside it.
         let hide_inner = key.3.3 == 0;
         let block = part_meshes.as_ref().map(|m| &m.block);
+        let mut solid = Vec::new();
         let pieces = members.iter().filter_map(|m| {
-            let (transform, mesh, look, ..) = parts.get(*m).ok()?;
+            let (transform, mesh, look, _, _, _, anchored, _) = parts.get(*m).ok()?;
             let source = match state.sources.get(&mesh.0.id()) {
                 Some(source) => source.clone(),
                 None => {
@@ -454,15 +481,27 @@ pub(crate) fn cluster_parts(
                     source
                 }
             };
+            let is_block = hide_inner && Some(&mesh.0) == block;
+            if is_block && anchored && look.transparency == 0.0 {
+                solid.push((*m, *transform));
+            }
             Some(Piece {
                 place: *transform,
                 source,
-                block: hide_inner && Some(&mesh.0) == block,
+                block: is_block,
                 colour: look.color.to_linear().to_f32_array(),
                 repeat: look.texture_repeat,
             })
         });
         let pieces: Vec<Piece> = pieces.collect();
+        let (walls, leans) = match block {
+            Some(block) if hide_inner => walls_near(state, &pieces, &members, block, &parts, frame),
+            _ => Default::default(),
+        };
+        for (part, place) in solid {
+            let (lo, hi) = reach(&place);
+            state.solid.entry(cell(&place, true)).or_default().insert(part, (place, lo, hi));
+        }
         let surface = key.3;
         let material = state
             .materials
@@ -488,8 +527,16 @@ pub(crate) fn cluster_parts(
         let split =
             key.1 && surface.2 && materials.get(&material).is_some_and(|m| m.alpha_mode == AlphaMode::Opaque);
         let far = (key.1 && surface.3 == 0 && surface.0 != Material::Neon).then_some(key.0);
+        let textured = materials.get(&material).is_none_or(|m| {
+            m.base_color_texture.is_some()
+                || m.normal_map_texture.is_some()
+                || m.metallic_roughness_texture.is_some()
+                || m.emissive_texture.is_some()
+                || m.occlusion_texture.is_some()
+                || m.depth_map.is_some()
+        });
         let task = AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default)
-            .spawn(async move { merge(&pieces, split, far) });
+            .spawn(async move { merge(&pieces, &walls, split, far, textured) });
         let mut cluster =
             commands.spawn((Transform::IDENTITY, Visibility::Hidden, crate::near_first::Spread));
         if !surface.2 {
@@ -500,12 +547,86 @@ pub(crate) fn cluster_parts(
             state.member_of.insert(*member, cluster);
             state.loose.remove(member);
         }
+        for part in &leans {
+            state.leaners.entry(*part).or_default().push(cluster);
+        }
+        if !leans.is_empty() {
+            state.leans.insert(cluster, leans);
+        }
         commands.entity(cluster).insert(Cluster { key, members, formed: frame });
         state.by_key.insert(key, cluster);
         state.swaps.push(Swap { cluster, old, stage: Stage::Merging(task, material) });
         CHURN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     count(state, &changes);
+}
+
+/// Still, anchored, solid blocks in clusters near `pieces` and outside
+/// them, whatever their surface, whose sides may hide theirs: their places,
+/// and the parts.
+fn walls_near(
+    state: &mut Clusters,
+    pieces: &[Piece],
+    members: &[Entity],
+    block: &Handle<Mesh>,
+    parts: &Query<PartView, Parts>,
+    frame: u32,
+) -> (Vec<Affine3A>, Vec<Entity>) {
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    let mut cells = Vec::new();
+    for piece in pieces.iter().filter(|p| p.block) {
+        let (a, b) = reach(&piece.place);
+        lo = lo.min(a);
+        hi = hi.max(b);
+        let c = cell(&piece.place, true);
+        for x in -1..=1 {
+            for y in -1..=1 {
+                for z in -1..=1 {
+                    cells.push(c + IVec3::new(x, y, z));
+                }
+            }
+        }
+    }
+    cells.sort_unstable_by_key(|c| c.to_array());
+    cells.dedup();
+    let ours: EntityHashSet = members.iter().copied().collect();
+    let (mut walls, mut leans, mut stale) = (Vec::new(), Vec::new(), Vec::new());
+    for c in cells {
+        let Some(found) = state.solid.get(&c) else { continue };
+        for (part, (place, a, b)) in found {
+            if (*a - hi).max_element() > 0.05 || (lo - *b).max_element() > 0.05 || ours.contains(part) {
+                continue;
+            }
+            let still = parts.get(*part).is_ok_and(|(now, mesh, look, file, texture, shown, anchored, _)| {
+                anchored
+                    && now == place
+                    && mesh.0 == *block
+                    && look.transparency == 0.0
+                    && file.0.is_empty()
+                    && texture.0.is_empty()
+                    && (*shown != Visibility::Hidden || state.member_of.contains_key(part))
+            });
+            if !still {
+                stale.push((c, *part));
+            } else if calm(state, *part, frame) {
+                walls.push(place.compute_affine());
+                leans.push(*part);
+            }
+        }
+    }
+    for (c, part) in stale {
+        if let Some(found) = state.solid.get_mut(&c) {
+            found.remove(&part);
+        }
+    }
+    (walls, leans)
+}
+
+/// The corners of the box round a block.
+fn reach(place: &Transform) -> (Vec3, Vec3) {
+    let m = Mat3::from_quat(place.rotation) * Mat3::from_diagonal(place.scale * 0.5);
+    let half = m.x_axis.abs() + m.y_axis.abs() + m.z_axis.abs();
+    (place.translation - half, place.translation + half)
 }
 
 fn count(state: &Clusters, changes: &PartChanges) {
@@ -615,24 +736,99 @@ fn plane_key(normal: Vec3, centre: Vec3) -> (IVec3, i64) {
     (n, (normal.dot(centre) * 100.0).round() as i64)
 }
 
+/// The six sides of a block: which way each faces, its middle, half its
+/// width and height as directions along it, and its axis and sign.
+fn box_sides(affine: &Affine3A) -> impl Iterator<Item = (Vec3, Vec3, Vec3, Vec3, usize, f32)> {
+    let centre = Vec3::from(affine.translation);
+    let axes = [affine.matrix3.x_axis, affine.matrix3.y_axis, affine.matrix3.z_axis].map(Vec3::from);
+    (0..3).flat_map(move |k| {
+        let half = axes[k] * 0.5;
+        let normal = half.try_normalize();
+        let (across, up) = (axes[(k + 1) % 3] * 0.5, axes[(k + 2) % 3] * 0.5);
+        [1.0, -1.0]
+            .into_iter()
+            .filter_map(move |sign| normal.map(|n| (n * sign, centre + half * sign, across, up, k, sign)))
+    })
+}
+
 /// Every side of each block member, by plane.
 fn block_sides(boxes: &[Option<Affine3A>]) -> FastMap<(IVec3, i64), Vec<Side>> {
     let mut sides: FastMap<(IVec3, i64), Vec<Side>> = FastMap::default();
     for (member, affine) in boxes.iter().enumerate() {
         let Some(affine) = affine else { continue };
-        let centre = Vec3::from(affine.translation);
-        let axes = [affine.matrix3.x_axis, affine.matrix3.y_axis, affine.matrix3.z_axis].map(Vec3::from);
-        for k in 0..3 {
-            let half = axes[k] * 0.5;
-            let Some(normal) = half.try_normalize() else { continue };
-            let (across, up) = (axes[(k + 1) % 3] * 0.5, axes[(k + 2) % 3] * 0.5);
-            for sign in [1.0, -1.0] {
-                let (normal, centre) = (normal * sign, centre + half * sign);
-                sides.entry(plane_key(normal, centre)).or_default().push(Side { member, centre, across, up });
-            }
+        for (normal, centre, across, up, ..) in box_sides(affine) {
+            sides.entry(plane_key(normal, centre)).or_default().push(Side { member, centre, across, up });
         }
     }
     sides
+}
+
+const FINE: f64 = 10000.0;
+/// Strips left round a covered part of a side thinner than this are dropped.
+const SLIVER: i64 = 100;
+
+/// A block's side laid flat: the two ways its edges run (the same for
+/// every side with parallel edges) and where it lies along them.
+struct Flat {
+    a: Vec3,
+    b: Vec3,
+    axes: (IVec3, IVec3),
+    rect: [i64; 4],
+}
+
+fn flat(centre: Vec3, across: Vec3, up: Vec3) -> Option<Flat> {
+    let (mut a, mut b) = (canonical(across.try_normalize()?), canonical(up.try_normalize()?));
+    let (mut ha, mut hb) = (f64::from(across.length()), f64::from(up.length()));
+    if q_dir(a).to_array() > q_dir(b).to_array() {
+        std::mem::swap(&mut a, &mut b);
+        std::mem::swap(&mut ha, &mut hb);
+    }
+    let c = centre.as_dvec3();
+    let (s, t) = (c.dot(a.as_dvec3()), c.dot(b.as_dvec3()));
+    let q = |v: f64| (v * FINE).round() as i64;
+    Some(Flat { a, b, axes: (q_dir(a), q_dir(b)), rect: [q(s - ha), q(s + ha), q(t - hb), q(t + hb)] })
+}
+
+type FlatKey = ((IVec3, i64), (IVec3, IVec3));
+
+/// Every side of each block member laid flat, by plane and the way its edges run.
+fn block_flats(boxes: &[Option<Affine3A>]) -> FastMap<FlatKey, Vec<(usize, [i64; 4])>> {
+    let mut flats: FastMap<FlatKey, Vec<(usize, [i64; 4])>> = FastMap::default();
+    for (member, affine) in boxes.iter().enumerate() {
+        let Some(affine) = affine else { continue };
+        for (normal, centre, across, up, ..) in box_sides(affine) {
+            if let Some(f) = flat(centre, across, up) {
+                flats.entry((plane_key(normal, centre), f.axes)).or_default().push((member, f.rect));
+            }
+        }
+    }
+    flats
+}
+
+/// Takes `hole` out of `rects`.
+fn cut(rects: &mut Vec<[i64; 4]>, hole: [i64; 4]) {
+    let mut out = Vec::with_capacity(rects.len() + 3);
+    for r in rects.drain(..) {
+        let [s0, s1, t0, t1] = r;
+        let (h0, h1, v0, v1) = (hole[0].max(s0), hole[1].min(s1), hole[2].max(t0), hole[3].min(t1));
+        if h0 >= h1 || v0 >= v1 {
+            out.push(r);
+            continue;
+        }
+        if v0 - t0 >= SLIVER {
+            out.push([s0, s1, t0, v0]);
+        }
+        if t1 - v1 >= SLIVER {
+            out.push([s0, s1, v1, t1]);
+        }
+        if h0 - s0 >= SLIVER {
+            out.push([s0, h0, v0, v1]);
+        }
+        if s1 - h1 >= SLIVER {
+            out.push([h1, s1, v0, v1]);
+        }
+    }
+    *rects = out;
 }
 
 /// Whether the triangle `corners` (facing `normal`) of `member` is covered
@@ -660,6 +856,20 @@ fn covered(
                 inside(side.across) && inside(side.up) && off.dot(-normal).abs() <= SLACK
             })
     })
+}
+
+/// Whether all of a block's side is covered (see [`covered`]).
+fn side_covered(
+    sides: &FastMap<(IVec3, i64), Vec<Side>>,
+    member: usize,
+    normal: Vec3,
+    centre: Vec3,
+    across: Vec3,
+    up: Vec3,
+) -> bool {
+    let corners = [centre - across - up, centre + across - up, centre + across + up, centre - across + up];
+    covered(sides, member, [corners[0], corners[1], corners[2]], normal)
+        && covered(sides, member, [corners[0], corners[2], corners[3]], normal)
 }
 
 /// A mesh parts are merged from, copied out so merging needs nothing of the
@@ -707,19 +917,33 @@ struct Piece {
 
 /// One mesh of all the members, placed where they are, each corner in its
 /// part's colour. The sides of the ones marked `block` pressed against
-/// another block's side (a wall built of bricks, a floor of tiles) are
-/// left out: nothing can see them, and they were often most of a wall's
-/// triangles.
-fn merge(pieces: &[Piece], split: bool, far: Option<IVec3>) -> Option<Merged> {
+/// another block's side or a `walls` block's (a wall built of bricks, a
+/// floor of tiles) are left out or cut back: nothing can see them, and they
+/// were often most of a wall's triangles. Block sides on one plane of one
+/// colour, whose textures line up, are joined into as few rectangles as
+/// they make. Without `textured`, corners have no texture places.
+fn merge(
+    pieces: &[Piece],
+    walls: &[Affine3A],
+    split: bool,
+    far: Option<IVec3>,
+    textured: bool,
+) -> Option<Merged> {
     let mut positions = Vec::<[f32; 3]>::new();
     let mut normals = Vec::<[f32; 3]>::new();
     let mut uvs = Vec::<[f32; 2]>::new();
     let mut colours = Vec::<[f32; 4]>::new();
     let mut indices = Vec::<u32>::new();
     let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-    let boxes: Vec<Option<Affine3A>> =
+    let mut boxes: Vec<Option<Affine3A>> =
         pieces.iter().map(|p| p.block.then(|| p.place.compute_affine())).collect();
-    let sides = if boxes.iter().any(Option::is_some) { block_sides(&boxes) } else { FastMap::default() };
+    let any_block = boxes.iter().any(Option::is_some);
+    if any_block {
+        boxes.extend(walls.iter().copied().map(Some));
+    }
+    let (sides, flats) =
+        if any_block { (block_sides(&boxes), block_flats(&boxes)) } else { Default::default() };
+    let mut faces: FastMap<FaceKey, (Face, Vec<[i64; 4]>)> = FastMap::default();
     let mut placed: Vec<Vec3> = Vec::new();
     let mut kept: Vec<u32> = Vec::new();
     let mut remap: Vec<u32> = Vec::new();
@@ -728,24 +952,65 @@ fn merge(pieces: &[Piece], split: bool, far: Option<IVec3>) -> Option<Merged> {
         let Source { points, normals: normals_in, uvs: uvs_in, triangles } = &*piece.source;
         let affine = piece.place.compute_affine();
         let turn = Mat3::from(affine.matrix3).inverse().transpose();
+        let (colour, repeat, size) = (piece.colour, piece.repeat, piece.place.scale);
         placed.clear();
         placed.extend(points.iter().map(|p| affine.transform_point3(*p)));
-        kept.clear();
-        for t in triangles {
-            let corners = t.map(|i| placed[i as usize]);
-            if boxes[index].is_some() {
-                let normal = (corners[1] - corners[0]).cross(corners[2] - corners[0]).normalize_or_zero();
-                if normal != Vec3::ZERO && covered(&sides, index, corners, normal) {
+        let uv_of = |i: usize| match uvs_in {
+            Some(uv) => {
+                let times = match normals_in {
+                    Some(n) if repeat == 0.0 => face_size(size, Vec3::from_array(n[i])) / TEXTURE_STUDS,
+                    _ => Vec2::splat(repeat),
+                };
+                Vec2::from_array(uv[i]) * times
+            }
+            None => Vec2::ZERO,
+        };
+        if let Some(block) = &boxes[index] {
+            for (normal, centre, across, up, k, sign) in box_sides(block) {
+                let Some(f) = flat(centre, across, up) else { continue };
+                if side_covered(&sides, index, normal, centre, across, up) {
                     continue;
                 }
+                let mut rects = vec![f.rect];
+                if let Some(facing) = flats.get(&(plane_key(-normal, centre), f.axes)) {
+                    for (other, hole) in facing {
+                        if *other != index {
+                            cut(&mut rects, *hole);
+                        }
+                    }
+                }
+                if rects.len() > 1 {
+                    join(&mut rects);
+                    if rects.len() > 1 {
+                        rects = vec![f.rect];
+                    }
+                }
+                if rects.is_empty() {
+                    continue;
+                }
+                let mut facing = Vec3::ZERO;
+                facing[k] = sign;
+                let lay = textured
+                    .then(|| match normals_in {
+                        Some(n) => texture_lay(&placed, n, facing, f.a, f.b, &uv_of),
+                        None => None,
+                    })
+                    .flatten();
+                let key = face_key(normal, centre, &f, colour, lay.as_ref());
+                let face = Face { normal, depth: f64::from(normal.dot(centre)), a: f.a, b: f.b, colour, lay };
+                faces.entry(key).or_insert_with(|| (face, Vec::new())).1.extend(rects);
             }
-            kept.extend(t);
-            if split && boxes[index].is_none() {
-                shadow.triangles.push(corners);
+            if split {
+                shadow.block(&sides, index, block);
             }
+            continue;
         }
-        if split && let Some(affine) = &boxes[index] {
-            shadow.block(&sides, index, affine);
+        kept.clear();
+        for t in triangles {
+            kept.extend(t);
+            if split {
+                shadow.triangles.push(t.map(|i| placed[i as usize]));
+            }
         }
         if kept.is_empty() {
             continue;
@@ -753,7 +1018,6 @@ fn merge(pieces: &[Piece], split: bool, far: Option<IVec3>) -> Option<Merged> {
         // Only the corners the kept triangles use.
         remap.clear();
         remap.resize(points.len(), u32::MAX);
-        let (colour, repeat, size) = (piece.colour, piece.repeat, piece.place.scale);
         for &i in &kept {
             let i = i as usize;
             if remap[i] == u32::MAX {
@@ -766,21 +1030,39 @@ fn merge(pieces: &[Piece], split: bool, far: Option<IVec3>) -> Option<Merged> {
                     Some(n) => (turn * Vec3::from_array(n[i])).normalize_or_zero().to_array(),
                     None => [0.0, 1.0, 0.0],
                 });
-                uvs.push(match uvs_in {
-                    Some(uv) => {
-                        let times = match normals_in {
-                            Some(n) if repeat == 0.0 => {
-                                face_size(size, Vec3::from_array(n[i])) / TEXTURE_STUDS
-                            }
-                            _ => Vec2::splat(repeat),
-                        };
-                        (Vec2::from_array(uv[i]) * times).to_array()
-                    }
-                    None => [0.0, 0.0],
-                });
+                uvs.push(uv_of(i).to_array());
                 colours.push(colour);
             }
             indices.push(remap[i]);
+        }
+    }
+    for (face, mut rects) in faces.into_values() {
+        join(&mut rects);
+        let (n, a, b) = (face.normal.as_dvec3(), face.a.as_dvec3(), face.b.as_dvec3());
+        let base = n * face.depth;
+        let front = face.a.cross(face.b).dot(face.normal) > 0.0;
+        for [s0, s1, t0, t1] in rects {
+            let st =
+                [(s0, t0), (s1, t0), (s1, t1), (s0, t1)].map(|(s, t)| (s as f64 / FINE, t as f64 / FINE));
+            let shift = face.lay.as_ref().map(|lay| lay.at(st[0]).floor()).unwrap_or_default();
+            let first = positions.len() as u32;
+            for (s, t) in st {
+                let p = (base + a * s + b * t).as_vec3();
+                lo = lo.min(p);
+                hi = hi.max(p);
+                positions.push(p.to_array());
+                normals.push(face.normal.to_array());
+                uvs.push(
+                    face.lay
+                        .as_ref()
+                        .map(|lay| (lay.at((s, t)) - shift).as_vec2())
+                        .unwrap_or_default()
+                        .to_array(),
+                );
+                colours.push(face.colour);
+            }
+            let order: [u32; 6] = if front { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] };
+            indices.extend(order.map(|i| first + i));
         }
     }
     if positions.is_empty() {
@@ -806,11 +1088,85 @@ fn merge(pieces: &[Piece], split: bool, far: Option<IVec3>) -> Option<Merged> {
     let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    if textured {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    }
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colours);
     mesh.insert_indices(Indices::U32(indices));
     crate::view::pack_mesh(&mut mesh);
     Some((mesh, Aabb::from_min_max(lo, hi), shadow, far))
+}
+
+/// How a texture lies on a plane: its place at a point `(s, t)` along the
+/// plane's two edge directions.
+struct Lay {
+    origin: DVec2,
+    along: DMat2,
+}
+
+impl Lay {
+    fn at(&self, (s, t): (f64, f64)) -> DVec2 {
+        self.origin + self.along * DVec2::new(s, t)
+    }
+}
+
+/// How the texture lies on the side of a block facing `facing` (in the
+/// block's own space), from three of the side's corners.
+fn texture_lay(
+    placed: &[Vec3],
+    normals: &[[f32; 3]],
+    facing: Vec3,
+    a: Vec3,
+    b: Vec3,
+    uv_of: &impl Fn(usize) -> Vec2,
+) -> Option<Lay> {
+    let (a, b) = (a.as_dvec3(), b.as_dvec3());
+    let on: Vec<usize> =
+        (0..placed.len()).filter(|&i| Vec3::from_array(normals[i]).dot(facing) > 0.99).collect();
+    let st = |i: usize| {
+        let p = placed[i].as_dvec3();
+        DVec2::new(p.dot(a), p.dot(b))
+    };
+    let &first = on.first()?;
+    let p0 = st(first);
+    for (x, &i) in on.iter().enumerate().skip(1) {
+        for &j in &on[x + 1..] {
+            let span = DMat2::from_cols(st(i) - p0, st(j) - p0);
+            if span.determinant().abs() < 1e-6 {
+                continue;
+            }
+            let u0 = uv_of(first).as_dvec2();
+            let turn = DMat2::from_cols(uv_of(i).as_dvec2() - u0, uv_of(j).as_dvec2() - u0);
+            let along = turn * span.inverse();
+            return Some(Lay { origin: u0 - along * p0, along });
+        }
+    }
+    None
+}
+
+/// Sides that may be joined: on one plane, with the same edge directions,
+/// colour and texture lie (the texture's place at the plane's origin is
+/// taken whole turns off, as the texture repeats).
+type FaceKey = (IVec3, i64, (IVec3, IVec3), [u32; 4], [i64; 6]);
+
+struct Face {
+    normal: Vec3,
+    depth: f64,
+    a: Vec3,
+    b: Vec3,
+    colour: [f32; 4],
+    lay: Option<Lay>,
+}
+
+fn face_key(normal: Vec3, centre: Vec3, f: &Flat, colour: [f32; 4], lay: Option<&Lay>) -> FaceKey {
+    let lay = lay.map_or([0; 6], |lay| {
+        let turns = |v: f64| ((v - v.floor()) * 8192.0).round() as i64 % 8192;
+        let q = |v: f64| (v * 100_000.0).round() as i64;
+        let m = lay.along.to_cols_array();
+        [turns(lay.origin.x), turns(lay.origin.y), q(m[0]), q(m[1]), q(m[2]), q(m[3])]
+    });
+    let depth = (f64::from(normal.dot(centre)) * FINE).round() as i64;
+    (q_dir(normal), depth, f.axes, colour.map(f32::to_bits), lay)
 }
 
 type Merged = (Mesh, Aabb, Vec<(Mesh, Aabb)>, Option<crate::far::FarShape>);
@@ -825,29 +1181,17 @@ const GRID: f32 = 1000.0;
 
 impl Shadow {
     fn block(&mut self, sides: &FastMap<(IVec3, i64), Vec<Side>>, member: usize, affine: &Affine3A) {
-        let centre = Vec3::from(affine.translation);
-        let axes = [affine.matrix3.x_axis, affine.matrix3.y_axis, affine.matrix3.z_axis].map(Vec3::from);
-        for k in 0..3 {
-            let half = axes[k] * 0.5;
-            let Some(normal) = half.try_normalize() else { continue };
-            let (across, up) = (axes[(k + 1) % 3] * 0.5, axes[(k + 2) % 3] * 0.5);
+        for (normal, centre, across, up, ..) in box_sides(affine) {
             let (Some(a), Some(b)) = (across.try_normalize(), up.try_normalize()) else { continue };
             let (a, b) = (canonical(a), canonical(b));
-            for sign in [1.0, -1.0] {
-                let (normal, centre) = (normal * sign, centre + half * sign);
-                let corners =
-                    [centre - across - up, centre + across - up, centre + across + up, centre - across + up];
-                if covered(sides, member, [corners[0], corners[1], corners[2]], normal)
-                    && covered(sides, member, [corners[0], corners[2], corners[3]], normal)
-                {
-                    continue;
-                }
-                let (s, t) = (centre.dot(a), centre.dot(b));
-                let (ds, dt) = (across.length(), up.length());
-                let q = |v: f32| (v * GRID).round() as i64;
-                let key = (plane_key(normal, centre).0, q(normal.dot(centre)), q_dir(a), q_dir(b));
-                self.sides.entry(key).or_default().push([q(s - ds), q(s + ds), q(t - dt), q(t + dt)]);
+            if side_covered(sides, member, normal, centre, across, up) {
+                continue;
             }
+            let (s, t) = (centre.dot(a), centre.dot(b));
+            let (ds, dt) = (across.length(), up.length());
+            let q = |v: f32| (v * GRID).round() as i64;
+            let key = (plane_key(normal, centre).0, q(normal.dot(centre)), q_dir(a), q_dir(b));
+            self.sides.entry(key).or_default().push([q(s - ds), q(s + ds), q(t - dt), q(t + dt)]);
         }
     }
 
@@ -1007,5 +1351,114 @@ mod tests {
         let mut gap = vec![[0, 1000, 0, 1000], [1000, 2000, 0, 1000], [2500, 3000, 0, 1000]];
         join(&mut gap);
         assert_eq!(gap.len(), 2);
+    }
+
+    fn brick(at: Vec3, size: Vec3, colour: [f32; 4]) -> Piece {
+        let source = Arc::new(Source::of(&crate::view::block_mesh()).unwrap());
+        Piece {
+            place: Transform::from_translation(at).with_scale(size),
+            source,
+            block: true,
+            colour,
+            repeat: 0.0,
+        }
+    }
+
+    const GREY: [f32; 4] = [0.5, 0.5, 0.5, 1.0];
+
+    fn triangles(merged: &Merged) -> usize {
+        merged.0.indices().unwrap().len() / 3
+    }
+
+    /// The area of the merged mesh's triangles that face `normal`.
+    fn area_facing(merged: &Merged, normal: Vec3) -> f32 {
+        let Some(VertexAttributeValues::Float32x3(p)) = merged.0.attribute(Mesh::ATTRIBUTE_POSITION) else {
+            panic!()
+        };
+        let i: Vec<usize> = merged.0.indices().unwrap().iter().collect();
+        i.chunks(3)
+            .map(|t| {
+                let [a, b, c] = [t[0], t[1], t[2]].map(|k| Vec3::from(p[k]));
+                let n = (b - a).cross(c - a);
+                if n.normalize().dot(normal) > 0.99 { n.length() / 2.0 } else { 0.0 }
+            })
+            .sum()
+    }
+
+    #[test]
+    fn a_wall_of_one_colour_is_one_rectangle_a_side() {
+        let pieces: Vec<_> = (0..20)
+            .map(|i| {
+                brick(
+                    Vec3::new((i % 5) as f32 * 3.0, (i / 5) as f32 * 2.0, 0.0),
+                    Vec3::new(3.0, 2.0, 1.0),
+                    GREY,
+                )
+            })
+            .collect();
+        let merged = merge(&pieces, &[], false, None, false).unwrap();
+        assert_eq!(triangles(&merged), 12);
+        assert!(merged.0.attribute(Mesh::ATTRIBUTE_UV_0).is_none());
+        assert!((area_facing(&merged, Vec3::Z) - 15.0 * 8.0).abs() < 1e-3);
+        assert!((area_facing(&merged, Vec3::NEG_Y) - 15.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_side_half_under_a_block_is_cut_back() {
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let floor = brick(Vec3::new(0.0, -1.0, 0.0), Vec3::new(4.0, 1.0, 4.0), GREY);
+        let top = brick(Vec3::new(1.0, 0.0, 0.0), Vec3::new(2.0, 1.0, 4.0), red);
+        let merged = merge(&[floor, top], &[], false, None, false).unwrap();
+        assert!((area_facing(&merged, Vec3::Y) - 16.0).abs() < 1e-3, "half the floor and the block's top");
+        assert!((area_facing(&merged, Vec3::NEG_Y) - 16.0).abs() < 1e-3, "only the floor's bottom");
+        // Under a block in the middle, the floor's top stays whole.
+        let floor = brick(Vec3::new(0.0, -1.0, 0.0), Vec3::new(4.0, 1.0, 4.0), GREY);
+        let top = brick(Vec3::ZERO, Vec3::ONE, red);
+        let merged = merge(&[floor, top], &[], false, None, false).unwrap();
+        assert!((area_facing(&merged, Vec3::Y) - 17.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn walls_outside_the_cluster_hide_sides_too() {
+        let pieces = [brick(Vec3::ZERO, Vec3::ONE, GREY), brick(Vec3::new(5.0, 0.0, 0.0), Vec3::ONE, GREY)];
+        let floor =
+            Transform::from_xyz(0.0, -1.0, 0.0).with_scale(Vec3::new(20.0, 1.0, 20.0)).compute_affine();
+        let merged = merge(&pieces, &[floor], false, None, false).unwrap();
+        assert_eq!(area_facing(&merged, Vec3::NEG_Y), 0.0);
+        assert_eq!(triangles(&merged), 20);
+    }
+
+    #[test]
+    fn textures_join_only_where_they_line_up() {
+        let wide = [8.0, 16.0].map(|x| brick(Vec3::new(x, 0.0, 0.0), Vec3::new(8.0, 2.0, 2.0), GREY));
+        let merged = merge(&wide, &[], false, None, true).unwrap();
+        assert_eq!(triangles(&merged), 12);
+        let narrow = [3.0, 6.0].map(|x| brick(Vec3::new(x, 0.0, 0.0), Vec3::new(3.0, 2.0, 2.0), GREY));
+        let merged = merge(&narrow, &[], false, None, true).unwrap();
+        assert_eq!(triangles(&merged), 20);
+        assert!(merged.0.attribute(Mesh::ATTRIBUTE_UV_0).is_some());
+    }
+
+    #[test]
+    fn a_texture_lies_on_a_side_as_on_the_part() {
+        let piece = brick(Vec3::new(3.0, 1.0, -2.0), Vec3::new(5.0, 2.0, 3.0), GREY);
+        let affine = piece.place.compute_affine();
+        let Source { points, normals, uvs, .. } = &*piece.source;
+        let (normals, uvs) = (normals.as_ref().unwrap(), uvs.as_ref().unwrap());
+        let placed: Vec<Vec3> = points.iter().map(|p| affine.transform_point3(*p)).collect();
+        let uv_of = |i: usize| {
+            Vec2::from(uvs[i]) * face_size(piece.place.scale, Vec3::from(normals[i])) / TEXTURE_STUDS
+        };
+        for (_, centre, across, up, k, sign) in box_sides(&affine) {
+            let f = flat(centre, across, up).unwrap();
+            let mut facing = Vec3::ZERO;
+            facing[k] = sign;
+            let lay = texture_lay(&placed, normals, facing, f.a, f.b, &uv_of).unwrap();
+            for i in (0..placed.len()).filter(|&i| Vec3::from(normals[i]).dot(facing) > 0.99) {
+                let p = placed[i].as_dvec3();
+                let at = lay.at((p.dot(f.a.as_dvec3()), p.dot(f.b.as_dvec3())));
+                assert!((at - uv_of(i).as_dvec2()).length() < 1e-5);
+            }
+        }
     }
 }
