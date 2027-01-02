@@ -42,6 +42,7 @@ pub fn graph() -> CameraRenderGraph {
 }
 pub fn build(app: &mut App) {
     embedded_asset!(app, "stretch.wesl");
+    embedded_asset!(app, "sharp.wesl");
     app.add_plugins(ExtractResourcePlugin::<WorldPicture>::default());
     leave_unwatched::<EguiContext>(app);
     leave_unwatched::<EguiContextImeState>(app);
@@ -142,7 +143,10 @@ fn init_pipeline(mut commands: Commands, fullscreen: Res<FullscreenShader>, asse
             ),
         ),
         fullscreen: fullscreen.clone(),
+        #[cfg(not(target_arch = "wasm32"))]
         shader: load_embedded_asset!(assets.as_ref(), "stretch.wesl"),
+        #[cfg(target_arch = "wasm32")]
+        shader: load_embedded_asset!(assets.as_ref(), "sharp.wesl"),
     });
 }
 
