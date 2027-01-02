@@ -2225,6 +2225,7 @@ fn setup_scene(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ima
     let rig = CameraRig::default();
     commands.spawn((
         Camera3d::default(),
+        bevy::core_pipeline::tonemapping::Tonemapping::AcesFitted,
         bevy::core_pipeline::core_3d::OneMainPass,
         bevy::render::camera::WindowFormat,
         rig,

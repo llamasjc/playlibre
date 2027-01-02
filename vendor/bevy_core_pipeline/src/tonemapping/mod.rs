@@ -5,7 +5,7 @@ use bevy_asset::{
 use bevy_camera::{Camera, CameraOutputMode, ClearColorConfig};
 use bevy_ecs::prelude::*;
 use bevy_image::{CompressedImageFormats, Image, ImageSampler, ImageType};
-#[cfg(not(feature = "tonemapping_luts"))]
+#[cfg(not(all(feature = "tonemapping_luts", not(target_arch = "wasm32"))))]
 use bevy_log::error;
 use bevy_log::warn;
 use bevy_render::{
@@ -69,7 +69,7 @@ impl Plugin for TonemappingPlugin {
         if !app.world().is_resource_added::<TonemappingLuts>() {
             let mut images = app.world_mut().resource_mut::<Assets<Image>>();
 
-            #[cfg(feature = "tonemapping_luts")]
+            #[cfg(all(feature = "tonemapping_luts", not(target_arch = "wasm32")))]
             let tonemapping_luts = {
                 TonemappingLuts {
                     blender_filmic: images.add(setup_tonemapping_lut_image(
@@ -87,7 +87,7 @@ impl Plugin for TonemappingPlugin {
                 }
             };
 
-            #[cfg(not(feature = "tonemapping_luts"))]
+            #[cfg(not(all(feature = "tonemapping_luts", not(target_arch = "wasm32"))))]
             let tonemapping_luts = {
                 let placeholder = images.add(lut_placeholder());
                 TonemappingLuts {
@@ -260,7 +260,7 @@ impl SpecializedRenderPipeline for TonemappingPipeline {
             }
             Tonemapping::AcesFitted => shader_defs.push("TONEMAP_METHOD_ACES_FITTED".into()),
             Tonemapping::AgX => {
-                #[cfg(not(feature = "tonemapping_luts"))]
+                #[cfg(not(all(feature = "tonemapping_luts", not(target_arch = "wasm32"))))]
                 error!(
                     "AgX tonemapping requires the `tonemapping_luts` feature.
                     Either enable the `tonemapping_luts` feature for bevy in `Cargo.toml` (recommended),
@@ -272,7 +272,7 @@ impl SpecializedRenderPipeline for TonemappingPipeline {
                 shader_defs.push("TONEMAP_METHOD_SOMEWHAT_BORING_DISPLAY_TRANSFORM".into());
             }
             Tonemapping::TonyMcMapface => {
-                #[cfg(not(feature = "tonemapping_luts"))]
+                #[cfg(not(all(feature = "tonemapping_luts", not(target_arch = "wasm32"))))]
                 error!(
                     "TonyMcMapFace tonemapping requires the `tonemapping_luts` feature.
                     Either enable the `tonemapping_luts` feature for bevy in `Cargo.toml` (recommended),
@@ -281,7 +281,7 @@ impl SpecializedRenderPipeline for TonemappingPipeline {
                 shader_defs.push("TONEMAP_METHOD_TONY_MC_MAPFACE".into());
             }
             Tonemapping::BlenderFilmic => {
-                #[cfg(not(feature = "tonemapping_luts"))]
+                #[cfg(not(all(feature = "tonemapping_luts", not(target_arch = "wasm32"))))]
                 error!(
                     "BlenderFilmic tonemapping requires the `tonemapping_luts` feature.
                     Either enable the `tonemapping_luts` feature for bevy in `Cargo.toml` (recommended),
