@@ -1454,6 +1454,7 @@ impl Plugin for RenderPlugin {
             .init_resource::<crate::far::FarAreas>()
             .init_resource::<PartChanges>()
             .init_resource::<crate::skins::Skins>()
+            .init_resource::<crate::worn::Worn>()
             .add_systems(
                 DressParts,
                 (
@@ -1470,6 +1471,7 @@ impl Plugin for RenderPlugin {
                     crate::tint::tint_parts,
                     crate::picture_stream::stream_pictures,
                     crate::skins::draw_skins,
+                    crate::worn::fade_worn,
                     crate::clusters::cluster_parts,
                     crate::far::far_detail,
                     forget_unused_materials,
@@ -2274,7 +2276,7 @@ fn round_from(sides: u32) -> f32 {
 
 /// Pixels across a stud one stud from the camera on the reference screen:
 /// 1080 pixels high, with a 70° view.
-const REFERENCE_PIXELS: f32 = 771.3;
+pub(crate) const REFERENCE_PIXELS: f32 = 771.3;
 
 /// How much farther away a rough copy counts a part as being than it is:
 /// 1 on the reference screen, more on one with fewer pixels (a phone, or

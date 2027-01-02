@@ -150,6 +150,8 @@ pub mod voice;
 pub mod weather;
 pub mod weld;
 pub mod wind;
+#[cfg(feature = "view")]
+mod worn;
 
 pub use character::{Character, CharacterInput};
 pub use net::{SharedInstance, SharedValue};
