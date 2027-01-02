@@ -490,7 +490,8 @@ pub(crate) fn cluster_parts(
         let far = (key.1 && surface.3 == 0 && surface.0 != Material::Neon).then_some(key.0);
         let task = AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default)
             .spawn(async move { merge(&pieces, split, far) });
-        let mut cluster = commands.spawn((Transform::IDENTITY, Visibility::Hidden));
+        let mut cluster =
+            commands.spawn((Transform::IDENTITY, Visibility::Hidden, crate::near_first::Spread));
         if !surface.2 {
             cluster.insert(bevy::light::NotShadowCaster);
         }

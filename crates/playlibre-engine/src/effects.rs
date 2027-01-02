@@ -25,6 +25,7 @@ impl Plugin for EffectsPlugin {
             .add_systems(Update, update_particles.after(EngineSet::Sync));
         crate::sprites::build(app);
         crate::highlights::build(app);
+        crate::near_first::build(app);
     }
 }
 

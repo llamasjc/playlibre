@@ -342,6 +342,7 @@ pub(crate) fn far_detail(
                         Transform::IDENTITY,
                         shown,
                         NotShadowCaster,
+                        crate::near_first::Spread,
                     ))
                     .id(),
             );

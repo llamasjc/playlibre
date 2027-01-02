@@ -76,6 +76,8 @@ pub mod mixer;
 pub mod movers;
 #[cfg(feature = "view")]
 mod moving;
+#[cfg(feature = "view")]
+mod near_first;
 pub mod net;
 pub mod npc;
 #[cfg(feature = "view")]

@@ -2279,6 +2279,10 @@ impl RenderBin {
         self.entities.is_empty()
     }
 
+    pub fn sort_entities_by_key<K: Ord>(&mut self, mut key: impl FnMut(&MainEntity) -> K) {
+        self.entities.sort_by_cached_key(|entity, _| key(entity));
+    }
+
     /// Returns the [`IndexMap`] containing all the entities in the bin, along
     /// with the cached [`InputUniformIndex`] of each.
     #[inline]
