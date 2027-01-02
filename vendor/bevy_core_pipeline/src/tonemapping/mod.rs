@@ -220,8 +220,13 @@ impl SpecializedRenderPipeline for TonemappingPipeline {
             }
         }
 
+        let mut constants = Vec::new();
         if key.smooth {
             shader_defs.push("SMOOTH".into());
+            if cfg!(target_arch = "wasm32") {
+                constants.push(("ITERATIONS".into(), 8.0));
+                constants.push(("SUBPIXEL_QUALITY".into(), 0.25));
+            }
         }
 
         if let DebandDither::Enabled = key.deband_dither {
@@ -297,6 +302,7 @@ impl SpecializedRenderPipeline for TonemappingPipeline {
             fragment: Some(FragmentState {
                 shader: self.fragment_shader.clone(),
                 shader_defs,
+                constants,
                 targets: vec![Some(ColorTargetState {
                     format: key.target_format,
                     blend: None,

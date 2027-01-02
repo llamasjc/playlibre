@@ -30,8 +30,8 @@ fn with_glow(colour: vec3<f32>, glow: vec3<f32>) -> vec3<f32> {
 @if(SMOOTH) {
 const EDGE_THRESHOLD_MIN: f32 = 0.0312;
 const EDGE_THRESHOLD_MAX: f32 = 0.125;
-const ITERATIONS: i32 = 12;
-const SUBPIXEL_QUALITY: f32 = 0.75;
+override ITERATIONS: i32 = 12;
+override SUBPIXEL_QUALITY: f32 = 0.75;
 
 fn QUALITY(q: i32) -> f32 {
     switch (q) {
