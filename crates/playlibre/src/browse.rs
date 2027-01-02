@@ -2143,6 +2143,9 @@ impl Platform {
             if ui.button("Copy my data").clicked() {
                 self.fetch_my_data();
             }
+            if ui.link("Privacy policy").clicked() {
+                crate::report::open_url("https://playlibre.net/privacy");
+            }
         });
         let name = self.account.as_ref().map(|a| a.name.clone()).unwrap_or_default();
         ui.horizontal(|ui| {

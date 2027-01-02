@@ -600,17 +600,20 @@ impl Menu {
         let credits_w = credits
             .as_ref()
             .map_or(0.0, |(b, _)| theme::tab_width(ui, theme::icon::COIN, &b.to_string()) + gap);
-        let donate_w = ui
-            .painter()
-            .layout_no_wrap(
-                format!("{}  {}", theme::icon::HEART, t("Donate")),
-                theme::display(13.0),
-                Color32::WHITE,
-            )
-            .size()
-            .x
-            + 28.0
-            + gap;
+        let donate_w = if crate::update::from_store() {
+            0.0
+        } else {
+            ui.painter()
+                .layout_no_wrap(
+                    format!("{}  {}", theme::icon::HEART, t("Donate")),
+                    theme::display(13.0),
+                    Color32::WHITE,
+                )
+                .size()
+                .x
+                + 28.0
+                + gap
+        };
         let update_w = update
             .as_ref()
             .map_or(0.0, |_| theme::tab_width(ui, theme::icon::ARROW_CIRCLE_UP, t("Update")) + gap);
@@ -687,7 +690,9 @@ impl Menu {
                             self.update.restart_now();
                         }
                     }
-                    if ui.button(format!("{}  {}", theme::icon::HEART, t("Donate"))).clicked() {
+                    if !crate::update::from_store()
+                        && ui.button(format!("{}  {}", theme::icon::HEART, t("Donate"))).clicked()
+                    {
                         ui.close();
                         crate::report::open_url(DONATE);
                         self.donated = Some(ui.input(|i| i.time));
@@ -714,7 +719,7 @@ impl Menu {
             if let Some((balance, _)) = &credits {
                 let shown = theme::tab(ui, theme::icon::COIN, &balance.to_string(), false);
                 if shown.on_hover_text(t("Buy Credits")).clicked() {
-                    if cfg!(target_os = "android") {
+                    if cfg!(any(target_os = "android", target_os = "ios")) {
                         self.go(Tab::Avatar);
                     } else {
                         platform.buy_credits.open();
@@ -730,9 +735,10 @@ impl Menu {
                 }
             }
             if !folded {
-                if theme::block_button(ui, theme::Kind::Donate, theme::icon::HEART, t("Donate"), 28.0)
-                    .on_hover_text(t("PlayLibre is open source. Donations are highly appreciated."))
-                    .clicked()
+                if !crate::update::from_store()
+                    && theme::block_button(ui, theme::Kind::Donate, theme::icon::HEART, t("Donate"), 28.0)
+                        .on_hover_text(t("PlayLibre is open source. Donations are highly appreciated."))
+                        .clicked()
                 {
                     crate::report::open_url(DONATE);
                     self.donated = Some(ui.input(|i| i.time));

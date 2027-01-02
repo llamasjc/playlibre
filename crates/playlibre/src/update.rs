@@ -370,6 +370,17 @@ fn store_copy() -> bool {
     cfg!(any(target_os = "android", target_os = "ios"))
 }
 
+#[cfg(target_os = "android")]
+pub fn from_store() -> bool {
+    static FROM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FROM.get_or_init(android::from_play)
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn from_store() -> bool {
+    cfg!(target_os = "ios")
+}
+
 /// Where to get the newest version by hand: the store listing, or the
 /// releases page.
 pub fn download_page() -> &'static str {
