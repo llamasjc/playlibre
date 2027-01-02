@@ -401,7 +401,7 @@ pub(crate) async fn ping(State(db): State<Db>, Json(ping): Json<Ping>) -> Result
     if !valid_install(&ping.install) {
         return Err(bad("bad install"));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     record_ping(&db, &ping, now()).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -410,7 +410,7 @@ pub(crate) async fn crash(State(db): State<Db>, Json(crash): Json<Crash>) -> Res
     if !valid_install(&crash.install) || crash.text.trim().is_empty() {
         return Err(bad("bad crash"));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     record_crash(&db, &crash, now()).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -428,7 +428,7 @@ pub(crate) async fn report(
     if !valid_install(&report.install) || empty {
         return Err(bad("bad report"));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     record_report(&db, &report, now()).map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -450,7 +450,7 @@ pub(crate) async fn admin(
         return Err((StatusCode::FORBIDDEN, "not signed".into()));
     }
     on_time(query.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     owner::admin_check(&db, &id, rule).map_err(|why| (StatusCode::FORBIDDEN, why))?;
     usage(&db, query.days.unwrap_or(30), now()).map(Json).map_err(internal)
 }

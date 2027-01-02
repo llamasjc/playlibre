@@ -152,7 +152,7 @@ pub(crate) async fn checkout(
         return Err((StatusCode::NOT_FOUND, "no such pack".into()));
     };
     {
-        let db = db.lock().unwrap();
+        let db = db.lock();
         wallet::check(
             &db,
             &c.player_id,
@@ -170,7 +170,6 @@ pub(crate) async fn checkout(
         .map_err(internal)?
         .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
     db.lock()
-        .unwrap()
         .execute(
             "INSERT OR IGNORE INTO checkouts (session_id, player_id, credits, cents, state, time)
              VALUES (?1, ?2, ?3, ?4, 'open', ?5)",
@@ -257,7 +256,7 @@ pub(crate) async fn stripe_event(
         serde_json::from_slice(&body).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let object = &event["data"]["object"];
     let text = |key: &str| object[key].as_str().unwrap_or_default().to_owned();
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let done = match event["type"].as_str().unwrap_or_default() {
         "checkout.session.completed" | "checkout.session.async_payment_succeeded"
             if object["payment_status"] == "paid" =>

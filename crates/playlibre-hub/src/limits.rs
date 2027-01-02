@@ -15,6 +15,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use crate::failure::Failure;
+use crate::store::Hold;
 
 /// What is being counted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -101,7 +102,7 @@ impl Limits {
         }
         let (most, every) = limit.rule();
         let now = Instant::now();
-        let mut windows = self.windows.lock().unwrap();
+        let mut windows = self.windows.hold();
         if windows.len() > 50_000 {
             windows.retain(|(limit, _), w| now.duration_since(w.start) < limit.rule().1);
         }
@@ -121,7 +122,7 @@ impl Limits {
         if self.take(limit, who) {
             return true;
         }
-        let mut windows = self.windows.lock().unwrap();
+        let mut windows = self.windows.hold();
         if let Some(window) = windows.get_mut(&(limit, key(who)))
             && !window.noted
         {
@@ -150,7 +151,7 @@ impl Limits {
             return false;
         }
         let (most, every) = limit.rule();
-        let windows = self.windows.lock().unwrap();
+        let windows = self.windows.hold();
         windows.get(&(limit, key(who))).is_some_and(|w| w.start.elapsed() < every && w.count >= most)
     }
 }

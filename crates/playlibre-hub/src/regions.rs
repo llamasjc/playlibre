@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::process::Child;
 use std::time::{Duration, Instant};
 
+use crate::store::Hold;
 use crate::{FleetOptions, HubClient, RegionInfo, RegionOrders, RegionPoll};
 
 pub(crate) type Pings = std::sync::Arc<std::sync::Mutex<Option<(Instant, BTreeMap<String, u32>)>>>;
@@ -19,7 +20,7 @@ impl HubClient {
     }
 
     pub fn pings(&self) -> BTreeMap<String, u32> {
-        if let Some((at, pings)) = self.pings.lock().unwrap().as_ref()
+        if let Some((at, pings)) = self.pings.hold().as_ref()
             && at.elapsed() < PINGS_KEPT
         {
             return pings.clone();
@@ -35,7 +36,7 @@ impl HubClient {
             .collect();
         let pings: BTreeMap<String, u32> =
             threads.into_iter().filter_map(|t| t.join().ok().flatten()).collect();
-        *self.pings.lock().unwrap() = Some((Instant::now(), pings.clone()));
+        *self.pings.hold() = Some((Instant::now(), pings.clone()));
         pings
     }
 }

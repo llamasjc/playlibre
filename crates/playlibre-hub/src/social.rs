@@ -292,7 +292,7 @@ pub(crate) async fn change_friend(
     if change.player_id == change.other_id {
         return Err(bad("you can't be friends with yourself"));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if crate::owner::is_banned(&db, &change.player_id) {
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
@@ -377,7 +377,7 @@ pub(crate) async fn update_presence(
     if !verify(&update.player_id, &presence_message(&update), &update.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if crate::owner::is_banned(&db, &update.player_id) {
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
@@ -420,7 +420,7 @@ pub(crate) async fn update_web_presence(
     if !verify(&update.player_id, &web_presence_message(&update.player_id, update.time), &update.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if crate::owner::is_banned(&db, &update.player_id) {
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
@@ -444,7 +444,7 @@ pub(crate) async fn are_friends(
     State(db): State<Db>,
     UrlPath((a, b)): UrlPath<(String, String)>,
 ) -> Json<bool> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let found = db
         .query_row(
             "SELECT 1 FROM friends WHERE accepted = 1 AND ((from_id = ?1 AND to_id = ?2) OR (from_id = ?2 AND to_id = ?1))",
@@ -467,7 +467,7 @@ pub(crate) async fn list_friends(
         return Err((StatusCode::FORBIDDEN, "only you can see your friends list".into()));
     }
     on_time(signed.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let now = now();
     let alive = now - EXPIRES_AFTER_SECS;
     let people = |sql: &str| -> Result<Vec<Person>, Failure> {
@@ -591,7 +591,7 @@ pub(crate) async fn list_friends(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn friends_see_games_played_in_a_browser() {
@@ -619,7 +619,7 @@ mod tests {
             [],
         )
         .unwrap();
-        let db: Db = Arc::new(Mutex::new(db));
+        let db: Db = Arc::new(crate::store::Store::new(db));
         let bo = async || {
             let time = now_ms();
             let signature = crate::sign(&me, &friends_list_message(&id, time));
@@ -628,15 +628,15 @@ mod tests {
         };
         assert!(!bo().await.online);
 
-        web_playing(&db.lock().unwrap(), "bo", "s");
+        web_playing(&db.lock(), "bo", "s");
         let friend = bo().await;
         assert!(friend.online);
         assert_eq!((friend.game.as_deref(), friend.game_id.as_deref()), (Some("Tower"), Some("g")));
         assert_eq!(friend.server.unwrap().code, "c");
 
-        web_left(&db.lock().unwrap(), "bo", "elsewhere");
+        web_left(&db.lock(), "bo", "elsewhere");
         assert!(bo().await.game.is_some());
-        web_left(&db.lock().unwrap(), "bo", "s");
+        web_left(&db.lock(), "bo", "s");
         assert!(bo().await.game.is_none());
     }
 }

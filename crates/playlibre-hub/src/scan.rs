@@ -139,7 +139,7 @@ pub(crate) async fn screen(
     match verdict {
         Verdict::Clear => Ok(()),
         Verdict::Match => {
-            keep(&db.lock().unwrap(), bytes, uploader_id, from, place);
+            keep(&db.lock(), bytes, uploader_id, from, place);
             Err((axum::http::StatusCode::FORBIDDEN, "that picture can't be uploaded".into()))
         }
         Verdict::Unchecked(why) => {

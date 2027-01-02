@@ -319,7 +319,7 @@ pub(crate) async fn owns_item(
     State(db): State<Db>,
     UrlPath((item_id, player)): UrlPath<(String, String)>,
 ) -> Json<bool> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let pass = item_id.parse().ok().is_some_and(|n| crate::earnings::owns_pass(&db, &player, n));
     Json(pass || owns(&db, &player, &item_id))
 }
@@ -540,7 +540,7 @@ pub(crate) async fn get_wallet(
         return Err((StatusCode::FORBIDDEN, "only you can see this".into()));
     }
     on_time(signed.time)?;
-    Ok(Json(wallet(&db.lock().unwrap(), &id)))
+    Ok(Json(wallet(&db.lock(), &id)))
 }
 
 /// Apps from before still offer free Credits once a day; the Hub no longer
@@ -550,7 +550,7 @@ pub(crate) async fn no_daily() -> Failure {
 }
 
 pub(crate) async fn buy_item(State(db): State<Db>, Json(b): Json<Buy>) -> Result<Json<Wallet>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     check(&db, &b.player_id, &buy_message(&b.player_id, &b.item_id, b.price, b.time), &b.signature, b.time)?;
     let item: Option<(String, u32)> = db
         .query_row(
@@ -601,7 +601,7 @@ pub(crate) async fn set_price(
     UrlPath(id): UrlPath<String>,
     Json(p): Json<SetPrice>,
 ) -> Result<StatusCode, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     check(&db, &p.player_id, &price_message(&p.player_id, &id, p.price, p.time), &p.signature, p.time)?;
     if p.price > MAX_PRICE {
         return Err(bad(format!("the most an item can cost is {MAX_PRICE}")));

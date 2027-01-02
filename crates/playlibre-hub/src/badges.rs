@@ -374,7 +374,7 @@ pub fn of_game(db: &Connection, game_id: &str) -> Vec<Badge> {
 }
 
 pub(crate) async fn player_badges(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> Json<Vec<Badge>> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let player_id: Option<String> = db
         .query_row(
             "SELECT player_id FROM accounts WHERE player_id = ?1 OR name = ?1 OR number = ?2",
@@ -392,7 +392,7 @@ pub(crate) async fn player_badges(State(db): State<Db>, UrlPath(id): UrlPath<Str
 }
 
 pub(crate) async fn game_badges(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> Json<Vec<Badge>> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     Json(of_game(&db, &id))
 }
 
@@ -409,7 +409,7 @@ pub(crate) async fn change_badge(
     if !verify(&change.player_id, &badge_message(&game_id, &change), &change.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if crate::owner::is_banned(&db, &change.player_id) {
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
@@ -472,7 +472,7 @@ pub(crate) async fn award(
     if !verify(&award.player_id, &message, &award.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let me = award.player_id.as_str();
     if crate::owner::is_banned(&db, me) {
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));

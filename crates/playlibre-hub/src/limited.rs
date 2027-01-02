@@ -189,7 +189,7 @@ pub(crate) async fn make_limited(
     UrlPath(id): UrlPath<String>,
     Json(m): Json<MakeLimited>,
 ) -> Result<Json<Limited>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     check(
         &db,
         &m.player_id,
@@ -414,7 +414,7 @@ pub(crate) async fn change_resale(
     State(db): State<Db>,
     Json(c): Json<ResaleChange>,
 ) -> Result<Json<Wallet>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let message = resale_message(&c.player_id, c.action, &c.item_id, c.serial, c.price, c.time);
     check(&db, &c.player_id, &message, &c.signature, c.time)?;
     let not_found = || Err((StatusCode::NOT_FOUND, "there is no such limited item".into()));
@@ -527,7 +527,7 @@ pub(crate) async fn item_sales(
     State(db): State<Db>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<ItemSales>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let shown = item_shown(&db, &id).map_err(internal)?;
     let Some(limited) = summary(&db, &id).filter(|_| shown) else {
         return Err((StatusCode::NOT_FOUND, "there is no such limited item".into()));
@@ -606,7 +606,7 @@ pub struct Owned {
 }
 
 pub(crate) async fn serials(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> Json<Vec<Owned>> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     Json(owned_by(&db, &id))
 }
 
@@ -790,7 +790,7 @@ pub(crate) async fn list_trades(
         return Err((StatusCode::FORBIDDEN, "only you can see this".into()));
     }
     on_time(signed.time)?;
-    Ok(Json(trades_of(&db.lock().unwrap(), &id)))
+    Ok(Json(trades_of(&db.lock(), &id)))
 }
 
 fn all_owned_by(db: &Connection, pieces: &[Piece], player_id: &str) -> rusqlite::Result<bool> {
@@ -893,7 +893,7 @@ pub(crate) async fn change_trade(
     State(db): State<Db>,
     Json(c): Json<TradeChange>,
 ) -> Result<Json<Trade>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let message = trade_message(&c.player_id, c.action, c.trade_id, &c.to_id, &c.give, &c.get, c.time);
     check(&db, &c.player_id, &message, &c.signature, c.time)?;
     let id = if c.action == TradeAction::Offer {

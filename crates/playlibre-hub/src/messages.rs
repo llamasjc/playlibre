@@ -220,7 +220,7 @@ pub(crate) async fn send_message(
         return Err(bad("that message can't be sent"));
     };
     {
-        let db = db.lock().unwrap();
+        let db = db.lock();
         if crate::owner::is_banned(&db, &message.from_id) {
             return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
         }
@@ -246,7 +246,7 @@ pub(crate) async fn send_message(
             return Err(bad("that message can't be sent"));
         }
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     fresh(&db, &message.from_id, "message", message.time)?;
     let sent = Message {
         message_id: crate::random_id(10),
@@ -301,7 +301,7 @@ pub(crate) async fn conversations(
     Query(signed): Query<ReadSigned>,
 ) -> Result<Json<Vec<Conversation>>, Failure> {
     check_read(&id, &signed)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let mut statement = db
         .prepare(&format!(
             "SELECT a.player_id, a.name, a.about, a.number, a.look, {COLUMNS},
@@ -343,7 +343,7 @@ pub(crate) async fn conversation(
     Query(signed): Query<ReadSigned>,
 ) -> Result<Json<Vec<Message>>, Failure> {
     check_read(&id, &signed)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let mut statement = db
         .prepare(&format!(
             "SELECT * FROM (SELECT {COLUMNS}, m.rowid AS n FROM messages m
@@ -373,7 +373,7 @@ pub(crate) async fn read_all(State(db): State<Db>, Json(r): Json<ReadAll>) -> Re
     if !verify(&r.player_id, &read_all_message(&r.player_id, r.time), &r.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     fresh(&db, &r.player_id, "messages read", r.time)?;
     db.execute("UPDATE messages SET read = 1 WHERE to_id = ?1 AND read = 0", params![r.player_id])
         .map_err(internal)?;
@@ -416,7 +416,7 @@ pub(crate) async fn change_block(
     if c.player_id == c.other_id {
         return Err(bad("you can't block yourself"));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     fresh(&db, &c.player_id, "block", c.time)?;
     if c.block {
         let exists: bool = db
@@ -465,5 +465,5 @@ pub(crate) async fn blocks(
     Query(signed): Query<ReadSigned>,
 ) -> Result<Json<Vec<Person>>, Failure> {
     check_read(&id, &signed)?;
-    Ok(Json(blocked_list(&db.lock().unwrap(), &id)?))
+    Ok(Json(blocked_list(&db.lock(), &id)?))
 }

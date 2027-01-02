@@ -152,7 +152,7 @@ pub(crate) async fn new_codes(
     if !verify(&ask.player_id, &recovery_message(&ask.player_id, ask.time), &ask.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     crate::social::fresh(&db, &ask.player_id, "recovery codes", ask.time)?;
     let on: Option<i64> = db
         .query_row("SELECT 1 FROM two_step WHERE player_id = ?1", params![ask.player_id], |r| r.get(0))
@@ -270,7 +270,7 @@ pub(crate) async fn new_session(
     ) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if was_moved(&db, &start.player_id) {
         return Err((StatusCode::GONE, SIGNED_OUT.into()));
     }
@@ -395,7 +395,7 @@ pub(crate) async fn user_id(
     State(db): State<Db>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<i64>, StatusCode> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if was_moved(&db, &id) {
         return Err(StatusCode::GONE);
     }
@@ -516,7 +516,7 @@ pub(crate) async fn sign_out_everywhere(
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
     on_time(out.time)?;
-    let mut db = db.lock().unwrap();
+    let mut db = db.lock();
     let login: Option<(String, String)> = db
         .query_row(
             "SELECT unseal(p.login_id), a.name FROM passwords p JOIN accounts a ON a.player_id = p.player_id
@@ -571,7 +571,7 @@ pub(crate) async fn ask_reset(
         return Err(bad("this Hub can't send mail"));
     }
     let (to, code) = {
-        let db = db.lock().unwrap();
+        let db = db.lock();
         let found: Option<(String, String, bool)> = db
             .query_row(
                 "SELECT a.player_id, unseal(e.email), e.verified FROM accounts a JOIN emails e ON e.player_id = a.player_id
@@ -643,7 +643,7 @@ pub(crate) async fn finish_reset(
     if !limits.take(Limit::SignIn, &caller.0) {
         return Err(too_many("sign-in attempts"));
     }
-    let mut db = db.lock().unwrap();
+    let mut db = db.lock();
     let found: Option<(String, String, i64, i64)> = db
         .query_row(
             "SELECT r.player_id, r.code, r.until, r.tries FROM resets r JOIN accounts a ON a.player_id = r.player_id

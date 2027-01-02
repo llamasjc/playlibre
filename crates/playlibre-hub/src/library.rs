@@ -413,7 +413,7 @@ pub(crate) async fn upload(
     let name = clean_text(&u.name, MAX_LIBRARY_NAME, "name", true)?;
     let about = clean_text(&u.about, MAX_LIBRARY_ABOUT, "description", false)?;
     {
-        let db = db.lock().unwrap();
+        let db = db.lock();
         if owner::is_banned(&db, &u.player_id) {
             return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
         }
@@ -442,7 +442,7 @@ pub(crate) async fn upload(
         .map_err(bad)?;
     let hash = asset_hash(&kept);
     let (data, packed) = crate::pack::pack_file(&kept);
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if blocked(&db, &hash) {
         return Err((StatusCode::FORBIDDEN, "that file was taken down by a moderator".into()));
     }
@@ -476,12 +476,12 @@ pub(crate) async fn get_item(
     UrlPath(number): UrlPath<String>,
 ) -> Result<Json<LibraryItem>, StatusCode> {
     let number: u64 = number.trim().parse().map_err(|_| StatusCode::NOT_FOUND)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     library_item(&db, number).map(Json).ok_or(StatusCode::NOT_FOUND)
 }
 
 pub(crate) async fn list(State(db): State<Db>, Query(q): Query<LibraryQuery>) -> Json<Vec<LibraryItem>> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let now = now();
     let pattern = format!("%{}%", q.q.trim().replace(['%', '_'], ""));
     let kind = LibraryKind::of(q.kind.trim()).map(LibraryKind::word).unwrap_or("");
@@ -519,7 +519,7 @@ pub(crate) async fn mine(
         return Err((StatusCode::FORBIDDEN, "only you can see your whole library".into()));
     }
     on_time(s.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let now = now();
     let found = db
         .prepare(&format!(
@@ -544,7 +544,7 @@ pub(crate) async fn change(
     }
     let name = clean_text(&c.name, MAX_LIBRARY_NAME, "name", true)?;
     let about = clean_text(&c.about, MAX_LIBRARY_ABOUT, "description", false)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let owner_id: Option<(String, i64)> = db
         .query_row("SELECT creator_id, removed FROM library WHERE number = ?1", params![number as i64], |r| {
             Ok((r.get(0)?, r.get(1)?))

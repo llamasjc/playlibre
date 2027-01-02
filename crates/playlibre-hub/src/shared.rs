@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::failure::{Failure, bad, on_time};
+use crate::store::Hold;
 use crate::{Db, verify};
 
 /// One trade carries at most this many messages.
@@ -122,7 +123,7 @@ pub fn trade(game_id: &str, t: SharedTrade) -> Result<SharedTraded, Failure> {
         return Err(bad("a run id is 1 to 64 characters"));
     }
     let now = START.elapsed().as_secs_f64();
-    let mut shared = SHARED.lock().unwrap();
+    let mut shared = SHARED.hold();
     if shared.swept_at.elapsed() > Duration::from_secs(60) {
         shared.swept_at = Instant::now();
         shared.trusted.retain(|_, at| at.elapsed() < TRUST_FOR);
@@ -163,12 +164,12 @@ pub(crate) async fn trade_shared(
     }
     on_time(t.time)?;
     let pair = (t.server_id.clone(), game_id.clone());
-    let known = SHARED.lock().unwrap().trusted.get(&pair).is_some_and(|at| at.elapsed() < TRUST_FOR);
+    let known = SHARED.hold().trusted.get(&pair).is_some_and(|at| at.elapsed() < TRUST_FOR);
     if !known {
-        if !crate::data::trusted(&db.lock().unwrap(), &t.server_id, &game_id) {
+        if !crate::data::trusted(&db.lock(), &t.server_id, &game_id) {
             return Err((StatusCode::FORBIDDEN, "only the game's own servers share its messages".into()));
         }
-        SHARED.lock().unwrap().trusted.insert(pair, Instant::now());
+        SHARED.hold().trusted.insert(pair, Instant::now());
     }
     trade(&game_id, t).map(Json)
 }

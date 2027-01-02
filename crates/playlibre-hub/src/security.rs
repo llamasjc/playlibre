@@ -170,7 +170,7 @@ pub(crate) async fn set_two_step(
     if (set.time - now()).abs() > 10 * 60 {
         return Err(bad("this computer's clock is too far off"));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if crate::owner::is_banned(&db, &set.player_id) {
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
@@ -353,7 +353,7 @@ pub(crate) async fn security(
         return Err((StatusCode::FORBIDDEN, "only you can see this".into()));
     }
     on_time(signed.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if crate::recovery::was_moved(&db, &id) {
         return Err((StatusCode::GONE, crate::recovery::SIGNED_OUT.into()));
     }

@@ -86,7 +86,7 @@ pub(crate) async fn put_asset(
         return Err((StatusCode::PAYLOAD_TOO_LARGE, "that file is too big".into()));
     }
     {
-        let db = db.lock().unwrap();
+        let db = db.lock();
         if crate::library::blocked(&db, &hash) {
             return Err((StatusCode::FORBIDDEN, "that file was taken down by a moderator".into()));
         }
@@ -99,7 +99,7 @@ pub(crate) async fn put_asset(
     }
     crate::scan::screen(scanner, &db, &body, "", &caller.0, "asset").await?;
     let (data, packed) = crate::pack::pack_file(&body);
-    let db = db.lock().unwrap();
+    let db = db.lock();
     db.execute(
         "INSERT OR IGNORE INTO assets (hash, data, created, packed) VALUES (?1, ?2, ?3, ?4)",
         params![hash, data, now(), packed],
@@ -128,7 +128,7 @@ pub(crate) async fn get_asset(
     if !caller.local() && !limits.take_logged(Limit::AssetGet, &caller.0) {
         return Err(too_many("files downloaded"));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let (data, packed): (Vec<u8>, i64) = db
         .query_row("SELECT data, packed FROM assets WHERE hash = ?1", params![hash], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -155,7 +155,7 @@ pub(crate) async fn missing_assets(
     State(db): State<Db>,
     Json(hashes): Json<Vec<String>>,
 ) -> Json<Vec<String>> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     // A blocked file is never "missing": it isn't taken again (see `put_asset`).
     Json(
         hashes
@@ -167,7 +167,7 @@ pub(crate) async fn missing_assets(
 }
 
 pub(crate) async fn list_official(State(db): State<Db>) -> Json<Vec<OfficialGame>> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     Json(official(&db))
 }
 
@@ -197,7 +197,7 @@ pub(crate) async fn official_place(
     State(db): State<Db>,
     UrlPath(name): UrlPath<String>,
 ) -> Result<String, StatusCode> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     db.query_row("SELECT place FROM official WHERE name = ?1", params![name], |r| r.get(0))
         .optional()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?

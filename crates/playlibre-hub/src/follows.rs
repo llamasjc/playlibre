@@ -251,7 +251,7 @@ pub(crate) async fn change_follow(
     if !verify(&c.player_id, &follow_message(&c), &c.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match".into()));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     fresh(&db, &c.player_id, "follow", c.time)?;
     if c.follow {
         let exists = match c.kind {
@@ -313,7 +313,7 @@ pub(crate) async fn get_following(
     Query(q): Query<SignedQuery>,
 ) -> Result<Json<Following>, Failure> {
     signed_read(&player_id, &follows_message(&player_id, q.time), &q.signature, q.time)?;
-    Ok(Json(following(&db.lock().unwrap(), &player_id)))
+    Ok(Json(following(&db.lock(), &player_id)))
 }
 
 /// How many follow a game or creator: `GET /followers/{kind}/{target}`.
@@ -326,7 +326,7 @@ pub(crate) async fn get_followers(
         "creator" => FollowKind::Creator,
         _ => return Err((StatusCode::NOT_FOUND, "games and creators can be followed".into())),
     };
-    Ok(Json(followers(&db.lock().unwrap(), kind, &target)))
+    Ok(Json(followers(&db.lock(), kind, &target)))
 }
 
 pub fn notifications(db: &Connection, player_id: &str) -> Notifications {
@@ -366,7 +366,7 @@ pub(crate) async fn get_notifications(
     Query(q): Query<SignedQuery>,
 ) -> Result<Json<Notifications>, Failure> {
     signed_read(&player_id, &notifications_message(&player_id, q.time), &q.signature, q.time)?;
-    Ok(Json(notifications(&db.lock().unwrap(), &player_id)))
+    Ok(Json(notifications(&db.lock(), &player_id)))
 }
 
 pub(crate) async fn notifications_seen(
@@ -376,7 +376,7 @@ pub(crate) async fn notifications_seen(
     if !verify(&s.player_id, &notifications_seen_message(&s.player_id, s.up_to, s.time), &s.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match".into()));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     fresh(&db, &s.player_id, "notifications", s.time)?;
     db.execute(
         "UPDATE notifications SET seen = 1 WHERE player_id = ?1 AND notification_id <= ?2",

@@ -210,7 +210,7 @@ pub(crate) async fn my_games(
         return Err((StatusCode::FORBIDDEN, "only you can see your games".into()));
     }
     on_time(query.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let now = now();
     let mut statement = db
         .prepare(&format!(
@@ -238,7 +238,7 @@ pub(crate) async fn versions(
         return Err((StatusCode::FORBIDDEN, "only its creator can see a game's versions".into()));
     }
     on_time(query.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     owned(&db, &game_id, &player_id)?;
     let now = now();
     let mut statement = db
@@ -275,7 +275,7 @@ pub(crate) async fn manage(
         return Err((StatusCode::FORBIDDEN, "the signature does not match".into()));
     }
     on_time(ask.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     owned(&db, &game_id, &ask.player_id)?;
     match ask.change {
         Change::Settings { title, description, private, max_players, offline } => {

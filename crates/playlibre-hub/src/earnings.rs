@@ -701,7 +701,7 @@ pub(crate) async fn get_earnings(
     Query(q): Query<Signed>,
 ) -> Result<Json<Earnings>, Failure> {
     signed_read(&id, &earnings_message(&id, q.time), &q.signature, q.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     settle(&db, now()).map_err(internal)?;
     earnings(&db, &id, now()).map(Json).map_err(internal)
 }
@@ -710,7 +710,7 @@ pub(crate) async fn cash_out(
     State(db): State<Db>,
     Json(c): Json<CashOut>,
 ) -> Result<Json<Earnings>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     wallet::check(&db, &c.player_id, &cash_out_message(&c), &c.signature, c.time)?;
     settle(&db, now()).map_err(internal)?;
     ask_payout(&db, &c.player_id, c.credits, &c.details)?;
@@ -727,14 +727,14 @@ pub(crate) async fn list_passes(
     UrlPath(id): UrlPath<String>,
     Query(q): Query<PassQuery>,
 ) -> Result<Json<Vec<Pass>>, Failure> {
-    passes(&db.lock().unwrap(), &id, q.player.as_deref()).map(Json).map_err(internal)
+    passes(&db.lock(), &id, q.player.as_deref()).map(Json).map_err(internal)
 }
 
 pub(crate) async fn owns(
     State(db): State<Db>,
     UrlPath((pass_id, player)): UrlPath<(i64, String)>,
 ) -> Json<bool> {
-    Json(owns_pass(&db.lock().unwrap(), &player, pass_id))
+    Json(owns_pass(&db.lock(), &player, pass_id))
 }
 
 pub(crate) async fn change_pass(
@@ -742,7 +742,7 @@ pub(crate) async fn change_pass(
     UrlPath(game_id): UrlPath<String>,
     Json(c): Json<PassChange>,
 ) -> Result<Json<Vec<Pass>>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     wallet::check(&db, &c.player_id, &pass_message(&game_id, &c), &c.signature, c.time)?;
     let author: Option<Option<String>> = db
         .query_row("SELECT author_id FROM games WHERE game_id = ?1", params![game_id], |r| r.get(0))
@@ -797,7 +797,7 @@ pub(crate) async fn change_pass(
 }
 
 pub(crate) async fn buy_pass(State(db): State<Db>, Json(b): Json<BuyPass>) -> Result<Json<Pass>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     wallet::check(
         &db,
         &b.player_id,

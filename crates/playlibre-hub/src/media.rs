@@ -159,7 +159,7 @@ pub(crate) async fn change_media(
         return Err((StatusCode::FORBIDDEN, "the signature does not match".into()));
     }
     {
-        let db = db.lock().unwrap();
+        let db = db.lock();
         manage::owned(&db, &game_id, &c.player_id)?;
         fresh(&db, &c.player_id, &format!("media {game_id}"), c.time)?;
     }
@@ -178,7 +178,7 @@ pub(crate) async fn change_media(
         }
         None => None,
     };
-    let db = db.lock().unwrap();
+    let db = db.lock();
     match drawn {
         Some((bytes, mime)) => db.execute(
             "INSERT INTO game_media (game_id, slot, bytes, mime, version) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -217,7 +217,7 @@ pub(crate) async fn get_media(
         return StatusCode::NOT_FOUND.into_response();
     };
     let found: Option<(Vec<u8>, String, i64)> = {
-        let db = db.lock().unwrap();
+        let db = db.lock();
         db.query_row(
             &format!(
                 "SELECT m.bytes, m.mime, m.version FROM game_media m JOIN games g ON g.game_id = m.game_id

@@ -7,6 +7,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::store::Hold;
 use axum::Router;
 use axum::extract::ConnectInfo;
 use hyper::body::Incoming;
@@ -37,7 +38,7 @@ struct Slot(Arc<Open>, IpAddr);
 
 impl Open {
     fn take(self: &Arc<Self>, ip: IpAddr, most: usize) -> Option<Slot> {
-        let mut open = self.0.lock().unwrap();
+        let mut open = self.0.hold();
         let n = open.entry(ip).or_insert(0);
         if *n >= most {
             return None;
@@ -49,7 +50,7 @@ impl Open {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut open = (self.0).0.lock().unwrap();
+        let mut open = (self.0).0.hold();
         if let Some(n) = open.get_mut(&self.1) {
             *n -= 1;
             if *n == 0 {
@@ -130,7 +131,7 @@ mod tests {
         assert!(open.take("203.0.113.10".parse().unwrap(), 3).is_some());
         drop(slots);
         assert!(open.take(ip, 3).is_some());
-        assert!(open.0.lock().unwrap().len() <= 1);
+        assert!(open.0.hold().len() <= 1);
     }
 
     #[test]

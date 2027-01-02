@@ -1291,18 +1291,18 @@ pub(crate) async fn change_key(
     State(db): State<Db>,
     Json(c): Json<HostKeyChange>,
 ) -> Result<StatusCode, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     link(&db, &c)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub(crate) async fn get_hosting(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> Json<Hosting> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     Json(hosting(&db, &id))
 }
 
 pub(crate) async fn key_owner(State(db): State<Db>, UrlPath(key): UrlPath<String>) -> Json<KeyOwner> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let host_id: Option<String> = db
         .query_row("SELECT host_id FROM host_keys WHERE server_key = ?1", params![key], |r| r.get(0))
         .optional()
@@ -1321,7 +1321,7 @@ pub(crate) async fn list_game_hosts(
     State(db): State<Db>,
     UrlPath(id): UrlPath<String>,
 ) -> Json<Vec<GameHost>> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     Json(game_hosts(&db, &id))
 }
 

@@ -28,6 +28,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::store::Hold;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -459,7 +460,7 @@ impl Fleet {
                     Some(_) => return Err(PlayError::BadRequest("that server is for another game")),
                     // The game's server may still be reserving it.
                     None => {
-                        let mut state = self.state.lock().unwrap();
+                        let mut state = self.state.hold();
                         let first = *state.unreserved.entry(c.to_owned()).or_insert_with(Instant::now);
                         state.unreserved.retain(|_, at| at.elapsed() < RESERVE_WAIT);
                         return if first.elapsed() < RESERVE_WAIT {
@@ -475,7 +476,7 @@ impl Fleet {
         let game_id = target.as_str();
         let run = Run { place_id, code, private_owner: private_owner.as_deref() };
         let now = crate::now();
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.hold();
         state.tickets.retain(|_, (_, at)| at.elapsed() < TICKET_HOLD);
         let servers = known(db, now);
         let starting = |k: &Known| k.live.is_none() && now - k.started < START_TIMEOUT.as_secs() as i64;
@@ -585,7 +586,7 @@ impl Fleet {
     }
 
     pub(crate) fn regions(&self) -> Vec<RegionInfo> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.hold();
         let mut list = vec![RegionInfo { name: self.options.region.clone(), ping_url: String::new() }];
         for (name, r) in &state.remotes {
             if r.polled.elapsed() < REGION_GONE {
@@ -629,7 +630,7 @@ impl Fleet {
         if !ok_name || !ok_url {
             return None;
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.hold();
         let remote = state.remotes.entry(name.to_owned()).or_insert_with(|| Remote {
             ping_url: String::new(),
             relay_url: String::new(),
@@ -760,7 +761,7 @@ impl Fleet {
     pub(crate) fn tidy(&self, db: &Connection) {
         let now = crate::now();
         let servers = known(db, now);
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.hold();
         let mut gone = Vec::new();
         for (server_id, running) in &mut state.children {
             let live = servers.iter().any(|k| k.server_id == *server_id && k.live.is_some());

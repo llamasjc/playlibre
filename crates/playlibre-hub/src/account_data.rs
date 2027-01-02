@@ -260,7 +260,7 @@ pub(crate) async fn my_data(
     Query(q): Query<SignedQuery>,
 ) -> Result<Json<Value>, Failure> {
     check(&id, &my_data_message(&id, q.time), &q.signature, q.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     export(&db, &id).map(Json).map_err(internal)
 }
 
@@ -277,7 +277,7 @@ pub(crate) async fn close(
     Json(c): Json<CloseAccount>,
 ) -> Result<StatusCode, Failure> {
     check(&c.player_id, &delete_message(&c.player_id, c.time), &c.signature, c.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let email = crate::email::email_of(&db, &c.player_id).filter(|(_, proved)| *proved);
     delete_account(&db, &c.player_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     if let Some((email, _)) = email {

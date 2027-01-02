@@ -169,7 +169,7 @@ pub(crate) async fn change_party(
     if !verify(&change.player_id, &message, &change.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if crate::owner::is_banned(&db, &change.player_id) {
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
@@ -295,7 +295,7 @@ pub(crate) async fn get_party(
         return Err((StatusCode::FORBIDDEN, "only you can see your party".into()));
     }
     on_time(signed.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     view(&db, &id).map(Json)
 }
 

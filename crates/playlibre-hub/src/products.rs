@@ -239,7 +239,7 @@ pub(crate) async fn list_products(
     State(db): State<Db>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<Vec<Product>>, Failure> {
-    products(&db.lock().unwrap(), &id).map(Json).map_err(internal)
+    products(&db.lock(), &id).map(Json).map_err(internal)
 }
 
 pub(crate) async fn change_product(
@@ -247,7 +247,7 @@ pub(crate) async fn change_product(
     UrlPath(game_id): UrlPath<String>,
     Json(c): Json<ProductChange>,
 ) -> Result<Json<Vec<Product>>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     wallet::check(&db, &c.player_id, &product_message(&game_id, &c), &c.signature, c.time)?;
     let author: Option<Option<String>> = db
         .query_row("SELECT author_id FROM games WHERE game_id = ?1", params![game_id], |r| r.get(0))
@@ -305,7 +305,7 @@ pub(crate) async fn buy_product(
     State(db): State<Db>,
     Json(b): Json<BuyProduct>,
 ) -> Result<Json<Receipt>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     wallet::check(
         &db,
         &b.player_id,
@@ -320,7 +320,7 @@ pub(crate) async fn list_waiting(
     State(db): State<Db>,
     UrlPath((game_id, player)): UrlPath<(String, String)>,
 ) -> Result<Json<Vec<Receipt>>, Failure> {
-    waiting(&db.lock().unwrap(), &game_id, &player).map(Json).map_err(internal)
+    waiting(&db.lock(), &game_id, &player).map(Json).map_err(internal)
 }
 
 pub(crate) async fn mark_granted(
@@ -331,7 +331,7 @@ pub(crate) async fn mark_granted(
     if !verify(&g.server_id, &granted_message(&g.server_id, receipt_id), &g.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match".into()));
     }
-    grant(&db.lock().unwrap(), receipt_id, &g.server_id).map(Json)
+    grant(&db.lock(), receipt_id, &g.server_id).map(Json)
 }
 
 #[cfg(test)]

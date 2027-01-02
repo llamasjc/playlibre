@@ -307,6 +307,6 @@ pub(crate) async fn creator(
         return Err((StatusCode::FORBIDDEN, "only you can see your games' numbers".into()));
     }
     on_time(query.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     creator_stats(&db, &id, query.days.unwrap_or(7), now()).map(Json).map_err(internal)
 }

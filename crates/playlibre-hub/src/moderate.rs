@@ -882,7 +882,7 @@ pub(crate) async fn get_dashboard(
     UrlPath(id): UrlPath<String>,
     Query(q): Query<Signed>,
 ) -> Result<Json<Dashboard>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     moderator(&db, &id, verify(&id, &moderation_message(&id, q.time), &q.signature), rule)?;
     on_time(q.time)?;
     Ok(Json(dashboard(&db)))
@@ -893,7 +893,7 @@ pub(crate) async fn moderate(
     State(rule): State<owner::OwnerRule>,
     Json(c): Json<ModChange>,
 ) -> Result<StatusCode, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     moderator(&db, &c.moderator_id, verify(&c.moderator_id, &moderate_message(&c), &c.signature), rule)?;
     on_time(c.time)?;
     let last: Option<i64> = db
@@ -916,7 +916,7 @@ pub(crate) async fn warnings_seen(
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
     on_time(s.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     db.execute("UPDATE warnings SET seen = 1 WHERE player_id = ?1", params![s.player_id])
         .map_err(internal)?;
     Ok(StatusCode::NO_CONTENT)
@@ -1046,7 +1046,7 @@ pub(crate) async fn appeal(
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
     on_time(ask.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     file_appeal(&db, &ask).map_err(|e| bad(&e))?;
     Ok(StatusCode::CREATED)
 }

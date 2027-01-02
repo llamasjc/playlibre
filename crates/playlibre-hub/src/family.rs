@@ -469,7 +469,7 @@ pub(crate) async fn set_birthday(
         return Err(bad("that parent email doesn't look right"));
     }
     let letter = {
-        let db = db.lock().unwrap();
+        let db = db.lock();
         let Some(name) = crate::social::account_name(&db, &b.player_id)? else {
             return Err((StatusCode::NOT_FOUND, "make the account first".into()));
         };
@@ -493,7 +493,7 @@ pub(crate) async fn set_birthday(
         }
     };
     post(mail.clone(), letter).await?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     Ok(Json(view(&db, &mail, &b.player_id)?))
 }
 
@@ -515,7 +515,7 @@ pub(crate) async fn ask_parent(
         return Err(bad("that parent email doesn't look right"));
     }
     let letter = {
-        let db = db.lock().unwrap();
+        let db = db.lock();
         let name = crate::social::account_name(&db, &ask.player_id)?
             .ok_or((StatusCode::NOT_FOUND, "make the account first".into()))?;
         let Some(row) = row(&db, &ask.player_id)? else { return Err(bad("give your birthday first")) };
@@ -571,7 +571,7 @@ pub(crate) async fn consent(
     if !pin_ok(&c.pin) {
         return Err(bad("a PIN is 4 digits"));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let Some(row) = row(&db, &c.player_id)? else { return Err(bad("give your birthday first")) };
     if row.consent {
         return Err((StatusCode::CONFLICT, "a parent already approved".into()));
@@ -606,7 +606,7 @@ pub(crate) async fn change(
     if c.settings.playtime_mins.is_some_and(|m| m > 24 * 60) {
         return Err(bad("a day has 1440 minutes"));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let Some(row) = row(&db, &c.player_id)? else { return Err(bad("give your birthday first")) };
     if row.under_13() && !row.consent {
         return Err((StatusCode::FORBIDDEN, "a parent needs to approve first".into()));
@@ -663,12 +663,12 @@ pub(crate) async fn family(
         return Err((StatusCode::FORBIDDEN, "only you can see this".into()));
     }
     on_time(signed.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     Ok(Json(view(&db, &mail, &id)?))
 }
 
 pub(crate) async fn chat_rule(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> Json<ChatRule> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     Json(ChatRule { chat: chat_level(&db, &id), muted_secs: crate::moderate::muted_for(&db, &id) })
 }
 

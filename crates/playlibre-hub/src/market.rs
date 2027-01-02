@@ -207,7 +207,7 @@ fn listed() -> String {
 }
 
 pub(crate) async fn list(State(db): State<Db>, Query(query): Query<MarketQuery>) -> Json<Vec<Asset>> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let pattern = format!("%{}%", query.q.unwrap_or_default().trim().replace(['%', '_'], ""));
     let kind = query.kind.as_deref().and_then(AssetKind::of).map(AssetKind::word);
     let order = match query.sort.as_deref() {
@@ -251,7 +251,7 @@ fn find(db: &Connection, id: &str, viewer: &str) -> Option<Asset> {
 }
 
 pub(crate) async fn info(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> Result<Json<Asset>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     find(&db, &id, "")
         .map(Json)
         .ok_or((StatusCode::NOT_FOUND, "there is nothing in the marketplace with that id".into()))
@@ -276,7 +276,7 @@ pub(crate) async fn data(
         }
         _ => String::new(),
     };
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let Some(asset) = find(&db, &id, &viewer) else {
         return Err((StatusCode::NOT_FOUND, "there is nothing in the marketplace with that id".into()));
     };
@@ -306,7 +306,7 @@ pub(crate) async fn buy(
     UrlPath(id): UrlPath<String>,
     Json(b): Json<BuyAsset>,
 ) -> Result<Json<AssetData>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     crate::wallet::check(
         &db,
         &b.player_id,
@@ -447,7 +447,7 @@ pub(crate) async fn publish(
         AssetKind::Model => copies::prints(&asset.data),
         AssetKind::Plugin => plugin_prints(&asset.data),
     };
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if owner::is_banned(&db, &asset.creator_id) {
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
@@ -529,7 +529,7 @@ pub(crate) async fn remove(
     UrlPath(id): UrlPath<String>,
     Json(signed): Json<Unmarket>,
 ) -> Result<StatusCode, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let creator: Option<String> = db
         .query_row("SELECT creator_id FROM market WHERE asset_id = ?1", params![id], |r| r.get(0))
         .optional()

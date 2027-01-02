@@ -373,7 +373,7 @@ pub(crate) async fn send_notice(
     if !limits.take(Limit::Report, &caller.0) {
         return Err(too_many("reports"));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     file(&db, &n).map(Json).map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
@@ -392,7 +392,7 @@ pub(crate) async fn mine(
         return Err((StatusCode::FORBIDDEN, "only you can see this".into()));
     }
     on_time(q.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let mut list = notices_against(&db, &id);
     for n in &mut list {
         n.claimant.address.clear();
@@ -411,7 +411,7 @@ pub(crate) async fn send_counter(
         return Err((StatusCode::FORBIDDEN, "the signature does not match".into()));
     }
     on_time(c.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     counter(&db, &mail, id, &c).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(StatusCode::NO_CONTENT)
 }

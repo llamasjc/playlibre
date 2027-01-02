@@ -27,6 +27,7 @@ use sha2::Digest;
 use super::{Db, now, verify};
 use crate::failure::{Failure, bad, internal, on_time};
 use crate::limits::{Caller, Limit, Limits, too_many};
+use crate::store::Hold;
 
 /// How long a code works, in seconds.
 pub const CODE_LASTS_SECS: i64 = 30 * 60;
@@ -107,7 +108,7 @@ impl Mail {
         match self {
             Mail::Off => Ok(()),
             Mail::Outbox(outbox) => {
-                outbox.lock().unwrap().push((to.to_owned(), code.to_owned()));
+                outbox.hold().push((to.to_owned(), code.to_owned()));
                 Ok(())
             }
             Mail::Smtp(settings) => settings.send(to, subject, body),
@@ -325,7 +326,7 @@ pub(crate) async fn set_email(
         return Err(too_many("emails"));
     }
     let (sent, outgoing) = {
-        let db = db.lock().unwrap();
+        let db = db.lock();
         let known: Option<String> = db
             .query_row("SELECT name FROM accounts WHERE player_id = ?1", params![set.player_id], |r| r.get(0))
             .optional()
@@ -362,7 +363,7 @@ pub(crate) async fn verify_email(
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
     on_time(sent.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let row: Option<(bool, Option<String>, Option<i64>, i64)> = db
         .query_row(
             "SELECT verified, code, code_until, tries FROM emails WHERE player_id = ?1",

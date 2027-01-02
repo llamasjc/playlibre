@@ -700,7 +700,7 @@ pub(crate) async fn change_group(
     if c.action == GroupAction::Create && !limits.take(Limit::Share, &caller.0) {
         return Err(too_many("groups made"));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if crate::owner::is_banned(&db, &c.player_id) {
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
@@ -1117,7 +1117,7 @@ pub(crate) async fn list_groups(
     State(db): State<Db>,
     Query(query): Query<ListQuery>,
 ) -> Json<Vec<GroupInfo>> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let pattern = format!("%{}%", query.q.unwrap_or_default().trim().replace(['%', '_'], ""));
     let now = now();
     let mut statement = db
@@ -1148,7 +1148,7 @@ pub(crate) async fn player_groups(
     State(db): State<Db>,
     UrlPath(id): UrlPath<String>,
 ) -> Json<Vec<Membership>> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let rows = db
         .prepare(&format!(
             "SELECT gr.group_id, gr.name, m.role, m.shown FROM group_members m
@@ -1178,7 +1178,7 @@ pub(crate) async fn group_by_number(
     UrlPath(n): UrlPath<i64>,
 ) -> Result<Json<GroupPage>, StatusCode> {
     let id = {
-        let db = db.lock().unwrap();
+        let db = db.lock();
         let ids: Vec<String> = db
             .prepare("SELECT group_id FROM groups")
             .and_then(|mut s| s.query_map([], |r| r.get(0)).map(|rows| rows.filter_map(Result::ok).collect()))
@@ -1193,7 +1193,7 @@ pub(crate) async fn group_page(
     UrlPath(id): UrlPath<String>,
     Query(viewer): Query<Viewer>,
 ) -> Result<Json<GroupPage>, StatusCode> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let now = now();
     let group = db
         .query_row(
@@ -1337,7 +1337,7 @@ pub(crate) async fn group_invites(
         return Err((StatusCode::FORBIDDEN, "only you can see your invites".into()));
     }
     on_time(signed.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let now = now();
     let rows = db
         .prepare(&format!(

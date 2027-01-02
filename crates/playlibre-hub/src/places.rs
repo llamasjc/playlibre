@@ -189,7 +189,7 @@ pub(crate) async fn change_place(
     if c.place.as_ref().is_some_and(|p| p.len() > MAX_PLACE) {
         return Err(bad("that place is too big to publish here"));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     manage::owned(&db, &game_id, &c.player_id)?;
     fresh(&db, &c.player_id, &format!("place {game_id}"), c.time)?;
     let now = now();
@@ -228,7 +228,7 @@ pub(crate) async fn list_places(
     State(db): State<Db>,
     UrlPath(game_id): UrlPath<String>,
 ) -> Result<Json<Vec<PlaceInfo>>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let listed = db
         .query_row(
             &format!("SELECT 1 FROM games WHERE game_id = ?1 AND NOT {}", hidden_sql("game", "game_id")),
@@ -247,7 +247,7 @@ pub(crate) async fn place_info(
     State(db): State<Db>,
     UrlPath(place_id): UrlPath<i64>,
 ) -> Result<Json<PlaceInfo>, Failure> {
-    place(&db.lock().unwrap(), place_id)
+    place(&db.lock(), place_id)
         .map(Json)
         .ok_or((StatusCode::NOT_FOUND, "there is no place with that number".into()))
 }
@@ -266,7 +266,7 @@ pub(crate) async fn download_place(
     UrlPath(place_id): UrlPath<i64>,
     headers: HeaderMap,
 ) -> Result<String, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let found: Option<(String, String, Option<String>)> = db
         .query_row(
             &format!(
@@ -424,7 +424,7 @@ pub(crate) async fn reserve_server(
     if !(8..=64).contains(&r.code.len()) || !r.code.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err(bad("a server's code is 8 to 64 letters and digits"));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if !crate::data::trusted(&db, &r.server_id, &r.game_id) {
         return Err((StatusCode::FORBIDDEN, "only the game's own servers reserve servers".into()));
     }
@@ -617,7 +617,7 @@ pub(crate) async fn change_private_server(
     if !verify(&c.player_id, &private_server_message(&c), &c.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match".into()));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     fresh(&db, &c.player_id, "private server", c.time)?;
     match c.action {
         PrivateAction::Create => {
@@ -761,7 +761,7 @@ pub(crate) async fn list_private_servers(
         return Err((StatusCode::FORBIDDEN, "only you can see your private servers".into()));
     }
     on_time(q.time)?;
-    Ok(Json(private_list(&db.lock().unwrap(), &player_id)))
+    Ok(Json(private_list(&db.lock(), &player_id)))
 }
 
 /// Forgets a removed game's extra places and private servers.

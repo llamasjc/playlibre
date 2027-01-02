@@ -359,7 +359,7 @@ pub(crate) async fn set_password(
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
     check_password_set(&set)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if crate::recovery::was_moved(&db, &set.player_id) {
         return Err((StatusCode::GONE, crate::recovery::SIGNED_OUT.into()));
     }
@@ -428,7 +428,7 @@ pub(crate) async fn sign_in_salt(
     if !limits.take(Limit::SignIn, &caller.0) {
         return Err(too_many("sign-in attempts"));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let Some((_, salt, memory_kib, passes, _, _)) = password_for(&db, &name)? else {
         // A name with no password gets a made-up salt that stays the same,
         // so this can't be used to find out which names have passwords.
@@ -464,7 +464,7 @@ pub(crate) async fn sign_in(
         ));
     }
     on_time(attempt.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let wrong = || {
         limits.wrong_password(&attempt.name, &caller.0);
         Err((StatusCode::FORBIDDEN, "wrong name or password".to_owned()))

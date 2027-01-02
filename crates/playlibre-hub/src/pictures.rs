@@ -70,7 +70,7 @@ pub(crate) async fn picture(
     };
     let number: Option<i64> = id.parse().ok();
     let found: Option<Drawn> = {
-        let db = db.lock().unwrap();
+        let db = db.lock();
         db.query_row(
             &format!(
                 "SELECT a.player_id, a.name, a.look, p.look, p.head, p.body FROM accounts a
@@ -102,7 +102,7 @@ pub(crate) async fn picture(
     else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let _ = db.lock().unwrap().execute(
+    let _ = db.lock().execute(
         "INSERT INTO avatar_pictures (player_id, look, head, body) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(player_id) DO UPDATE SET look = ?2, head = ?3, body = ?4",
         params![player_id, kept, head, body],

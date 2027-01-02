@@ -23,6 +23,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::store::Hold;
 use crate::{Db, fleet::Fleet, now, verify};
 
 /// The most players in web browsers at once, across all servers.
@@ -50,7 +51,7 @@ struct FromOne(String);
 
 impl FromOne {
     fn take(who: &str) -> Option<Self> {
-        let mut from = from_one().lock().unwrap();
+        let mut from = from_one().hold();
         let n = from.entry(who.to_owned()).or_insert(0);
         if *n >= MAX_FROM_ONE {
             return None;
@@ -75,19 +76,19 @@ impl Seen {
     }
 
     fn again(&self) {
-        crate::social::web_playing(&self.db.lock().unwrap(), &self.player, &self.server_id);
+        crate::social::web_playing(&self.db.lock(), &self.player, &self.server_id);
     }
 }
 
 impl Drop for Seen {
     fn drop(&mut self) {
-        crate::social::web_left(&self.db.lock().unwrap(), &self.player, &self.server_id);
+        crate::social::web_left(&self.db.lock(), &self.player, &self.server_id);
     }
 }
 
 impl Drop for FromOne {
     fn drop(&mut self) {
-        let mut from = from_one().lock().unwrap();
+        let mut from = from_one().hold();
         if let Some(n) = from.get_mut(&self.0) {
             *n -= 1;
             if *n == 0 {
@@ -155,7 +156,7 @@ fn door_for(
     signed: WebPlay,
 ) -> Result<((u16, String), Option<String>), String> {
     let fleet = fleet.ok_or("this Hub doesn't run game servers")?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let door = fleet.web_door(&db, server_id).ok_or("that server isn't running")?;
     let player = match (signed.player, signed.time, signed.signature) {
         (Some(player), Some(time), Some(signature)) => {

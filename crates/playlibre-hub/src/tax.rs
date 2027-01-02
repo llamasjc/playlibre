@@ -140,7 +140,7 @@ fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
 }
 
 pub(crate) async fn give(State(db): State<Db>, Json(f): Json<TaxForm>) -> Result<StatusCode, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     crate::wallet::check(&db, &f.player_id, &tax_message(&f), &f.signature, f.time)?;
     set(&db, &f.player_id, &f.details).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(StatusCode::NO_CONTENT)

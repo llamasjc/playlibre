@@ -429,7 +429,7 @@ fn taste(db: &Connection, player_id: &str) -> HashMap<String, f64> {
 }
 
 pub(crate) async fn get_charts(State(db): State<Db>) -> Json<Charts> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     Json(charts(&db))
 }
 
@@ -448,7 +448,7 @@ pub(crate) async fn for_you(
         return Err((StatusCode::FORBIDDEN, "only you can see what you played".into()));
     }
     on_time(signed.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let now = now();
     let mut statement = db
         .prepare("SELECT game_id, title, last FROM played WHERE player_id = ?1 ORDER BY last DESC, rowid DESC LIMIT 20")

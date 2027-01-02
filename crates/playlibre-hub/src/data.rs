@@ -223,7 +223,7 @@ pub(crate) async fn trade_data(
     {
         return Err((StatusCode::FORBIDDEN, "the signature does not match".into()));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if !trusted(&db, &t.server_id, &game_id) {
         return Err((StatusCode::FORBIDDEN, "only the game's own servers keep its saved data".into()));
     }
@@ -407,7 +407,7 @@ pub(crate) async fn view_data(
         return Err((StatusCode::FORBIDDEN, "the signature does not match".into()));
     }
     on_time(q.time)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     may_edit(&db, &game_id, &q.player_id)?;
     view(&db, &game_id, &q).map(Json)
 }
@@ -429,7 +429,7 @@ pub(crate) async fn edit_data(
         },
         None => None,
     };
-    let db = db.lock().unwrap();
+    let db = db.lock();
     may_edit(&db, &game_id, &e.player_id)?;
     fresh(&db, &e.player_id, &format!("data edit {game_id}"), e.time)?;
     if value.is_none() {

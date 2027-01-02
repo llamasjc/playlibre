@@ -46,6 +46,7 @@ use axum::{Json, Router};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
+use store::{Hold, Store};
 
 mod account_data;
 pub use account_data::{CloseAccount, delete_message, my_data_message};
@@ -207,6 +208,7 @@ mod serve;
 mod shop;
 mod social;
 mod stats;
+mod store;
 mod tax;
 pub use tax::{TaxDetails, TaxForm, tax_message};
 mod wallet;
@@ -1028,7 +1030,7 @@ struct Secret {
 // The server
 // ---------------------------------------------------------------------------
 
-type Db = Arc<Mutex<Connection>>;
+type Db = Arc<Store>;
 
 /// A list search: what was typed, and which game.
 type ListKey = (String, Option<String>);
@@ -1319,6 +1321,10 @@ pub fn router(db: Connection) -> Router {
 
 /// [`router`], run the way `options` says.
 pub fn router_with(db: Connection, options: HubOptions) -> Router {
+    build(db, options).0
+}
+
+fn build(db: Connection, options: HubOptions) -> (Router, Db) {
     let limits =
         Arc::new(Limits { trust_proxy: options.behind_proxy, off: options.no_limits, ..Limits::default() });
     let relay_url = options.relay_url.clone();
@@ -1334,7 +1340,7 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
     }))
     .expect("the database takes hooks");
     let hub = Hub {
-        db: Arc::new(Mutex::new(db)),
+        db: Arc::new(Store::new(db)),
         server_lists,
         limits,
         mail: Arc::new(options.mail),
@@ -1358,7 +1364,8 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         runtime.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(3)).await;
-                fleet.tidy(&db.lock().unwrap());
+                let (fleet, db) = (fleet.clone(), db.clone());
+                let _ = tokio::task::spawn_blocking(move || fleet.tidy(&db.lock())).await;
             }
         });
     }
@@ -1369,10 +1376,14 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         runtime.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
-                let _ = db
-                    .lock()
-                    .unwrap()
-                    .execute("DELETE FROM servers WHERE last_seen < ?1", params![now() - EXPIRES_AFTER_SECS]);
+                let db = db.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    db.lock().execute(
+                        "DELETE FROM servers WHERE last_seen < ?1",
+                        params![now() - EXPIRES_AFTER_SECS],
+                    )
+                })
+                .await;
             }
         });
     }
@@ -1380,7 +1391,8 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         let db = hub.db.clone();
         runtime.spawn(async move {
             loop {
-                let _ = earnings::settle(&db.lock().unwrap(), now());
+                let db = db.clone();
+                let _ = tokio::task::spawn_blocking(move || earnings::settle(&db.lock(), now())).await;
                 tokio::time::sleep(Duration::from_secs(600)).await;
             }
         });
@@ -1403,7 +1415,8 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         let relay = relay_url.clone();
         async move { status(db, fleet, relay).await }
     };
-    Router::new()
+    let db = hub.db.clone();
+    let router = Router::new()
         .route("/", get(status_route))
         .route("/health", get(health))
         .route("/time", get(hub_time))
@@ -1566,7 +1579,8 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
                 .allow_headers([axum::http::header::CONTENT_TYPE])
                 .expose_headers([axum::http::header::DATE]),
         )
-        .with_state(hub)
+        .with_state(hub);
+    (router, db)
 }
 
 async fn hub_time() -> impl axum::response::IntoResponse {
@@ -1586,7 +1600,7 @@ async fn status(
             }
         }
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let (servers, players): (i64, i64) = db
         .query_row(
             "SELECT COUNT(*), COALESCE(SUM(players), 0) FROM servers WHERE last_seen >= ?1",
@@ -1611,7 +1625,7 @@ async fn health(
     State(fleet): State<Option<Arc<fleet::Fleet>>>,
 ) -> (StatusCode, Json<HubHealth>) {
     let database = tokio::task::spawn_blocking(move || {
-        db.lock().unwrap().query_row("SELECT COUNT(*) FROM games", [], |r| r.get::<_, i64>(0)).is_ok()
+        db.lock().query_row("SELECT COUNT(*) FROM games", [], |r| r.get::<_, i64>(0)).is_ok()
     })
     .await
     .unwrap_or(false);
@@ -1702,7 +1716,7 @@ fn game_row(r: &rusqlite::Row, now: i64) -> rusqlite::Result<GameInfo> {
 }
 
 async fn list_games(State(db): State<Db>, Query(query): Query<ListQuery>) -> Json<Vec<GameInfo>> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let pattern = format!("%{}%", query.q.unwrap_or_default().trim().replace(['%', '_'], ""));
     let now = now();
     let mut statement = db
@@ -1733,7 +1747,7 @@ async fn list_games(State(db): State<Db>, Query(query): Query<ListQuery>) -> Jso
 }
 
 async fn game_info(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> Result<Json<GameInfo>, StatusCode> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let now = now();
     // Its id, or its number (as its page on the website has it).
     let number: Option<i64> = id.parse().ok();
@@ -1790,7 +1804,7 @@ async fn download(
     UrlPath(id): UrlPath<String>,
     headers: HeaderMap,
 ) -> Result<String, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let game: Option<(String, Option<String>)> = db
         .query_row(
             &format!(
@@ -1884,7 +1898,7 @@ async fn publish(
         _ => None,
     };
     let prints = copies::prints(&game.place);
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if author_id.as_deref().is_some_and(|id| crate::owner::is_banned(&db, id)) {
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
@@ -2021,7 +2035,7 @@ fn save_account(
     if (account.time - now).abs() > 24 * 60 * 60 {
         return Err(bad("this computer's clock is too far off"));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if crate::owner::is_banned(&db, &account.player_id) {
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
@@ -2144,7 +2158,7 @@ async fn share_item(
     ) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that creator".into()));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if crate::owner::is_banned(&db, &item.creator_id) {
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
@@ -2229,7 +2243,7 @@ pub(crate) fn items_where(
 }
 
 async fn list_items(State(db): State<Db>, Query(query): Query<CatalogQuery>) -> Json<Vec<Item>> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let pattern = format!("%{}%", query.q.unwrap_or_default().trim().replace(['%', '_'], ""));
     let kind = query.kind.filter(|k| ITEM_KINDS.contains(&k.as_str()));
     let price = match query.price.as_deref() {
@@ -2255,7 +2269,7 @@ async fn list_items(State(db): State<Db>, Query(query): Query<CatalogQuery>) -> 
 }
 
 async fn item_info(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> Result<Json<Item>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     items_where(&db, "i.item_id = ?1", params![id], "i.item_id")
         .pop()
         .map(Json)
@@ -2263,7 +2277,7 @@ async fn item_info(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> Result
 }
 
 async fn wear_item(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> StatusCode {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     match db.execute("UPDATE items SET wears = wears + 1 WHERE item_id = ?1", params![id]) {
         Ok(0) => StatusCode::NOT_FOUND,
         Ok(_) => StatusCode::NO_CONTENT,
@@ -2276,7 +2290,7 @@ async fn unlist_item(
     UrlPath(id): UrlPath<String>,
     Json(signed): Json<Secret>,
 ) -> StatusCode {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let creator: Option<String> = db
         .query_row("SELECT creator_id FROM items WHERE item_id = ?1", params![id], |r| r.get(0))
         .optional()
@@ -2333,7 +2347,7 @@ async fn report(
     if !verify(&report.reporter_id, &message, &report.signature) {
         return Err((StatusCode::FORBIDDEN, "the signature does not match that player".into()));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if crate::owner::is_banned(&db, &report.reporter_id) {
         return Err((StatusCode::FORBIDDEN, "this account is banned from PlayLibre".into()));
     }
@@ -2478,7 +2492,7 @@ pub fn take_down(db: &Connection, kind: &str, target: &str) -> Result<(), String
 }
 
 async fn find_people(State(db): State<Db>, Query(query): Query<ListQuery>) -> Json<Vec<Person>> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let pattern = format!("%{}%", query.q.unwrap_or_default().trim().replace(['%', '_'], ""));
     let mut statement = db
         .prepare(&format!(
@@ -2502,7 +2516,7 @@ async fn find_people(State(db): State<Db>, Query(query): Query<ListQuery>) -> Js
 }
 
 async fn profile(State(db): State<Db>, UrlPath(id): UrlPath<String>) -> Result<Json<Profile>, StatusCode> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let now = now();
     // An account number (names always have a letter), a user id, a player id or a name.
     let number: Option<i64> = id.parse().ok();
@@ -2567,7 +2581,7 @@ async fn unpublish(
     UrlPath(id): UrlPath<String>,
     Json(secret): Json<Secret>,
 ) -> StatusCode {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     match db
         .execute("DELETE FROM games WHERE game_id = ?1 AND secret = pepper(?2)", params![id, secret.secret])
     {
@@ -2618,7 +2632,7 @@ async fn list_servers(
 ) -> impl axum::response::IntoResponse {
     let json = [(axum::http::header::CONTENT_TYPE, "application/json")];
     let key = (query.q.clone().unwrap_or_default(), query.game_id.clone());
-    let db = db.lock().unwrap();
+    let db = db.lock();
     // (Read while the database is held, so no write can slip in between.)
     // The hook counts this connection's writes; data_version moves when
     // another connection (an admin tool banning someone) commits.
@@ -2627,7 +2641,7 @@ async fn list_servers(
         .and_then(|mut s| s.query_row([], |r| r.get(0)))
         .unwrap_or(-1);
     let version = lists.changed.load(std::sync::atomic::Ordering::Relaxed) ^ (others as u64).rotate_left(32);
-    if let Some((v, at, body)) = lists.kept.lock().unwrap().get(&key)
+    if let Some((v, at, body)) = lists.kept.hold().get(&key)
         && *v == version
         && at.elapsed() < LIST_KEPT_FOR
     {
@@ -2636,7 +2650,7 @@ async fn list_servers(
     let rows = server_list(&db, query);
     drop(db);
     let body = axum::body::Bytes::from(serde_json::to_vec(&rows).unwrap_or_default());
-    let mut kept = lists.kept.lock().unwrap();
+    let mut kept = lists.kept.hold();
     if kept.len() >= 256 {
         kept.clear();
     }
@@ -2689,7 +2703,7 @@ async fn heartbeat(
     if beat.server_id != clip(&beat.server_id) {
         return Err(bad("that server_id is too long or has stray spaces"));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let now = now();
     let owner: Option<String> = db
         .query_row("SELECT secret FROM servers WHERE server_id = ?1", params![beat.server_id], |r| r.get(0))
@@ -2807,7 +2821,7 @@ async fn play(
     State(fleet): State<Option<Arc<fleet::Fleet>>>,
     Json(request): Json<PlayRequest>,
 ) -> Result<Json<PlayAnswer>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let who = match (&request.player_id, &request.signature) {
         (Some(id), Some(signature)) if verify(id, &play_message(id, &request.ticket), signature) => {
             Some(id.as_str())
@@ -2848,7 +2862,7 @@ async fn region_poll(
     Json(poll): Json<RegionPoll>,
 ) -> Result<Json<RegionOrders>, StatusCode> {
     let fleet = fleet.ok_or(StatusCode::NOT_FOUND)?;
-    let db = db.lock().unwrap();
+    let db = db.lock();
     fleet.poll(&db, &poll).map(Json).ok_or(StatusCode::FORBIDDEN)
 }
 
@@ -2857,7 +2871,7 @@ async fn remove_server(
     UrlPath(id): UrlPath<String>,
     Json(secret): Json<Secret>,
 ) -> StatusCode {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     match db.execute(
         "DELETE FROM servers WHERE server_id = ?1 AND secret = pepper(?2)",
         params![id, secret.secret],
@@ -2988,7 +3002,9 @@ pub fn run(addr: SocketAddr, db_path: &Path, options: HubOptions) -> Result<(), 
             _ => println!("No mail settings (PLAYLIBRE_SMTP_HOST): emails are kept, but no codes are sent."),
         }
         println!("Try it from an app on this computer with PLAYLIBRE_HUB=http://127.0.0.1:{}", addr.port());
-        serve::serve(listener, router_with(db, options), async {
+        let (app, db) = build(db, options);
+        store::watch(db, &tokio::runtime::Handle::current());
+        serve::serve(listener, app, async {
             let _ = tokio::signal::ctrl_c().await;
             println!("Hub stopped.");
         })
@@ -4759,7 +4775,7 @@ impl Announcer {
                 let host_signature = host.as_ref().map(|h| (h.sign)(&host_message(&server_id, &secret)));
                 let mut sent = false;
                 loop {
-                    let now = listing.lock().unwrap().clone();
+                    let now = listing.hold().clone();
                     let wait = if let Some(code) = now.code {
                         let beat = Heartbeat {
                             server_id: server_id.clone(),
@@ -4778,7 +4794,7 @@ impl Announcer {
                         };
                         let result = hub.beat(&beat);
                         sent |= result.is_ok();
-                        *status.lock().unwrap() = Some(match &result {
+                        *status.hold() = Some(match &result {
                             Ok(HeartbeatAnswer { hidden: Some(why), .. }) => {
                                 format!("Listed on the Hub, {why}")
                             }
@@ -4786,7 +4802,7 @@ impl Announcer {
                             Err((_, e)) => e.clone(),
                         });
                         let gone = matches!(result, Err((410, _)));
-                        *answered.lock().unwrap() = Some(result);
+                        *answered.hold() = Some(result);
                         if gone {
                             break;
                         }
@@ -4811,17 +4827,17 @@ impl Announcer {
     /// refused with (410: PlayLibre shut the server down, and the
     /// announcer has stopped).
     pub fn answer(&self) -> Option<Result<HeartbeatAnswer, (u16, String)>> {
-        self.answer.lock().unwrap().clone()
+        self.answer.hold().clone()
     }
 
     /// Changes what the list shows; the next heartbeat carries it.
     pub fn update(&self, change: impl FnOnce(&mut Listing)) {
-        change(&mut self.listing.lock().unwrap());
+        change(&mut self.listing.hold());
     }
 
     /// The last thing the Hub said, such as "Listed on the Hub".
     pub fn status(&self) -> Option<String> {
-        self.status.lock().unwrap().clone()
+        self.status.hold().clone()
     }
 }
 

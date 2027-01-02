@@ -1,5 +1,3 @@
-use std::sync::Mutex;
-
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, params};
@@ -41,12 +39,11 @@ pub(crate) fn add_functions(db: &Connection) -> rusqlite::Result<()> {
     })
 }
 
-pub(crate) fn pack_old_rows(db: &Mutex<Connection>) -> rusqlite::Result<()> {
+pub(crate) fn pack_old_rows(db: &crate::store::Store) -> rusqlite::Result<()> {
     let mut changed = false;
     loop {
         let rows: Vec<(i64, Option<String>, Option<String>)> = db
             .lock()
-            .unwrap()
             .prepare(
                 "SELECT rowid, CASE WHEN typeof(place) = 'text' THEN place END,
                     CASE WHEN typeof(host_place) = 'text' THEN host_place END FROM game_versions
@@ -64,7 +61,7 @@ pub(crate) fn pack_old_rows(db: &Mutex<Connection>) -> rusqlite::Result<()> {
                 (id, place.map(|t| pack(t.as_bytes())), host.map(|t| pack(t.as_bytes())))
             })
             .collect();
-        let db = db.lock().unwrap();
+        let db = db.lock();
         for (id, place, host) in rows {
             db.execute(
                 "UPDATE game_versions SET place = COALESCE(?2, place), host_place = COALESCE(?3, host_place)
@@ -76,7 +73,6 @@ pub(crate) fn pack_old_rows(db: &Mutex<Connection>) -> rusqlite::Result<()> {
     loop {
         let rows: Vec<(i64, Vec<u8>)> = db
             .lock()
-            .unwrap()
             .prepare("SELECT rowid, data FROM assets WHERE packed = 0 LIMIT 20")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -85,7 +81,7 @@ pub(crate) fn pack_old_rows(db: &Mutex<Connection>) -> rusqlite::Result<()> {
         }
         changed = true;
         let rows: Vec<_> = rows.into_iter().map(|(id, data)| (id, pack_file(&data))).collect();
-        let db = db.lock().unwrap();
+        let db = db.lock();
         for (id, (data, packed)) in rows {
             db.execute(
                 "UPDATE assets SET data = ?2, packed = ?3 WHERE rowid = ?1",
@@ -94,7 +90,7 @@ pub(crate) fn pack_old_rows(db: &Mutex<Connection>) -> rusqlite::Result<()> {
         }
     }
     if changed {
-        db.lock().unwrap().execute_batch("VACUUM")?;
+        db.lock().execute_batch("VACUUM")?;
     }
     Ok(())
 }
@@ -114,9 +110,9 @@ mod tests {
         .unwrap();
         db.execute("INSERT INTO assets (hash, data, created) VALUES ('h', ?1, 0)", params![place.as_bytes()])
             .unwrap();
-        let db = Mutex::new(db);
+        let db = crate::store::Store::new(db);
         pack_old_rows(&db).unwrap();
-        let db = db.lock().unwrap();
+        let db = db.lock();
         let (kind, back): (String, String) = db
             .query_row("SELECT typeof(place), unpack_text(place) FROM game_versions", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))

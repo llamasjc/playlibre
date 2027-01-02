@@ -246,7 +246,7 @@ pub(crate) async fn get_ratings(
     UrlPath(game_id): UrlPath<String>,
     Query(who): Query<Who>,
 ) -> Result<Json<Ratings>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if !game_exists(&db, &game_id) {
         return Err((StatusCode::NOT_FOUND, "there is no game with that id".into()));
     }
@@ -258,7 +258,7 @@ pub(crate) async fn rate(
     UrlPath(game_id): UrlPath<String>,
     Json(rate): Json<Rate>,
 ) -> Result<Json<Ratings>, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if !game_exists(&db, &game_id) {
         return Err((StatusCode::NOT_FOUND, "there is no game with that id".into()));
     }
@@ -309,7 +309,7 @@ pub(crate) async fn list_comments(
     State(db): State<Db>,
     UrlPath(game_id): UrlPath<String>,
 ) -> Json<Vec<Comment>> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let now = now();
     let Ok(mut statement) = db.prepare(&format!(
         "SELECT {COMMENT_COLUMNS} FROM game_comments c LEFT JOIN accounts a ON a.player_id = c.player_id
@@ -342,7 +342,7 @@ pub(crate) async fn add_comment(
     if text.is_empty() || text.chars().count() > MAX_COMMENT {
         return Err(bad(format!("a comment is 1 to {MAX_COMMENT} characters")));
     }
-    let db = db.lock().unwrap();
+    let db = db.lock();
     if !game_exists(&db, &game_id) {
         return Err((StatusCode::NOT_FOUND, "there is no game with that id".into()));
     }
@@ -384,7 +384,7 @@ pub(crate) async fn remove_comment(
     UrlPath(comment_id): UrlPath<i64>,
     Json(remove): Json<RemoveComment>,
 ) -> Result<StatusCode, Failure> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let found: Option<(String, String)> = db
         .query_row(
             "SELECT player_id, game_id FROM game_comments WHERE comment_id = ?1",
@@ -409,7 +409,7 @@ pub(crate) async fn favorites(
     State(db): State<Db>,
     UrlPath(player_id): UrlPath<String>,
 ) -> Json<Vec<String>> {
-    let db = db.lock().unwrap();
+    let db = db.lock();
     let Ok(mut statement) =
         db.prepare("SELECT game_id FROM game_favorites WHERE player_id = ?1 ORDER BY time DESC LIMIT 200")
     else {
