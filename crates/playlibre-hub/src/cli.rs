@@ -36,6 +36,9 @@ pub const HUB_HELP: &str = "\
       --name <name>            this region's name
       --ping-url <url>         where players reach this computer's /ping
       --port <n>               /ping port (default 7431)
+      --relay <port>           run a relay here too
+      --relay-url <url>        its public address
+  mail <to> <subject>          mail stdin with the PLAYLIBRE_SMTP_* settings
   reports                      list reported games, hats, comments and messages
   clear <kind> <id>            say a reported one is fine: list it again
   remove <kind> <id>           take one down for good (kind: game, item,
@@ -201,12 +204,19 @@ pub fn cli(args: &[String], default_data: &Path) -> Result<(), String> {
                 ping_url: flags.get("--ping-url").ok_or("a region needs --ping-url")?.to_owned(),
                 port,
                 fleet,
+                relay_port: options.relay_port,
+                relay_url: options.relay_url,
             })
         }
         [] => {
             // Behind a web server, only it may reach the Hub; otherwise anyone on the network may.
             let ip = if options.behind_proxy { [127, 0, 0, 1] } else { [0, 0, 0, 0] };
             crate::run(SocketAddr::from((ip, port)), &data, options)
+        }
+        ["mail", to, subject @ ..] if !subject.is_empty() => {
+            let mut body = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut body).map_err(|e| e.to_string())?;
+            options.mail.send_alert(to, &subject.join(" "), &body)
         }
         ["reports"] => {
             let db = crate::open_db(Some(&data))?;

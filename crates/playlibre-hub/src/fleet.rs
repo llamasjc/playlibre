@@ -117,6 +117,8 @@ pub struct RegionPoll {
     pub max_servers: u32,
     #[serde(default)]
     pub running: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub relay_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -198,6 +200,7 @@ struct State {
 
 struct Remote {
     ping_url: String,
+    relay_url: String,
     max_servers: u32,
     polled: Instant,
     running: HashSet<String>,
@@ -592,6 +595,26 @@ impl Fleet {
         list
     }
 
+    pub(crate) fn relays(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap();
+        let mut relays: Vec<String> = state
+            .remotes
+            .values()
+            .filter(|r| r.polled.elapsed() < REGION_GONE && !r.relay_url.is_empty())
+            .map(|r| r.relay_url.clone())
+            .collect();
+        relays.sort();
+        relays
+    }
+
+    pub(crate) fn region_ages(&self) -> Vec<(String, u64)> {
+        let state = self.state.lock().unwrap();
+        let mut ages: Vec<(String, u64)> =
+            state.remotes.iter().map(|(name, r)| (name.clone(), r.polled.elapsed().as_secs())).collect();
+        ages.sort();
+        ages
+    }
+
     pub(crate) fn poll(&self, db: &Connection, poll: &RegionPoll) -> Option<RegionOrders> {
         let token = self.options.region_token.as_deref()?;
         if token.is_empty() || !same(token.as_bytes(), poll.token.as_bytes()) {
@@ -609,6 +632,7 @@ impl Fleet {
         let mut state = self.state.lock().unwrap();
         let remote = state.remotes.entry(name.to_owned()).or_insert_with(|| Remote {
             ping_url: String::new(),
+            relay_url: String::new(),
             max_servers: 0,
             polled: Instant::now(),
             running: HashSet::new(),
@@ -616,6 +640,11 @@ impl Fleet {
             seen: HashSet::new(),
         });
         remote.ping_url = poll.ping_url.clone();
+        remote.relay_url = if ok_relay(&poll.relay_url) {
+            poll.relay_url.trim_end_matches('/').to_owned()
+        } else {
+            String::new()
+        };
         remote.max_servers = poll.max_servers.min(1000);
         remote.polled = Instant::now();
         remote.running = poll.running.iter().take(1000).cloned().collect();
@@ -816,4 +845,11 @@ pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Re
         options.mode(0o600);
     }
     options.open(path)?.write_all(bytes)
+}
+
+fn ok_relay(url: &str) -> bool {
+    url.len() <= 200
+        && url.len() > 8
+        && url.starts_with("https://")
+        && !url.contains(|c: char| c.is_whitespace() || c.is_control())
 }

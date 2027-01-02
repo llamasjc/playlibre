@@ -57,10 +57,12 @@ pub fn network(private: bool) -> playlibre_net::Network {
 /// connection made from now on. Asks in the background.
 pub fn use_hub_relay(hub: String) {
     let _ = std::thread::Builder::new().name("hub-relay".into()).spawn(move || {
-        if let Ok(status) = playlibre_hub::HubClient::new(&hub).status()
-            && let Some(relay) = status.relay
-        {
-            playlibre_net::use_relays(&[relay]);
+        if let Ok(status) = playlibre_hub::HubClient::new(&hub).status() {
+            let relays =
+                if status.relays.is_empty() { status.relay.into_iter().collect() } else { status.relays };
+            if !relays.is_empty() {
+                playlibre_net::use_relays(&relays);
+            }
         }
     });
 }

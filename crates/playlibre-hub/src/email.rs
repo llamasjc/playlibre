@@ -96,6 +96,13 @@ impl Mail {
         self.send_letter(to, code, &subject, &body)
     }
 
+    pub fn send_alert(&self, to: &str, subject: &str, body: &str) -> Result<(), String> {
+        match self {
+            Mail::Off => Err("no mail settings (PLAYLIBRE_SMTP_HOST)".into()),
+            _ => self.send_letter(to, "", subject, body),
+        }
+    }
+
     pub(crate) fn send_letter(&self, to: &str, code: &str, subject: &str, body: &str) -> Result<(), String> {
         match self {
             Mail::Off => Ok(()),

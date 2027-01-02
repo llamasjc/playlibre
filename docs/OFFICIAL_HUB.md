@@ -172,6 +172,9 @@ sudo bash setup-region.sh --hub https://hub.playlibre.net --name <name> --token 
 The app pings every region and Play sends the player to the closest one
 with room.
 
+A region with its own name can run a relay too: point the name at it and
+add `--domain relay-eu.playlibre.net`. Apps then use the closest relay.
+
 The game server is the app built without graphics, sound or windows:
 
 ```sh
@@ -205,30 +208,35 @@ with `RELAY=no` and `sudo playlibre-hub-update --now`; apps then fall back
 to iroh's public relays, which also keep addresses private, but are
 rate-limited and meant for testing.
 
-### Offsite backups and uptime
+### Backups and alerts
 
 ```sh
-sudo bash setup-hub.sh --backup-to <rclone remote>:<folder> --ping-url <url>
+sudo bash setup-hub.sh --backup-to <rclone remote>:<folder> --ping-url <url> \
+    --alert-email <address> --alert-webhook <url>
 ```
 
-`--backup-to` copies each night's backup and `hub.key` with rclone (set the
-remote up with `sudo rclone config --config /etc/playlibre/rclone.conf`; a
-`crypt` remote keeps them encrypted). `--ping-url` calls a Healthchecks.io,
-Uptime Kuma or Better Stack push URL every 5 minutes while the Hub answers,
-and `<url>/fail` when it doesn't.
+The database is backed up every 6 hours and 14 days are kept. Each backup
+is checked with `PRAGMA integrity_check`. `--backup-to` also copies each one
+and `hub.key` with rclone (set the remote up with
+`sudo rclone config --config /etc/playlibre/rclone.conf`; a `crypt` remote
+keeps them encrypted).
 
-Each backup is checked with `PRAGMA integrity_check` before it is kept or
-copied. To restore one:
+| Command | What it does |
+| --- | --- |
+| `sudo playlibre-hub-backup` | Backs up now |
+| `sudo playlibre-hub-backup list` | Lists backups, here and offsite |
+| `sudo playlibre-hub-backup restore <name\|latest>` | Restores one, and puts the old data back if the Hub doesn't answer |
 
-```sh
-sudo systemctl stop playlibre-hub
-sudo -u playlibre zstd -d -f /var/lib/playlibre/backups/hub-<date>.sqlite.zst -o /var/lib/playlibre/hub.sqlite
-sudo rm -f /var/lib/playlibre/hub.sqlite-wal /var/lib/playlibre/hub.sqlite-shm
-sudo systemctl start playlibre-hub
-```
+On a new server, run `setup-hub.sh` with the same `--backup-to`, then
+`restore <name>`: it fetches the backup and `hub.key`.
 
-On a new server, put `hub.key` back in `/var/lib/playlibre` (owned by
-`playlibre`, mode 600) before starting it.
+Every 5 minutes the server checks the Hub, HTTPS, the relay, the disk,
+the last backup and each region. `--ping-url` calls a Healthchecks.io,
+Uptime Kuma or Better Stack push URL when all is well and `<url>/fail`
+when not. `--alert-email` (through the mail settings) and `--alert-webhook`
+(Discord or Slack) get a message when something breaks and when it is
+fixed, and when a backup or update fails. `sudo playlibre-hub-check` runs
+the checks now.
 
 ### Owners
 

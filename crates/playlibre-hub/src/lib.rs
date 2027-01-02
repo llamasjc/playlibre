@@ -33,7 +33,7 @@
 //!
 //! [`HubClient`] is the blocking client the editor and servers use.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -492,6 +492,16 @@ pub struct HubStatus {
     /// their address (older Hubs run none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct HubHealth {
+    pub ok: bool,
+    pub database: bool,
+    #[serde(default)]
+    pub regions: BTreeMap<String, u64>,
 }
 
 /// Publishing a game, or a new version of one.
@@ -1389,8 +1399,13 @@ pub fn router_with(db: Connection, options: HubOptions) -> Router {
         tower_http::decompression::RequestDecompressionLayer::new(),
         axum::extract::DefaultBodyLimit::max(data::MAX_TRADE * 2 + 64 * 1024),
     );
+    let status_route = move |db: State<Db>, fleet: State<Option<Arc<fleet::Fleet>>>| {
+        let relay = relay_url.clone();
+        async move { status(db, fleet, relay).await }
+    };
     Router::new()
-        .route("/", get(move |db: State<Db>| status(db, relay_url.clone())))
+        .route("/", get(status_route))
+        .route("/health", get(health))
         .route("/time", get(hub_time))
         .route("/servers", get(list_servers))
         .route("/servers/heartbeat", post(heartbeat))
@@ -1558,7 +1573,19 @@ async fn hub_time() -> impl axum::response::IntoResponse {
     ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(social::now_ms()))
 }
 
-async fn status(State(db): State<Db>, relay: Option<String>) -> Json<HubStatus> {
+async fn status(
+    State(db): State<Db>,
+    State(fleet): State<Option<Arc<fleet::Fleet>>>,
+    relay: Option<String>,
+) -> Json<HubStatus> {
+    let mut relays: Vec<String> = relay.iter().cloned().collect();
+    if let Some(fleet) = &fleet {
+        for r in fleet.relays() {
+            if !relays.contains(&r) {
+                relays.push(r);
+            }
+        }
+    }
     let db = db.lock().unwrap();
     let (servers, players): (i64, i64) = db
         .query_row(
@@ -1575,7 +1602,22 @@ async fn status(State(db): State<Db>, relay: Option<String>) -> Json<HubStatus> 
         players: players as u32,
         games: games as u32,
         relay,
+        relays,
     })
+}
+
+async fn health(
+    State(db): State<Db>,
+    State(fleet): State<Option<Arc<fleet::Fleet>>>,
+) -> (StatusCode, Json<HubHealth>) {
+    let database = tokio::task::spawn_blocking(move || {
+        db.lock().unwrap().query_row("SELECT COUNT(*) FROM games", [], |r| r.get::<_, i64>(0)).is_ok()
+    })
+    .await
+    .unwrap_or(false);
+    let regions = fleet.map(|f| f.region_ages().into_iter().collect()).unwrap_or_default();
+    let code = if database { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    (code, Json(HubHealth { ok: database, database, regions }))
 }
 
 pub const NO_ROUTE: &str = "this Hub is older than the site";
@@ -3002,6 +3044,18 @@ impl HubClient {
     }
 
     /// Whether a Hub answers, and how busy it is.
+    pub fn health(&self) -> Result<HubHealth, String> {
+        let mut r = self
+            .agent
+            .get(format!("{}/health", self.base))
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .call()
+            .map_err(|e| format!("could not reach the Hub: {e}"))?;
+        r.body_mut().read_json().map_err(|e| format!("could not reach the Hub: {e}"))
+    }
+
     pub fn status(&self) -> Result<HubStatus, String> {
         self.agent
             .get(&self.base)

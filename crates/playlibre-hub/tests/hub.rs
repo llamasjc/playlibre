@@ -410,6 +410,8 @@ fn the_hub_tells_apps_about_its_relay() {
         HubClient::new(&hub.url()).status().unwrap().relay.as_deref(),
         Some("https://hub.example.net")
     );
+    assert_eq!(HubClient::new(&hub.url()).status().unwrap().relays, ["https://hub.example.net"]);
+    assert!(HubClient::new(&hub.url()).health().unwrap().ok);
 }
 
 #[test]

@@ -65,6 +65,8 @@ pub struct RegionOptions {
     pub ping_url: String,
     pub port: u16,
     pub fleet: FleetOptions,
+    pub relay_port: Option<u16>,
+    pub relay_url: Option<String>,
 }
 
 pub fn run_region(o: RegionOptions) -> Result<(), String> {
@@ -72,9 +74,27 @@ pub fn run_region(o: RegionOptions) -> Result<(), String> {
     let listener =
         std::net::TcpListener::bind(addr).map_err(|e| format!("could not listen on {addr}: {e}"))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let relay_port = o.relay_port;
+    let (relay_tx, relay_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
         runtime.block_on(async move {
+            let _relay = match relay_port {
+                Some(port) => match crate::relay::run(SocketAddr::from(([127, 0, 0, 1], port))).await {
+                    Ok(relay) => {
+                        let _ = relay_tx.send(Ok(()));
+                        Some(relay)
+                    }
+                    Err(e) => {
+                        let _ = relay_tx.send(Err(e));
+                        return;
+                    }
+                },
+                None => {
+                    let _ = relay_tx.send(Ok(()));
+                    None
+                }
+            };
             let Ok(listener) = tokio::net::TcpListener::from_std(listener) else { return };
             let app = axum::Router::new()
                 .route("/ping", axum::routing::get(|| async { axum::http::StatusCode::NO_CONTENT }))
@@ -86,6 +106,14 @@ pub fn run_region(o: RegionOptions) -> Result<(), String> {
             crate::serve::serve(listener, app, std::future::pending()).await;
         });
     });
+    relay_rx.recv().map_err(|_| "the relay stopped".to_owned())??;
+    let relay_url = match (o.relay_port, &o.relay_url) {
+        (Some(port), Some(url)) => {
+            println!("Relay on http://127.0.0.1:{port}/relay, told to the Hub as {url}");
+            url.clone()
+        }
+        _ => String::new(),
+    };
     let hub = o.hub.trim_end_matches('/').to_owned();
     println!(
         "Region {} of {hub}: up to {} game servers of {} players (UDP ports from {}), /ping on {addr}",
@@ -110,6 +138,7 @@ pub fn run_region(o: RegionOptions) -> Result<(), String> {
             ping_url: o.ping_url.clone(),
             max_servers: o.fleet.max_servers,
             running: children.keys().cloned().collect(),
+            relay_url: relay_url.clone(),
         };
         let orders: RegionOrders = match agent
             .post(format!("{hub}/regions/poll"))

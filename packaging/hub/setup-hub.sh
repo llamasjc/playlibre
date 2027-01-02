@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Sets up (or updates) the official PlayLibre Hub on an Ubuntu server:
 # the Hub as a service that always runs, HTTPS with Caddy, a firewall,
-# nightly backups, and updates from GitHub releases.
+# backups, health checks, and updates from GitHub releases.
 #
 #   sudo bash setup-hub.sh --repo <owner>/<repo> [--domain hub.playlibre.net] [--also "other.names"] [--from-source]
-#       [--backup-to <rclone remote:folder>] [--ping-url <url>]
+#       [--backup-to <rclone remote:folder>] [--ping-url <url>] [--alert-email <address>] [--alert-webhook <url>]
 #
 # With a playlibre-hub (or playlibre-hub-linux-x86_64) next to this script it
 # installs that one. Otherwise, with --from-source it builds main on this
@@ -47,6 +47,8 @@ RELAY=yes
 RELAY_PORT=7432
 BACKUP_TO=""
 PING_URL=""
+ALERT_EMAIL=""
+ALERT_WEBHOOK=""
 [ -f "$conf" ] && . "$conf"
 check=yes
 while [ $# -gt 0 ]; do
@@ -66,6 +68,8 @@ while [ $# -gt 0 ]; do
         --relay) RELAY=yes; shift ;;
         --backup-to) BACKUP_TO="$2"; shift 2 ;;
         --ping-url) PING_URL="$2"; shift 2 ;;
+        --alert-email) ALERT_EMAIL="$2"; shift 2 ;;
+        --alert-webhook) ALERT_WEBHOOK="$2"; shift 2 ;;
         -*) echo "unknown option $1"; exit 1 ;;
         *) DOMAIN="$1"; shift ;;
     esac
@@ -114,12 +118,16 @@ REGION="$REGION"
 # their IP addresses ("yes" or "no"). Caddy passes /relay on to RELAY_PORT.
 RELAY="$RELAY"
 RELAY_PORT="$RELAY_PORT"
-# An rclone remote and folder the nightly backup is also copied to, such as
+# An rclone remote and folder each backup is also copied to, such as
 # b2:playlibre-backups (set up with: sudo rclone config --config /etc/playlibre/rclone.conf).
 BACKUP_TO="$BACKUP_TO"
-# A URL to call every 5 minutes while the Hub answers (Healthchecks.io,
-# Uptime Kuma, Better Stack…), which alerts when the calls stop.
+# A URL to call every 5 minutes while all is well, and <url>/fail when not
+# (Healthchecks.io, Uptime Kuma, Better Stack…).
 PING_URL="$PING_URL"
+# Where problems are sent: an email (through mail.conf's SMTP settings) and
+# a Discord or Slack webhook.
+ALERT_EMAIL="$ALERT_EMAIL"
+ALERT_WEBHOOK="$ALERT_WEBHOOK"
 CONF
 umask 022
 
@@ -248,67 +256,229 @@ OOMPolicy=continue
 WantedBy=multi-user.target
 UNIT
 
-echo "== Nightly backups (the last 14 are kept in /var/lib/playlibre/backups)"
-cat > /etc/systemd/system/playlibre-hub-backup.service <<UNIT
-[Unit]
-Description=Back up the PlayLibre Hub
+echo "== Backups every 6 hours (14 days are kept in /var/lib/playlibre/backups)"
+cat > /usr/local/bin/playlibre-hub-backup <<'BACKUP'
+#!/usr/bin/env bash
+set -euo pipefail
+. /etc/playlibre/hub.conf
+dir=/var/lib/playlibre/backups
+db=/var/lib/playlibre/hub.sqlite
+rc() { rclone --config /etc/playlibre/rclone.conf "$@"; }
 
-[Service]
-Type=oneshot
-User=playlibre
-ExecStart=/bin/sh -c 'f=/var/lib/playlibre/backups/hub-\$(date +%%F).sqlite; sqlite3 /var/lib/playlibre/hub.sqlite ".backup \$f" && sqlite3 "\$f" "PRAGMA integrity_check" | grep -qx ok && zstd -q -f --rm "\$f" && find /var/lib/playlibre/backups -name "hub-*.sqlite*" -mtime +14 -delete'
-UNIT
+backup() {
+    local f="$dir/hub-$(date +%F-%H%M).sqlite"
+    sudo -u playlibre sqlite3 "$db" ".backup $f"
+    if [ "$(sqlite3 "$f" 'PRAGMA integrity_check')" != ok ]; then
+        rm -f "$f"
+        echo "The backup failed its integrity check."
+        exit 1
+    fi
+    sudo -u playlibre zstd -q -f --rm "$f"
+    find "$dir" -name 'hub-*.sqlite*' -mtime +14 -delete
+    if [ -n "${BACKUP_TO:-}" ]; then
+        rc copy "$f.zst" "$BACKUP_TO"
+        rc copy /var/lib/playlibre/hub.key "$BACKUP_TO"
+        rc delete --min-age 15d --include 'hub-*.sqlite*' "$BACKUP_TO"
+    fi
+    echo "$f.zst"
+}
+
+list() {
+    ls -1t "$dir" | grep -E '\.sqlite(\.zst)?$' || true
+    if [ -n "${BACKUP_TO:-}" ]; then
+        echo "-- $BACKUP_TO"
+        rc lsf --include 'hub-*.sqlite*' "$BACKUP_TO" | sort -r
+    fi
+}
+
+answers() {
+    for _ in $(seq 1 30); do
+        curl -fsS -m 5 http://127.0.0.1:7430/health >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    return 1
+}
+
+restore() {
+    local name="${1:-}" src
+    [ -n "$name" ] || { echo "Say which: playlibre-hub-backup restore <file|latest>"; list; exit 1; }
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+    if [ "$name" = latest ]; then
+        name="$(ls -1t "$dir" | grep -E '^hub-.*\.sqlite(\.zst)?$' | head -n1)"
+        [ -n "$name" ] || { echo "No backups in $dir."; exit 1; }
+    fi
+    if [ -f "$name" ]; then
+        src="$name"
+    elif [ -f "$dir/$name" ]; then
+        src="$dir/$name"
+    elif [ -n "${BACKUP_TO:-}" ]; then
+        rc copy "$BACKUP_TO/$name" "$work/"
+        src="$work/$name"
+        [ -f "$src" ] || { echo "No $name here or in $BACKUP_TO."; exit 1; }
+        [ -f /var/lib/playlibre/hub.key ] || rc copy "$BACKUP_TO/hub.key" /var/lib/playlibre/
+    else
+        echo "No $name."
+        exit 1
+    fi
+    case "$src" in
+        *.zst) zstd -q -d -f "$src" -o "$work/hub.sqlite" ;;
+        *) cp "$src" "$work/hub.sqlite" ;;
+    esac
+    [ "$(sqlite3 "$work/hub.sqlite" 'PRAGMA integrity_check')" = ok ] || { echo "$name is damaged."; exit 1; }
+    local before=""
+    if [ -f "$db" ]; then
+        before="$dir/before-restore-$(date +%F-%H%M%S).sqlite"
+        sudo -u playlibre sqlite3 "$db" ".backup $before"
+    fi
+    systemctl stop playlibre-hub
+    install -o playlibre -g playlibre -m 640 "$work/hub.sqlite" "$db"
+    rm -f "$db-wal" "$db-shm"
+    [ ! -f /var/lib/playlibre/hub.key ] || { chown playlibre:playlibre /var/lib/playlibre/hub.key; chmod 600 /var/lib/playlibre/hub.key; }
+    systemctl start playlibre-hub
+    if answers; then
+        [ -z "$before" ] || sudo -u playlibre zstd -q -f --rm "$before"
+        echo "Restored $name."
+    else
+        echo "The Hub doesn't answer with $name: putting the old data back."
+        systemctl stop playlibre-hub
+        [ -z "$before" ] || install -o playlibre -g playlibre -m 640 "$before" "$db"
+        rm -f "$db-wal" "$db-shm"
+        systemctl start playlibre-hub
+        exit 1
+    fi
+}
+
+[ "$(id -u)" = 0 ] || { echo "Run it with sudo."; exit 1; }
+case "${1:-}" in
+    "") backup ;;
+    list) list ;;
+    restore) restore "${2:-}" ;;
+    *) echo "usage: playlibre-hub-backup [list | restore <file|latest>]"; exit 1 ;;
+esac
+BACKUP
+chmod 755 /usr/local/bin/playlibre-hub-backup
+cat > /usr/local/bin/playlibre-hub-check <<'CHECK'
+#!/usr/bin/env bash
+set -uo pipefail
+. /etc/playlibre/hub.conf
+state=/var/lib/playlibre/check-state
+dir=/var/lib/playlibre/backups
+
+send() {
+    local subject="$1" body="$2"
+    if [ -n "${ALERT_EMAIL:-}" ]; then
+        printf '%s\n' "$body" | /usr/local/bin/playlibre-hub mail "$ALERT_EMAIL" "$subject" \
+            || echo "Could not mail $ALERT_EMAIL."
+    fi
+    if [ -n "${ALERT_WEBHOOK:-}" ]; then
+        jq -n --arg t "$subject"$'\n'"$body" '{content: $t, text: $t}' \
+            | curl -fsS -m 10 --retry 3 -H 'Content-Type: application/json' -d @- "$ALERT_WEBHOOK" >/dev/null \
+            || echo "Could not reach the alert webhook."
+    fi
+}
+
+if [ "${1:-}" = --alert ]; then
+    shift
+    send "$DOMAIN: $*" "$(date -u '+%F %H:%M UTC')"
+    exit 0
+fi
+
+problems=()
+health="$(curl -fsS -m 10 http://127.0.0.1:7430/health 2>/dev/null)" || problems+=("The Hub doesn't answer.")
+curl -fsS -m 10 -o /dev/null "https://$DOMAIN/" 2>/dev/null || problems+=("https://$DOMAIN doesn't answer.")
+if [ "${RELAY:-no}" = yes ]; then
+    curl -fsS -m 10 -o /dev/null "http://127.0.0.1:${RELAY_PORT:-7432}/ping" 2>/dev/null || problems+=("The relay doesn't answer.")
+fi
+used="$(df --output=pcent /var/lib/playlibre | tail -n1 | tr -dc 0-9)"
+[ "${used:-0}" -lt 90 ] || problems+=("The disk is ${used}% full.")
+newest="$(find "$dir" -name 'hub-*.sqlite*' -mmin -780 2>/dev/null | head -n1)"
+[ -n "$newest" ] || problems+=("No backup in the last 13 hours.")
+if [ -n "$health" ]; then
+    while read -r name age; do
+        [ -n "$name" ] && problems+=("Region $name last checked in ${age}s ago.")
+    done < <(jq -r '.regions // {} | to_entries[] | select(.value > 120) | "\(.key) \(.value)"' <<<"$health")
+fi
+
+now="$(printf '%s\n' "${problems[@]+"${problems[@]}"}")"
+before="$(cat "$state" 2>/dev/null)"
+printf '%s' "$now" > "$state"
+if [ -n "$now" ]; then
+    echo "$now"
+    [ -z "${PING_URL:-}" ] || curl -fsS -m 10 --retry 3 --data-raw "$now" "$PING_URL/fail" >/dev/null
+    [ "$now" = "$before" ] || send "$DOMAIN: ${#problems[@]} problem(s)" "$now"
+    exit 1
+fi
+[ -z "${PING_URL:-}" ] || curl -fsS -m 10 --retry 3 "$PING_URL" >/dev/null
+[ -z "$before" ] || send "$DOMAIN: all clear" "Fixed:"$'\n'"$before"
+exit 0
+CHECK
+chmod 755 /usr/local/bin/playlibre-hub-check
 if [ -n "$BACKUP_TO" ]; then
     touch /etc/playlibre/rclone.conf
     chmod 600 /etc/playlibre/rclone.conf
-    cat >> /etc/systemd/system/playlibre-hub-backup.service <<UNIT
-ExecStartPost=+/bin/sh -c 'rclone --config /etc/playlibre/rclone.conf copy /var/lib/playlibre/backups/hub-\$(date +%%F).sqlite.zst "$BACKUP_TO" && rclone --config /etc/playlibre/rclone.conf copy /var/lib/playlibre/hub.key "$BACKUP_TO" && rclone --config /etc/playlibre/rclone.conf delete --min-age 15d --include "hub-*.sqlite*" "$BACKUP_TO"'
-UNIT
     rclone --config /etc/playlibre/rclone.conf listremotes | grep -q "^${BACKUP_TO%%:*}:" \
         || echo "No rclone remote ${BACKUP_TO%%:*} yet: sudo rclone config --config /etc/playlibre/rclone.conf"
 fi
+cat > /etc/systemd/system/playlibre-hub-alert@.service <<UNIT
+[Unit]
+Description=Alert that %i failed
 
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/playlibre/mail.conf
+ExecStart=/usr/local/bin/playlibre-hub-check --alert %i failed
+UNIT
+cat > /etc/systemd/system/playlibre-hub-backup.service <<UNIT
+[Unit]
+Description=Back up the PlayLibre Hub
+OnFailure=playlibre-hub-alert@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/playlibre-hub-backup
+UNIT
 cat > /etc/systemd/system/playlibre-hub-backup.timer <<UNIT
 [Unit]
-Description=Back up the PlayLibre Hub every night
+Description=Back up the PlayLibre Hub every 6 hours
 
 [Timer]
-OnCalendar=*-*-* 04:00:00
+OnCalendar=00/6:00
 Persistent=true
 
 [Install]
 WantedBy=timers.target
 UNIT
 
-if [ -n "$PING_URL" ]; then
-    echo "== Uptime: call $PING_URL every 5 minutes while the Hub answers"
-    cat > /etc/systemd/system/playlibre-hub-ping.service <<UNIT
+echo "== Health checks every 5 minutes"
+rm -f /etc/systemd/system/playlibre-hub-ping.service /etc/systemd/system/playlibre-hub-ping.timer
+systemctl disable --now playlibre-hub-ping.timer >/dev/null 2>&1 || true
+cat > /etc/systemd/system/playlibre-hub-check.service <<UNIT
 [Unit]
-Description=Tell the uptime monitor the PlayLibre Hub answers
+Description=Check the PlayLibre Hub
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'if curl -fsS -m 10 http://127.0.0.1:7430/ >/dev/null; then curl -fsS -m 10 --retry 3 "$PING_URL" >/dev/null; else curl -fsS -m 10 --retry 3 "$PING_URL/fail" >/dev/null; exit 1; fi'
+EnvironmentFile=-/etc/playlibre/mail.conf
+ExecStart=/usr/local/bin/playlibre-hub-check
 UNIT
-    cat > /etc/systemd/system/playlibre-hub-ping.timer <<UNIT
+cat > /etc/systemd/system/playlibre-hub-check.timer <<UNIT
 [Unit]
 Description=Check the PlayLibre Hub every 5 minutes
 
 [Timer]
-OnBootSec=1min
+OnBootSec=2min
 OnUnitActiveSec=5min
 
 [Install]
 WantedBy=timers.target
 UNIT
-else
-    rm -f /etc/systemd/system/playlibre-hub-ping.service /etc/systemd/system/playlibre-hub-ping.timer
-fi
 
 echo "== Updates: every 10 minutes, look for a new version on GitHub"
 cat > /etc/systemd/system/playlibre-hub-update.service <<UNIT
 [Unit]
 Description=Update the PlayLibre Hub from GitHub
+OnFailure=playlibre-hub-alert@%n.service
 After=network-online.target
 Wants=network-online.target
 
@@ -388,12 +558,15 @@ if [ "$DOMAIN" = hub.playlibre.net ] && [ ! -e "$seeded" ] && [ -f /var/lib/play
 fi
 
 systemctl daemon-reload
-systemctl enable --now playlibre-hub playlibre-hub-backup.timer >/dev/null
-[ -z "$PING_URL" ] || systemctl enable --now playlibre-hub-ping.timer >/dev/null
+systemctl enable --now playlibre-hub playlibre-hub-backup.timer playlibre-hub-check.timer >/dev/null
 if [ -n "$REPO" ] && [ -x /usr/local/bin/playlibre-hub-update ]; then
     systemctl enable --now playlibre-hub-update.timer playlibre-hub-update.path >/dev/null
 fi
 systemctl restart playlibre-hub
+if [ -f /var/lib/playlibre/hub.sqlite ] && [ -z "$(find /var/lib/playlibre/backups -name 'hub-*.sqlite*' -mmin -780)" ]; then
+    sleep 2
+    /usr/local/bin/playlibre-hub-backup >/dev/null || echo "The first backup failed."
+fi
 systemctl enable caddy >/dev/null 2>&1 || true
 systemctl reload caddy 2>/dev/null || systemctl restart caddy
 

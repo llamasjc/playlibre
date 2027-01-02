@@ -279,11 +279,17 @@ fn play_sends_players_to_the_closest_region() {
                 ping_url: format!("{}/ping", running.url()),
                 max_servers: 1,
                 running: Vec::new(),
+                relay_url: "https://eu.example.net".into(),
             })
             .and_then(|mut r| r.body_mut().read_json::<RegionOrders>())
     };
+    assert!(hub.status().unwrap().relays.is_empty());
     assert!(poll("wrong").is_err());
     assert!(poll("region-token-for-the-test").unwrap().start.is_empty());
+    assert_eq!(hub.status().unwrap().relays, ["https://eu.example.net"]);
+    let health = hub.health().unwrap();
+    assert!(health.ok);
+    assert!(health.regions["eu"] < 5);
     let names: Vec<String> = hub.regions().unwrap().into_iter().map(|r| r.name).collect();
     assert_eq!(names, ["hub", "eu"]);
     assert_eq!(hub.pings().keys().collect::<Vec<_>>(), ["eu", "hub"]);
