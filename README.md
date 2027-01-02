@@ -367,7 +367,8 @@ The first build compiles Bevy and takes a while. After that it is quick.
     with people in the server. Wins are saved with the game's data.
 - **Languages:** the home screen and the editor's menus, ribbon, panels
   and dialogs are in English, Chinese (Simplified), Spanish, Portuguese
-  (Brazil) and French, following the computer's language until you pick
+  (Brazil), French, German, Italian, Japanese, Korean, Russian, Turkish,
+  Polish and Indonesian, following the computer's language until you pick
   one with the 🌐 button on the top bar. Class, property and enum names,
   and Luau, stay as they are in every language, so
   scripts and place files work the same. The help shown for each class is

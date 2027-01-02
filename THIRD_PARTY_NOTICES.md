@@ -15,6 +15,8 @@ license, and the full texts are included with the files named.
 | [Selawik](https://github.com/microsoft/Selawik) | Microsoft Corporation | OFL 1.1 | `crates/playlibre/assets/fonts/Selawik-OFL.txt` |
 | [Atkinson Hyperlegible](https://www.brailleinstitute.org/freefont/) | Braille Institute of America | OFL 1.1 | `crates/playlibre/assets/fonts/AtkinsonHyperlegible-OFL.txt` |
 | [Noto Sans SC](https://github.com/notofonts/noto-cjk) | Adobe | OFL 1.1 | `crates/playlibre/assets/fonts/NotoSansSC-OFL.txt` |
+| [Noto Sans JP](https://github.com/notofonts/noto-cjk) | Adobe | OFL 1.1 | `crates/playlibre/assets/fonts/NotoSansJP-OFL.txt` |
+| [Noto Sans KR](https://github.com/notofonts/noto-cjk) | Adobe | OFL 1.1 | `crates/playlibre/assets/fonts/NotoSansKR-OFL.txt` |
 | [IBM Plex Mono](https://github.com/IBM/plex) | IBM Corp. | OFL 1.1 | `crates/playlibre/assets/fonts/IBMPlexMono-OFL.txt` |
 | [DejaVu Sans](https://dejavu-fonts.github.io) | Bitstream, Inc.; DejaVu authors | Bitstream Vera / public domain | `crates/playlibre/assets/fonts/DejaVuSans-LICENSE.txt` |
 | [Phosphor](https://phosphoricons.com) | Romet Tagobert | MIT | `web/fonts/Phosphor-LICENSE.txt` |

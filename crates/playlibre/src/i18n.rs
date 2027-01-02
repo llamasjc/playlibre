@@ -20,11 +20,32 @@ pub enum Language {
     Spanish,
     Portuguese,
     French,
+    German,
+    Italian,
+    Japanese,
+    Korean,
+    Russian,
+    Turkish,
+    Polish,
+    Indonesian,
 }
 
 impl Language {
-    pub const ALL: [Language; 5] =
-        [Language::English, Language::Chinese, Language::Spanish, Language::Portuguese, Language::French];
+    pub const ALL: [Language; 13] = [
+        Language::English,
+        Language::Chinese,
+        Language::Spanish,
+        Language::Portuguese,
+        Language::French,
+        Language::German,
+        Language::Italian,
+        Language::Japanese,
+        Language::Korean,
+        Language::Russian,
+        Language::Turkish,
+        Language::Polish,
+        Language::Indonesian,
+    ];
 
     /// Its code, as computers and the language files name it.
     pub fn code(self) -> &'static str {
@@ -34,6 +55,14 @@ impl Language {
             Language::Spanish => "es",
             Language::Portuguese => "pt-BR",
             Language::French => "fr",
+            Language::German => "de",
+            Language::Italian => "it",
+            Language::Japanese => "ja",
+            Language::Korean => "ko",
+            Language::Russian => "ru",
+            Language::Turkish => "tr",
+            Language::Polish => "pl",
+            Language::Indonesian => "id",
         }
     }
 
@@ -45,6 +74,14 @@ impl Language {
             Language::Spanish => "Español",
             Language::Portuguese => "Português (Brasil)",
             Language::French => "Français",
+            Language::German => "Deutsch",
+            Language::Italian => "Italiano",
+            Language::Japanese => "日本語",
+            Language::Korean => "한국어",
+            Language::Russian => "Русский",
+            Language::Turkish => "Türkçe",
+            Language::Polish => "Polski",
+            Language::Indonesian => "Bahasa Indonesia",
         }
     }
 
@@ -59,6 +96,14 @@ impl Language {
             "es" => Some(Language::Spanish),
             "pt" => Some(Language::Portuguese),
             "fr" => Some(Language::French),
+            "de" => Some(Language::German),
+            "it" => Some(Language::Italian),
+            "ja" => Some(Language::Japanese),
+            "ko" => Some(Language::Korean),
+            "ru" => Some(Language::Russian),
+            "tr" => Some(Language::Turkish),
+            "pl" => Some(Language::Polish),
+            "id" | "in" => Some(Language::Indonesian),
             _ => None,
         }
     }
@@ -77,12 +122,36 @@ impl Language {
             LazyLock::new(|| parse(include_str!("../assets/lang/pt-BR.json")));
         static FRENCH: LazyLock<HashMap<&'static str, &'static str>> =
             LazyLock::new(|| parse(include_str!("../assets/lang/fr.json")));
+        static GERMAN: LazyLock<HashMap<&'static str, &'static str>> =
+            LazyLock::new(|| parse(include_str!("../assets/lang/de.json")));
+        static ITALIAN: LazyLock<HashMap<&'static str, &'static str>> =
+            LazyLock::new(|| parse(include_str!("../assets/lang/it.json")));
+        static JAPANESE: LazyLock<HashMap<&'static str, &'static str>> =
+            LazyLock::new(|| parse(include_str!("../assets/lang/ja.json")));
+        static KOREAN: LazyLock<HashMap<&'static str, &'static str>> =
+            LazyLock::new(|| parse(include_str!("../assets/lang/ko.json")));
+        static RUSSIAN: LazyLock<HashMap<&'static str, &'static str>> =
+            LazyLock::new(|| parse(include_str!("../assets/lang/ru.json")));
+        static TURKISH: LazyLock<HashMap<&'static str, &'static str>> =
+            LazyLock::new(|| parse(include_str!("../assets/lang/tr.json")));
+        static POLISH: LazyLock<HashMap<&'static str, &'static str>> =
+            LazyLock::new(|| parse(include_str!("../assets/lang/pl.json")));
+        static INDONESIAN: LazyLock<HashMap<&'static str, &'static str>> =
+            LazyLock::new(|| parse(include_str!("../assets/lang/id.json")));
         match self {
             Language::English => &EMPTY,
             Language::Chinese => &CHINESE,
             Language::Spanish => &SPANISH,
             Language::Portuguese => &PORTUGUESE,
             Language::French => &FRENCH,
+            Language::German => &GERMAN,
+            Language::Italian => &ITALIAN,
+            Language::Japanese => &JAPANESE,
+            Language::Korean => &KOREAN,
+            Language::Russian => &RUSSIAN,
+            Language::Turkish => &TURKISH,
+            Language::Polish => &POLISH,
+            Language::Indonesian => &INDONESIAN,
         }
     }
 }
@@ -158,7 +227,10 @@ mod tests {
         assert_eq!(Language::from_locale("zh-Hans-CN"), Some(Language::Chinese));
         assert_eq!(Language::from_locale("fr"), Some(Language::French));
         assert_eq!(Language::from_locale("en-US"), Some(Language::English));
-        assert_eq!(Language::from_locale("de-DE"), None);
+        assert_eq!(Language::from_locale("de-DE"), Some(Language::German));
+        assert_eq!(Language::from_locale("ja_JP.UTF-8"), Some(Language::Japanese));
+        assert_eq!(Language::from_locale("in_ID"), Some(Language::Indonesian));
+        assert_eq!(Language::from_locale("nl-NL"), None);
         assert_eq!(Language::from_locale(""), None);
     }
 
@@ -196,7 +268,9 @@ mod tests {
             keys
         };
         assert!(english.len() > 50, "the home screen is translated");
-        for language in [Language::Chinese, Language::Portuguese, Language::French] {
+        for language in
+            Language::ALL.into_iter().filter(|l| !matches!(l, Language::English | Language::Spanish))
+        {
             let mut keys: Vec<&str> = language.table().keys().copied().collect();
             keys.sort();
             let missing: Vec<&&str> = english.iter().filter(|k| !keys.contains(k)).collect();
@@ -272,8 +346,7 @@ mod tests {
         let mut missing = Vec::new();
         for class in playlibre_instance::ClassKind::ALL {
             if let Some(hint) = crate::ui::class_hint(*class) {
-                for language in [Language::Chinese, Language::Spanish, Language::Portuguese, Language::French]
-                {
+                for language in Language::ALL.into_iter().filter(|l| *l != Language::English) {
                     if !language.table().contains_key(hint) {
                         missing.push(format!("{}: {hint}", language.code()));
                     }

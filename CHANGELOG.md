@@ -5,6 +5,8 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 
 ## Unreleased
 
+- **Languages:** German, Italian, Japanese, Korean, Russian, Turkish, Polish
+  and Indonesian.
 - **Private servers:** invite anyone with a link. The owner copies the
   invite link from the game's page, turns it off or makes a new one,
   removes invited players, and chooses whether friends can join too.

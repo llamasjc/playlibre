@@ -117,12 +117,22 @@ fn fonts_for(language: crate::i18n::Language) -> FontDefinitions {
     add("emoji", crate::emoji::FONT);
     #[cfg(not(target_arch = "wasm32"))]
     add("noto-sc", include_bytes!("../assets/fonts/NotoSansSC-Regular.otf"));
+    #[cfg(not(target_arch = "wasm32"))]
+    add("noto-jp", include_bytes!("../assets/fonts/NotoSansJP-Regular.otf"));
+    #[cfg(not(target_arch = "wasm32"))]
+    add("noto-kr", include_bytes!("../assets/fonts/NotoSansKR-Regular.otf"));
     add("dejavu-symbols", include_bytes!("../assets/fonts/DejaVuSans-Symbols.ttf"));
     #[cfg(target_arch = "wasm32")]
     if let Some(data) = LATE_SC.get() {
         fonts.font_data.insert("noto-sc".to_owned(), data.clone());
     }
-    let sc = fonts.font_data.contains_key("noto-sc");
+    let japanese = language == crate::i18n::Language::Japanese;
+    let cjk_fonts: Vec<String> =
+        if japanese { ["noto-jp", "noto-sc", "noto-kr"] } else { ["noto-sc", "noto-jp", "noto-kr"] }
+            .into_iter()
+            .filter(|name| fonts.font_data.contains_key(*name))
+            .map(str::to_owned)
+            .collect();
     let cjk = (language == crate::i18n::Language::Chinese)
         .then(chinese_font)
         .flatten()
@@ -135,9 +145,7 @@ fn fonts_for(language: crate::i18n::Language) -> FontDefinitions {
     let family = |first: &str| {
         let mut list =
             vec![first.to_owned(), "atkinson".to_owned(), "phosphor".to_owned(), "emoji".to_owned()];
-        if sc {
-            list.push("noto-sc".to_owned());
-        }
+        list.extend(cjk_fonts.iter().cloned());
         list.push("dejavu-symbols".to_owned());
         if cjk {
             list.push("cjk".to_owned());
@@ -150,9 +158,7 @@ fn fonts_for(language: crate::i18n::Language) -> FontDefinitions {
     };
     let proportional = family("selawik");
     let mut mono = vec!["plex-mono".to_owned(), "phosphor".to_owned(), "emoji".to_owned()];
-    if sc {
-        mono.push("noto-sc".to_owned());
-    }
+    mono.extend(cjk_fonts.iter().cloned());
     mono.push("dejavu-symbols".to_owned());
     if symbols {
         mono.push("symbols".to_owned());
