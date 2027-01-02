@@ -1029,7 +1029,6 @@ impl PipelineCache {
             mem::replace(&mut cached_pipeline.state, CachedPipelineState::Creating(pending))
         {
             self.linking.insert(id, (pipeline, linking::Linking::new(linking)));
-            LINKS_IN_BACKGROUND.store(true, core::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -1222,13 +1221,6 @@ fn create_pipeline_task(
         Ok(pipeline) => CachedPipelineState::Ok(pipeline),
         Err(err) => CachedPipelineState::Err(err),
     }
-}
-
-static LINKS_IN_BACKGROUND: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
-pub fn links_in_background() -> bool {
-    LINKS_IN_BACKGROUND.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 static START_BUDGET: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);

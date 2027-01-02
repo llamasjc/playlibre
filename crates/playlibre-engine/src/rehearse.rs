@@ -17,7 +17,7 @@ use bevy::camera::{ImageRenderTarget, RenderTarget};
 use bevy::light::NotShadowCaster;
 use bevy::mesh::skinning::SkinnedMesh;
 use bevy::prelude::*;
-use bevy::render::render_resource::{PipelineCache, TextureFormat};
+use bevy::render::render_resource::{PipelineCache, TextureFormat, VertexFormat};
 use bevy::render::view::ExtractedWindow;
 use bevy::render::{Render, RenderApp, RenderSystems};
 
@@ -66,7 +66,6 @@ const LOOKS: [(Material, f32); 9] = [
 ];
 const LAYOUTS: usize = 3;
 const SEARCHED: usize = 4096;
-const SPECIMENS: usize = 3;
 const WARM_LAYER: usize = 3;
 
 /// The second camera.
@@ -167,7 +166,7 @@ fn look_around(
     main: Query<(Entity, &GlobalTransform, &Projection, Option<&RenderLayers>), With<CameraRig>>,
     mut around: Query<(Entity, &mut LookingAround, &mut Transform)>,
     parts: Parts,
-    meshes: Res<Assets<Mesh>>,
+    mut meshes: ResMut<Assets<Mesh>>,
     textures: Option<Res<MaterialTextures>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
@@ -189,7 +188,6 @@ fn look_around(
         looking = true;
     }
     if came
-        && (!cfg!(target_arch = "wasm32") || bevy::render::render_resource::links_in_background())
         && !crate::view::view_hidden()
         && around.is_empty()
         && let Ok((id, eye, projection, layers)) = main.single()
@@ -213,26 +211,46 @@ fn look_around(
             layers.cloned().unwrap_or_default().with(WARM_LAYER),
         ));
         if let Some(textures) = textures {
-            specimens(&mut commands, copy, layouts(&parts, &meshes), &textures, &mut materials);
+            let packed = packed(&mut meshes);
+            specimens(&mut commands, copy, layouts(&parts, &meshes, &packed), &textures, &mut materials);
         }
         looking = true;
     }
     LOOKING.store(looking, Ordering::Relaxed);
 }
 
-fn layouts(parts: &Parts, meshes: &Assets<Mesh>) -> Vec<Handle<Mesh>> {
+fn packed(meshes: &mut Assets<Mesh>) -> [Handle<Mesh>; 2] {
+    [false, true].map(|colours| {
+        let mut mesh = Mesh::from(Cuboid::default());
+        if colours {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.0f32; 4]; mesh.count_vertices()]);
+        }
+        crate::view::pack_mesh(&mut mesh);
+        meshes.add(mesh)
+    })
+}
+
+fn layouts(parts: &Parts, meshes: &Assets<Mesh>, packed: &[Handle<Mesh>]) -> Vec<Handle<Mesh>> {
     let mut seen = Vec::new();
     let mut found = Vec::new();
-    for handle in parts.iter().take(SEARCHED) {
-        let Some(mesh) = meshes.get(&handle.0) else { continue };
-        let layout = (mesh.primitive_topology(), mesh.attributes().map(|(a, _)| a.id).collect::<Vec<_>>());
+    let mut add = |handle: &Handle<Mesh>| {
+        let Some(mesh) = meshes.get(handle) else { return found.len() };
+        let Ok(attributes) = mesh.try_attributes() else { return found.len() };
+        let attributes = attributes.map(|(a, v)| (a.id, VertexFormat::from(v))).collect::<Vec<_>>();
+        let layout = (mesh.primitive_topology(), attributes);
         if !seen.contains(&layout) {
             seen.push(layout);
-            found.push(handle.0.clone());
-            if found.len() == LAYOUTS {
-                break;
-            }
+            found.push(handle.clone());
         }
+        found.len()
+    };
+    for handle in parts.iter().take(SEARCHED) {
+        if add(&handle.0) == LAYOUTS {
+            break;
+        }
+    }
+    for handle in packed {
+        add(handle);
     }
     found
 }
@@ -255,12 +273,9 @@ fn specimens(
         };
         materials.add(crate::tint::material(&crate::tint::plain(&look), textures))
     });
-    let mut at = 0;
-    for mesh in layouts {
-        for look in &looks {
-            let (x, y) = ((at % SPECIMENS) as f32, (at / SPECIMENS) as f32);
-            at += 1;
-            let place = Vec3::new(x * 0.3 - 0.3, y * 0.15 - 0.6, -1.5);
+    for (y, mesh) in layouts.into_iter().enumerate() {
+        for (x, look) in looks.iter().enumerate() {
+            let place = Vec3::new(x as f32 * 0.3 - 1.2, y as f32 * 0.15 - 0.6, -1.5);
             commands.spawn((
                 Specimen,
                 Mesh3d(mesh.clone()),
@@ -327,9 +342,12 @@ mod tests {
             world.spawn((Mesh3d(mesh.clone()), material.clone()));
         }
         let found = world
-            .run_system_once(|parts: Parts, meshes: Res<Assets<Mesh>>| layouts(&parts, &meshes))
+            .run_system_once(|parts: Parts, mut meshes: ResMut<Assets<Mesh>>| {
+                let packed = packed(&mut meshes);
+                layouts(&parts, &meshes, &packed)
+            })
             .unwrap();
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.len(), 4);
     }
 
     #[test]
