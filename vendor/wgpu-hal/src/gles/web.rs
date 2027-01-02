@@ -25,6 +25,149 @@ impl AdapterContext {
     pub fn lock(&self) -> &glow::Context {
         &self.glow_context
     }
+
+    pub(super) fn buffer_sub_data(&self, target: u32, offset: i32, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        HEAP.with_borrow_mut(|heap| {
+            self.webgl2_context.buffer_sub_data_with_i32_and_array_buffer_view_and_src_offset_and_length(
+                target,
+                offset,
+                heap.bytes(),
+                data.as_ptr() as u32,
+                data.len() as u32,
+            )
+        });
+    }
+
+    pub(super) fn get_buffer_sub_data(&self, target: u32, offset: i32, data: &mut [u8]) {
+        if data.is_empty() {
+            return;
+        }
+        HEAP.with_borrow_mut(|heap| {
+            self.webgl2_context.get_buffer_sub_data_with_i32_and_array_buffer_view_and_dst_offset_and_length(
+                target,
+                offset,
+                heap.bytes(),
+                data.as_mut_ptr() as u32,
+                data.len() as u32,
+            )
+        });
+    }
+
+    pub(super) fn clear_buffer_f32(&self, buffer: u32, draw_buffer: u32, values: &[f32; 4]) {
+        HEAP.with_borrow_mut(|heap| {
+            self.webgl2_context.clear_bufferfv_with_f32_sequence_and_src_offset(
+                buffer,
+                draw_buffer as i32,
+                heap.floats(),
+                values.as_ptr() as u32 / 4,
+            )
+        });
+    }
+
+    pub(super) fn clear_buffer_u32(&self, buffer: u32, draw_buffer: u32, values: &[u32; 4]) {
+        HEAP.with_borrow_mut(|heap| {
+            self.webgl2_context.clear_bufferuiv_with_u32_sequence_and_src_offset(
+                buffer,
+                draw_buffer as i32,
+                heap.uints(),
+                values.as_ptr() as u32 / 4,
+            )
+        });
+    }
+
+    pub(super) fn clear_buffer_i32(&self, buffer: u32, draw_buffer: u32, values: &[i32; 4]) {
+        HEAP.with_borrow_mut(|heap| {
+            self.webgl2_context.clear_bufferiv_with_i32_sequence_and_src_offset(
+                buffer,
+                draw_buffer as i32,
+                heap.ints(),
+                values.as_ptr() as u32 / 4,
+            )
+        });
+    }
+
+    pub(super) fn draw_buffers(&self, buffers: &[u32]) {
+        LISTS.with_borrow_mut(|lists| self.webgl2_context.draw_buffers(lists.get(buffers)));
+    }
+
+    pub(super) fn invalidate_framebuffer(&self, target: u32, attachments: &[u32]) {
+        LISTS.with_borrow_mut(|lists| {
+            let _ = self.webgl2_context.invalidate_framebuffer(target, lists.get(attachments));
+        });
+    }
+}
+
+#[derive(Default)]
+struct Heap {
+    pages: usize,
+    buffer: JsValue,
+    bytes: Option<js_sys::Uint8Array>,
+    floats: Option<js_sys::Float32Array>,
+    uints: Option<js_sys::Uint32Array>,
+    ints: Option<js_sys::Int32Array>,
+}
+
+impl Heap {
+    fn check(&mut self) {
+        let pages = core::arch::wasm32::memory_size::<0>();
+        if self.pages != pages {
+            *self = Self {
+                pages,
+                buffer: wasm_bindgen::memory().unchecked_into::<js_sys::WebAssembly::Memory>().buffer(),
+                ..Self::default()
+            };
+        }
+    }
+
+    fn bytes(&mut self) -> &js_sys::Uint8Array {
+        self.check();
+        self.bytes.get_or_insert_with(|| js_sys::Uint8Array::new(&self.buffer))
+    }
+
+    fn floats(&mut self) -> &js_sys::Float32Array {
+        self.check();
+        self.floats.get_or_insert_with(|| js_sys::Float32Array::new(&self.buffer))
+    }
+
+    fn uints(&mut self) -> &js_sys::Uint32Array {
+        self.check();
+        self.uints.get_or_insert_with(|| js_sys::Uint32Array::new(&self.buffer))
+    }
+
+    fn ints(&mut self) -> &js_sys::Int32Array {
+        self.check();
+        self.ints.get_or_insert_with(|| js_sys::Int32Array::new(&self.buffer))
+    }
+}
+
+#[derive(Default)]
+struct Lists(Vec<(Vec<u32>, js_sys::Array)>);
+
+impl Lists {
+    const MOST: usize = 32;
+
+    fn get(&mut self, items: &[u32]) -> &js_sys::Array {
+        let i = match self.0.iter().position(|(kept, _)| kept.as_slice() == items) {
+            Some(i) => i,
+            None => {
+                if self.0.len() >= Self::MOST {
+                    self.0.remove(0);
+                }
+                let array = items.iter().map(|&item| JsValue::from(item)).collect();
+                self.0.push((items.to_vec(), array));
+                self.0.len() - 1
+            }
+        };
+        &self.0[i].1
+    }
+}
+
+std::thread_local! {
+    static HEAP: core::cell::RefCell<Heap> = core::cell::RefCell::default();
+    static LISTS: core::cell::RefCell<Lists> = core::cell::RefCell::default();
 }
 
 #[derive(Debug)]
@@ -299,7 +442,7 @@ impl Surface {
             unsafe { gl.disable(glow::SCISSOR_TEST) };
             unsafe { gl.disable(glow::BLEND) };
             unsafe { gl.disable(glow::CULL_FACE) };
-            unsafe { gl.draw_buffers(&[glow::BACK]) };
+            context.draw_buffers(&[glow::BACK]);
             unsafe { gl.draw_arrays(glow::TRIANGLES, 0, 3) };
         } else {
             unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(swapchain.framebuffer)) };

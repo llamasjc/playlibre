@@ -1413,7 +1413,12 @@ impl super::AdapterShared {
             .private_caps
             .contains(super::PrivateCapabilities::GET_BUFFER_SUB_DATA)
         {
-            unsafe { gl.get_buffer_sub_data(target, offset, dst_data) };
+            #[cfg(webgl)]
+            self.context.get_buffer_sub_data(target, offset, dst_data);
+            #[cfg(not(webgl))]
+            unsafe {
+                gl.get_buffer_sub_data(target, offset, dst_data)
+            };
         } else {
             log::error!("Fake map");
             let length = dst_data.len();

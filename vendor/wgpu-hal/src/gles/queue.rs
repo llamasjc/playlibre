@@ -55,6 +55,26 @@ fn get_z_offset(target: u32, base: &crate::TextureCopyBase) -> u32 {
     }
 }
 
+#[cfg(webgl)]
+fn sub_data(_gl: &glow::Context, context: &super::AdapterContext, target: u32, offset: i32, data: &[u8]) {
+    context.buffer_sub_data(target, offset, data);
+}
+
+#[cfg(not(webgl))]
+fn sub_data(gl: &glow::Context, _context: &super::AdapterContext, target: u32, offset: i32, data: &[u8]) {
+    unsafe { gl.buffer_sub_data_u8_slice(target, offset, data) };
+}
+
+#[cfg(webgl)]
+fn draw_buffers(_gl: &glow::Context, context: &super::AdapterContext, buffers: &[u32]) {
+    context.draw_buffers(buffers);
+}
+
+#[cfg(not(webgl))]
+fn draw_buffers(gl: &glow::Context, _context: &super::AdapterContext, buffers: &[u32]) {
+    unsafe { gl.draw_buffers(buffers) };
+}
+
 impl super::Queue {
     /// Performs a manual shader clear, used as a workaround for a clearing bug on mesa
     unsafe fn perform_shader_clear(&self, gl: &glow::Context, draw_buffer: u32, color: [f32; 4]) {
@@ -77,7 +97,7 @@ impl super::Queue {
         unsafe { gl.disable(glow::SCISSOR_TEST) };
         unsafe { gl.disable(glow::BLEND) };
         unsafe { gl.disable(glow::CULL_FACE) };
-        unsafe { gl.draw_buffers(&[glow::COLOR_ATTACHMENT0 + draw_buffer]) };
+        draw_buffers(gl, &self.shared.context, &[glow::COLOR_ATTACHMENT0 + draw_buffer]);
         unsafe { gl.draw_arrays(glow::TRIANGLES, 0, 3) };
 
         let draw_buffer_count = self.draw_buffer_count.load(Ordering::Relaxed);
@@ -86,7 +106,7 @@ impl super::Queue {
             let indices = (0..draw_buffer_count as u32)
                 .map(|i| glow::COLOR_ATTACHMENT0 + i)
                 .collect::<ArrayVec<_, { crate::MAX_COLOR_ATTACHMENTS }>>();
-            unsafe { gl.draw_buffers(&indices) };
+            draw_buffers(gl, &self.shared.context, &indices);
         }
     }
 
@@ -399,9 +419,7 @@ impl super::Queue {
                     } else {
                         unsafe { gl.bind_buffer(dst_target, Some(buffer)) };
                         let zeroes = vec![0u8; (range.end - range.start) as usize];
-                        unsafe {
-                            gl.buffer_sub_data_u8_slice(dst_target, range.start as i32, &zeroes)
-                        };
+                        sub_data(gl, &self.shared.context, dst_target, range.start as i32, &zeroes);
                     }
                 }
                 None => {
@@ -467,13 +485,13 @@ impl super::Queue {
                         let src_data = &map_state.data.as_ref().unwrap().as_slice()
                             [copy.src_offset as usize..copy.src_offset as usize + size];
                         unsafe { gl.bind_buffer(copy_dst_target, Some(dst)) };
-                        unsafe {
-                            gl.buffer_sub_data_u8_slice(
-                                copy_dst_target,
-                                copy.dst_offset as i32,
-                                src_data,
-                            )
-                        };
+                        sub_data(
+                            gl,
+                            &self.shared.context,
+                            copy_dst_target,
+                            copy.dst_offset as i32,
+                            src_data,
+                        );
                     }
                     (None, None) => {
                         todo!()
@@ -1115,13 +1133,7 @@ impl super::Queue {
                     match dst.raw {
                         Some(buffer) => {
                             unsafe { gl.bind_buffer(dst_target, Some(buffer)) };
-                            unsafe {
-                                gl.buffer_sub_data_u8_slice(
-                                    dst_target,
-                                    dst_offset as i32,
-                                    query_data,
-                                )
-                            };
+                            sub_data(gl, &self.shared.context, dst_target, dst_offset as i32, query_data);
                         }
                         None => {
                             let mut map_state = lock(&dst.map_state);
@@ -1238,7 +1250,12 @@ impl super::Queue {
                     .private_caps
                     .contains(PrivateCapabilities::INVALIDATE_FRAMEBUFFER)
                 {
-                    unsafe { gl.invalidate_framebuffer(glow::DRAW_FRAMEBUFFER, list) };
+                    #[cfg(webgl)]
+                    self.shared.context.invalidate_framebuffer(glow::DRAW_FRAMEBUFFER, list);
+                    #[cfg(not(webgl))]
+                    unsafe {
+                        gl.invalidate_framebuffer(glow::DRAW_FRAMEBUFFER, list)
+                    };
                 }
             }
             C::SetDrawColorBuffers(count) => {
@@ -1246,7 +1263,7 @@ impl super::Queue {
                 let indices = (0..count as u32)
                     .map(|i| glow::COLOR_ATTACHMENT0 + i)
                     .collect::<ArrayVec<_, { crate::MAX_COLOR_ATTACHMENTS }>>();
-                unsafe { gl.draw_buffers(&indices) };
+                draw_buffers(gl, &self.shared.context, &indices);
             }
             C::ClearColorF {
                 draw_buffer,
@@ -1262,14 +1279,29 @@ impl super::Queue {
                     unsafe { self.perform_shader_clear(gl, draw_buffer, *color) };
                     bound.forget();
                 } else {
-                    unsafe { gl.clear_buffer_f32_slice(glow::COLOR, draw_buffer, color) };
+                    #[cfg(webgl)]
+                    self.shared.context.clear_buffer_f32(glow::COLOR, draw_buffer, color);
+                    #[cfg(not(webgl))]
+                    unsafe {
+                        gl.clear_buffer_f32_slice(glow::COLOR, draw_buffer, color)
+                    };
                 }
             }
             C::ClearColorU(draw_buffer, ref color) => {
-                unsafe { gl.clear_buffer_u32_slice(glow::COLOR, draw_buffer, color) };
+                #[cfg(webgl)]
+                self.shared.context.clear_buffer_u32(glow::COLOR, draw_buffer, color);
+                #[cfg(not(webgl))]
+                unsafe {
+                    gl.clear_buffer_u32_slice(glow::COLOR, draw_buffer, color)
+                };
             }
             C::ClearColorI(draw_buffer, ref color) => {
-                unsafe { gl.clear_buffer_i32_slice(glow::COLOR, draw_buffer, color) };
+                #[cfg(webgl)]
+                self.shared.context.clear_buffer_i32(glow::COLOR, draw_buffer, color);
+                #[cfg(not(webgl))]
+                unsafe {
+                    gl.clear_buffer_i32_slice(glow::COLOR, draw_buffer, color)
+                };
             }
             C::ClearDepth(depth) => {
                 // Prefer `clear` as `clear_buffer` functions have issues on Sandy Bridge
