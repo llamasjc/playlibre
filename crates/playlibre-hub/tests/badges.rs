@@ -86,7 +86,7 @@ fn platform_badges_come_from_what_players_do() {
     let running = playlibre_hub::start_with("127.0.0.1:0".parse().unwrap(), None, options).unwrap();
     let hub = HubClient::new(&running.url());
     let ada = Player::claimed(&hub, 1, "ada");
-    assert_eq!(ada.badges(&hub), vec!["early-adopter"]);
+    assert!(ada.badges(&hub).is_empty());
 
     ada.play(&hub, "Kart race", "starter:Kart race");
     assert!(ada.badges(&hub).contains(&"first-steps".to_owned()));

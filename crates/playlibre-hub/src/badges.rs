@@ -503,3 +503,28 @@ pub(crate) async fn award(
     }
     Ok(Json(Awarded { badge, new }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_adopter_goes_by_when_the_account_was_made() {
+        let db = Connection::open_in_memory().unwrap();
+        create_tables(&db).unwrap();
+        db.execute_batch("CREATE TABLE accounts (player_id TEXT PRIMARY KEY, created INTEGER NOT NULL)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO accounts VALUES ('old', ?1), ('new', ?2)",
+            params![EARLY_UNTIL - 1, EARLY_UNTIL],
+        )
+        .unwrap();
+        refresh(&db, "old");
+        refresh(&db, "new");
+        let has = |p: &str| {
+            count(&db, "SELECT COUNT(*) FROM earned WHERE player_id = ?1 AND badge_id = 'early-adopter'", p)
+        };
+        assert_eq!(has("old"), 1);
+        assert_eq!(has("new"), 0);
+    }
+}
