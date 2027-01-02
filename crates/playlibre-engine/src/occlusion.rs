@@ -35,6 +35,7 @@ const LOOK_EVERY: u32 = 30;
 const REST: u32 = 8;
 /// Next to nothing: fewer than one in this many of the things in view.
 const WORTH: usize = 64;
+const SPECK: f32 = 1.0 / 360.0;
 
 static HIDDEN: AtomicUsize = AtomicUsize::new(0);
 
@@ -46,6 +47,7 @@ pub fn hidden() -> usize {
 #[derive(Resource)]
 pub struct Occlusion {
     pub on: bool,
+    pub specks: bool,
     width: usize,
     height: usize,
     /// One over how far away what was drawn is, zero where nothing was: in
@@ -103,12 +105,16 @@ struct From {
     looks: Option<(Entity, u32)>,
     hills: u32,
     hilly: bool,
+    at: Vec3A,
+    slack: f32,
+    speck: f32,
 }
 
 impl Default for Occlusion {
     fn default() -> Self {
         Self {
             on: true,
+            specks: cfg!(target_arch = "wasm32"),
             width: 0,
             height: 0,
             levels: Vec::new(),
@@ -385,11 +391,15 @@ impl Occlusion {
         let Ok((transform, aabb)) = shapes.get(entity) else { return false };
         let world = transform.affine();
         let center = world.transform_point3a(aabb.center);
+        let radius = transform.radius_vec3a(aabb.half_extents);
+        let from = &self.from;
+        if radius < from.speck * (center.distance(from.at) - from.slack) {
+            return true;
+        }
         if self.from.hilly && hills.hide(center, world.matrix3.abs() * aabb.half_extents) {
             return true;
         }
         let eye = &self.from.eye;
-        let radius = transform.radius_vec3a(aabb.half_extents);
         let Some((r, nearest)) = eye.sphere_rect(center, radius) else { return false };
         self.behind(r, nearest)
             || radius >= 8.0
@@ -576,9 +586,12 @@ pub(crate) fn cull(
         }
     };
     let looks = view.map(|view| (camera_id, view.looks()));
+    let speck = if state.specks { SPECK / p.y_axis.y } else { 0.0 };
+    let from =
+        |hills: u32, hilly: bool| From { eye, looks, hills, hilly, at: middle.translation, slack, speck };
     let resting = looks.is_some()
         && state.frame < state.look_at
-        && state.from == From { eye, looks, hills: hills.version(), hilly: state.from.hilly }
+        && state.from == from(hills.version(), state.from.hilly)
         && !(state.from.hilly && hills.inside(at.translation_vec3a()))
         && state.walls.iter().all(|(entity, was)| blockers.at(*entity) == Some(*was));
     if let Some(view) = view.filter(|_| resting) {
@@ -684,8 +697,8 @@ pub(crate) fn cull(
     let ranges = hills.drawn;
     let hilly = hills.look(middle.translation, slack, corners, ranges);
     state.look_at = state.frame + LOOK_EVERY;
-    state.from = From { eye, looks, hills: hills.version(), hilly };
-    if state.blocks.is_empty() && !hilly {
+    state.from = from(hills.version(), hilly);
+    if state.blocks.is_empty() && !hilly && speck == 0.0 {
         state.cull_at = state.frame + REST;
         show_all(state, &mut visible);
         return;
@@ -1053,6 +1066,22 @@ mod tests {
         // The wall turns to glass.
         app.world_mut().get_mut::<PartAppearance>(wall).unwrap().transparency = 0.5;
         assert_eq!(frame(&mut app, Transform::IDENTITY, &all).len(), all.len());
+    }
+
+    #[test]
+    fn specks_far_away_are_left_out() {
+        let mut app = world();
+        app.world_mut().resource_mut::<Occlusion>().specks = true;
+        let near = block(&mut app, Transform::from_xyz(0.0, 0.0, -50.0));
+        let far = block(&mut app, Transform::from_xyz(0.0, 0.0, -600.0));
+        let big = block(&mut app, Transform::from_xyz(30.0, 0.0, -600.0).with_scale(Vec3::splat(6.0)));
+        let all = [near, far, big];
+        let mut drawn = Vec::new();
+        for _ in 0..REST + 2 {
+            drawn = frame(&mut app, Transform::IDENTITY, &all);
+        }
+        assert!(drawn.contains(&near) && drawn.contains(&big) && !drawn.contains(&far));
+        assert!(frame(&mut app, Transform::from_xyz(0.0, 0.0, -580.0), &all).contains(&far));
     }
 
     /// Whatever is left out has a block between the eye and each of its
