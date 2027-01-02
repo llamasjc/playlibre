@@ -28,18 +28,29 @@ pub struct RenderScale {
     last_share: f32,
     covered: bool,
     pub fit: Option<f32>,
+    pub lowest: f32,
 }
 
 #[derive(Clone, Copy)]
 pub struct Fit {
     pub scale: f32,
+    pub floor: f32,
     since: f32,
     fast_for: f32,
+    wait: f32,
+    since_climb: Option<f32>,
 }
 
 impl Default for Fit {
     fn default() -> Self {
-        Self { scale: 1.0, since: 0.0, fast_for: 0.0 }
+        Self {
+            scale: 1.0,
+            floor: Self::LOWEST,
+            since: 0.0,
+            fast_for: 0.0,
+            wait: Self::WAIT,
+            since_climb: None,
+        }
     }
 }
 
@@ -47,21 +58,36 @@ impl Default for Fit {
 impl Fit {
     pub const LOWEST: f32 = 0.5;
     const STEP: f32 = 0.05;
+    const WAIT: f32 = 2.0;
+    const WAIT_MAX: f32 = 30.0;
 
     pub fn frame(&mut self, dt: f32, draw: f32, ready: f32, goal: f32) -> bool {
         self.since += dt;
+        if let Some(t) = &mut self.since_climb {
+            *t += dt;
+            if *t > 60.0 {
+                self.wait = Self::WAIT;
+                self.since_climb = None;
+            }
+        }
         let s = self.scale;
         let up = (s + Self::STEP).min(1.0);
-        let room = draw * (up / s).powi(2) < goal * 0.75;
+        let room = draw * (up / s).powi(2) < goal * 0.7;
         self.fast_for = if room { self.fast_for + dt } else { 0.0 };
         if self.since < 0.5 {
             return false;
         }
         if self.holding(draw, ready, goal) {
+            let most = if draw > goal * 1.5 { 0.2 } else { 0.1 };
             let to = round(s * (goal * 0.75 / draw).sqrt());
-            self.scale = to.min(s - Self::STEP).max(s - 0.2).max(Self::LOWEST);
-        } else if self.fast_for > 2.0 && s < 1.0 {
+            self.scale = to.min(s - Self::STEP).max(s - most).max(self.floor);
+            if self.since_climb.is_some_and(|t| t < 10.0) {
+                self.wait = (self.wait * 2.0).min(Self::WAIT_MAX);
+            }
+            self.since_climb = None;
+        } else if self.fast_for > self.wait && s < 1.0 {
             self.scale = round(up);
+            self.since_climb = Some(0.0);
         } else {
             return false;
         }
@@ -71,7 +97,7 @@ impl Fit {
     }
 
     pub fn holding(&self, draw: f32, ready: f32, goal: f32) -> bool {
-        draw > ready && draw > goal * 0.9 && self.scale > Self::LOWEST + 0.01
+        draw > ready && draw > goal * 0.9 && self.scale > self.floor + 0.01
     }
 }
 
@@ -102,8 +128,10 @@ pub fn apply(
     let Ok(window) = window.single() else { return };
     let ppp = window.scale_factor();
     scale.pixels_per_point = ppp;
-    let share = quality.as_ref().map_or(1.0, |q| share(q.render_density(), ppp) * q.render_share())
-        * scale.fit.unwrap_or(1.0);
+    let base = quality.as_ref().map_or(1.0, |q| share(q.render_density(), ppp) * q.render_share());
+    let lowest = quality.as_ref().map_or(0.0, |q| q.lowest_density() / ppp).min(1.0);
+    scale.lowest = (lowest / base).min(1.0);
+    let share = (base * scale.fit.unwrap_or(1.0)).max(lowest);
     let size = UVec2::new(
         ((window.physical_width() as f32 * share).ceil() as u32).max(1),
         ((window.physical_height() as f32 * share).ceil() as u32).max(1),
@@ -237,6 +265,32 @@ mod tests {
         }
         assert_eq!(slow.scale, Fit::LOWEST);
         assert!(!slow.holding(0.2, 0.005, goal));
+    }
+
+    #[test]
+    fn waits_longer_to_climb_after_a_climb_was_too_much() {
+        let goal = 1.0 / 60.0;
+        let mut fit = Fit { scale: 0.9, ..Fit::default() };
+        let mut climb = |fit: &mut Fit| {
+            let mut t = 0.0;
+            let from = fit.scale;
+            while fit.scale <= from {
+                fit.frame(goal, 0.005, 0.004, goal);
+                t += goal;
+            }
+            t
+        };
+        let first = climb(&mut fit);
+        fit.frame(1.0, 0.02, 0.004, goal);
+        assert!(fit.scale < 0.95);
+        let second = climb(&mut fit);
+        assert!(second > first * 1.8);
+        let mut floored = Fit { floor: 0.8, ..Fit::default() };
+        for _ in 0..600 {
+            floored.frame(goal, 0.05, 0.004, goal);
+        }
+        assert_eq!(floored.scale, 0.8);
+        assert!(!floored.holding(0.05, 0.004, goal));
     }
 
     /// Taking over the size a tiling window manager gave the window comes with

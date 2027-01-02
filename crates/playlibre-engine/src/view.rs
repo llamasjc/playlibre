@@ -2714,6 +2714,26 @@ impl GraphicsQuality {
         self.hold(Self::SETTLE);
     }
 
+    pub fn start_at(&mut self, level: u8) {
+        if self.auto && level < self.level {
+            self.drop_to(level.max(self.floor()));
+        }
+    }
+
+    pub fn at_floor(&self) -> bool {
+        self.level <= self.floor()
+    }
+
+    pub fn weak(&self) -> bool {
+        self.weak
+    }
+
+    pub fn lowest_density(&self) -> f32 {
+        if (self.phone || self.browser) && !self.software { Self::LOWEST_DENSITY } else { 0.0 }
+    }
+
+    const LOWEST_DENSITY: f32 = 0.7;
+
     /// The lowest level automatic drops to.
     fn floor(&self) -> u8 {
         if self.phone || self.weak || self.browser { 1 } else { Self::LOOK_FLOOR }
@@ -7338,6 +7358,24 @@ mod tests {
         assert!(!low_end_phone("Mali-G710 MC10", 8_000_000_000));
         assert!(low_end_phone("PowerVR Rogue GE8320", 0));
         assert!(low_end_phone("Mali-G78", 3_000_000_000));
+    }
+
+    #[test]
+    fn browsers_never_draw_below_the_lowest_density() {
+        assert_eq!(GraphicsQuality::default().lowest_density(), 0.0);
+        assert_eq!(GraphicsQuality::default().browser().lowest_density(), 0.7);
+        assert_eq!(GraphicsQuality::default().phone().browser().lowest_density(), 0.7);
+        let mut software = GraphicsQuality::default().browser();
+        software.software();
+        assert_eq!(software.lowest_density(), 0.0);
+        let mut q = GraphicsQuality::default().browser();
+        q.start_at(2);
+        assert_eq!(q.level, 2);
+        q.start_at(5);
+        assert_eq!(q.level, 2);
+        assert!(!q.at_floor());
+        q.start_at(1);
+        assert!(q.at_floor());
     }
 
     #[test]

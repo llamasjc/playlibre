@@ -100,7 +100,11 @@ thread_local! {
 
 pub fn timings() -> (f64, f64) {
     let card = CARD.get();
-    (card.draw, card.ready)
+    #[cfg(not(feature = "webgpu"))]
+    let draw = crate::gpu_time::took().unwrap_or(card.draw);
+    #[cfg(feature = "webgpu")]
+    let draw = card.draw;
+    (draw, card.ready)
 }
 
 pub fn screen() -> f64 {
@@ -169,6 +173,8 @@ impl Plugin for PacePlugin {
         app.world_mut().remove_resource::<TimeReceiver>();
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
             render.add_systems(Render, handed_over.in_set(RenderSystems::Cleanup));
+            #[cfg(not(feature = "webgpu"))]
+            render.add_systems(Render, crate::gpu_time::begin.in_set(RenderSystems::Prepare));
         }
     }
 }
@@ -198,6 +204,8 @@ fn handed_over(queue: Res<RenderQueue>, device: Res<RenderDevice>) {
     // So that putting it on the canvas counts too.
     #[cfg(not(feature = "webgpu"))]
     queue.submit([]);
+    #[cfg(not(feature = "webgpu"))]
+    crate::gpu_time::end();
     let handed = now();
     card(|card| card.hand_over(handed));
     queue.on_submitted_work_done(move || card(|card| card.finish(handed, now())));

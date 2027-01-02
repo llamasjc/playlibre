@@ -19,6 +19,8 @@ mod assets;
 #[path = "../../playlibre/src/emoji.rs"]
 mod emoji;
 mod fit;
+#[cfg(not(feature = "webgpu"))]
+mod gpu_time;
 mod i18n;
 mod lock;
 mod memory;
