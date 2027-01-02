@@ -268,7 +268,12 @@ impl Casters {
 }
 
 type Caster<'w> = (Entity, Ref<'w, GlobalTransform>, Ref<'w, Mesh3d>, Has<SkinnedMesh>);
-type Casts = (Without<NotShadowCaster>, Without<DirectionalLight>, Without<NoCpuCulling>);
+type Casts = (
+    Without<NotShadowCaster>,
+    Without<crate::blobs::Blobbed>,
+    Without<DirectionalLight>,
+    Without<NoCpuCulling>,
+);
 
 fn stir(
     time: Res<Time<Real>>,

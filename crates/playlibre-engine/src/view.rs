@@ -1508,6 +1508,7 @@ impl Plugin for RenderPlugin {
         crate::occlusion::build(app);
         crate::grass::build(app);
         crate::ahead::build(app);
+        crate::blobs::build(app);
     }
 
     fn finish(&self, app: &mut App) {
@@ -2747,11 +2748,15 @@ impl GraphicsQuality {
         if self.phone {
             return if self.look() >= 8 { (2, 2048) } else { (1, 1024) };
         }
-        if WEBGL || WEB && self.look() < 8 {
-            return (1, if self.look() >= 6 { 4096 } else { 2048 });
-        }
-        if self.weak && self.look() < 8 {
-            return (1, 2048);
+        if self.lean_shadows() {
+            return (
+                1,
+                match self.look() {
+                    0..=5 => 1024,
+                    6 | 7 => 2048,
+                    _ => 4096,
+                },
+            );
         }
         match self.look() {
             0..=4 => (1, 1024),
@@ -2759,6 +2764,16 @@ impl GraphicsQuality {
             8 | 9 => (3, 2048),
             _ => (3, 4096),
         }
+    }
+
+    fn lean_shadows(&self) -> bool {
+        WEBGL || (WEB || self.spare()) && self.look() < 8
+    }
+
+    /// Whether characters show a round shadow under them instead of casting
+    /// one into the shadow map.
+    pub fn blob_shadows(&self) -> bool {
+        !self.phone && (WEB || self.spare()) && self.look() <= 6
     }
 
     /// Whether this is a phone or tablet (see [`GraphicsQuality::phone`]).
@@ -2778,12 +2793,12 @@ impl GraphicsQuality {
     /// look at the shadow map for each pixel instead of nine below level
     /// 8: shadow edges are a little harder, and the 3D view much cheaper.
     /// A computer takes four below level 7 (our bevy_pbr draws those for
-    /// `Temporal`), and one in a browser.
+    /// `Temporal`), and one in a browser or on a slow card below level 8.
     pub fn shadow_filter(&self) -> bevy::light::ShadowFilteringMethod {
         use bevy::light::ShadowFilteringMethod as Filter;
         match (self.phone, self.look()) {
             (true, 0..=7) => Filter::Hardware2x2,
-            (false, 0..=6) if WEB || self.weak => Filter::Hardware2x2,
+            (false, 0..=7) if WEB || self.spare() => Filter::Hardware2x2,
             (false, 0..=6) => Filter::Temporal,
             _ => Filter::Gaussian,
         }
@@ -2791,7 +2806,7 @@ impl GraphicsQuality {
 
     /// Whether shadow edges can be spread as wide as ShadowSoftness asks.
     pub fn soft_edges(&self) -> bool {
-        !self.phone && self.look() >= 7
+        !self.phone && self.look() >= if WEB || self.spare() { 8 } else { 7 }
     }
 
     /// How far the sun's shadows reach, in studs. A phone or tablet draws
@@ -2799,8 +2814,12 @@ impl GraphicsQuality {
     /// parts near the player, where shadows show most.
     pub fn shadow_distance(&self) -> f32 {
         let far = self.view_distance().min(800.0);
-        if (WEBGL || (WEB || self.weak) && self.look() < 8) && !self.phone {
-            return far.min(if self.look() >= 6 { 300.0 } else { 200.0 });
+        if self.lean_shadows() && !self.phone {
+            return far.min(match self.look() {
+                0..=5 => 100.0,
+                6 | 7 => 150.0,
+                _ => 300.0,
+            });
         }
         match (self.phone, self.look()) {
             (true, 0..=5) => far.min(120.0),
@@ -2816,7 +2835,8 @@ impl GraphicsQuality {
     pub fn smallest_caster(&self) -> f32 {
         match (self.phone, self.spare(), self.look()) {
             (true, _, 0..=7) => 2.0,
-            (false, true, 0..=7) => 1.0,
+            (false, true, 0..=5) => 1.5,
+            (false, true, 6 | 7) => 1.0,
             _ => 0.0,
         }
     }
@@ -4271,7 +4291,7 @@ pub(crate) const SHADOW_LAYER: usize = 1;
 /// A copy of a detailed model's part, drawn only into the sun's shadow
 /// with the model's rough copy.
 #[derive(Component)]
-pub(crate) struct ShadowTwin(Entity);
+pub(crate) struct ShadowTwin(pub(crate) Entity);
 
 type TwinPart = (
     &'static PartMeshFile,
@@ -7173,6 +7193,12 @@ mod tests {
         assert!(q.view_distance() < pc.view_distance());
         assert!(q.view_distance() > GraphicsQuality::new(false, 5).phone().view_distance());
         assert!(q.far_detail().1 < pc.far_detail().1);
+        assert_eq!((q.shadow_detail(), q.shadow_distance()), ((1, 1024), 100.0));
+        let mid = GraphicsQuality::new(false, 7).browser();
+        assert_eq!((mid.shadow_detail(), mid.shadow_distance()), ((1, 2048), 150.0));
+        assert_eq!(mid.shadow_filter(), bevy::light::ShadowFilteringMethod::Hardware2x2);
+        assert!(q.blob_shadows() && !pc.blob_shadows() && !mid.blob_shadows());
+        assert!(!GraphicsQuality::new(false, 5).browser().phone().blob_shadows());
         let good = GraphicsQuality::new(false, 8).browser();
         assert_eq!(good.particles_each(), 400);
         assert_eq!(good.smallest_caster(), 0.0);
@@ -7547,8 +7573,9 @@ mod tests {
         assert!(q.lean());
         assert_eq!(q.light_reach(), 300.0);
         assert_eq!(q.lights(), 16);
-        assert_eq!(q.shadow_detail(), (1, 2048));
-        assert_eq!(q.shadow_distance(), 200.0);
+        assert_eq!(q.shadow_detail(), (1, 1024));
+        assert_eq!(q.shadow_distance(), 100.0);
+        assert!(q.blob_shadows());
         let mut good = GraphicsQuality::new(false, 8);
         good.weak_card();
         assert_eq!(good.particles_each(), 400);

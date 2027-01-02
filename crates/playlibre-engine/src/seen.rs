@@ -856,7 +856,13 @@ type Caster = (
     Has<NoFrustumCulling>,
 );
 
-type Casting = (Without<NotShadowCaster>, Without<DirectionalLight>, Without<NoCpuCulling>, With<Mesh3d>);
+type Casting = (
+    Without<NotShadowCaster>,
+    Without<crate::blobs::Blobbed>,
+    Without<DirectionalLight>,
+    Without<NoCpuCulling>,
+    With<Mesh3d>,
+);
 
 /// What was in each piece of a view of the sun last frame, so that only what
 /// came in or went out is put in or taken out of its lists.
