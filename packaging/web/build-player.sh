@@ -184,8 +184,8 @@ part="${WEB_PLAYER_PART:-all}"
 kinds="${WEB_PLAYER_KIND:-plain threads}"
 if [ "$part" != webgpu ]; then
     for kind in $kinds; do build "$kind" playlibre_web; done
-    fonts=("$out/NotoSansSC-Regular.otf" "$out/emoji.bin")
-    cp "$root/crates/playlibre/assets/fonts/NotoSansSC-Regular.otf" "$root/crates/playlibre/assets/emoji/emoji.bin" "$out/"
+    fonts=("$out/NotoSansSC-Regular.otf" "$out/NotoSansJP-Regular.otf" "$out/NotoSansKR-Regular.otf" "$out/emoji.bin")
+    cp "$root"/crates/playlibre/assets/fonts/NotoSans{SC,JP,KR}-Regular.otf "$root/crates/playlibre/assets/emoji/emoji.bin" "$out/"
     if [ -z "$quick" ]; then compress "${fonts[@]}"; fi
     mkdir -p "$out/pictures"
     grep -o 'picture!("[^"]*")' "$root/crates/playlibre-engine/src/pictures.rs" | cut -d'"' -f2 \

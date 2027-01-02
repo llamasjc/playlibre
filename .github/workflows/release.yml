@@ -827,7 +827,7 @@ jobs:
           merge-multiple: true
       - name: Check the files
         run: |
-          for file in playlibre_web{,_webgpu}{,_threads}{.js,_bg.wasm} NotoSansSC-Regular.otf emoji.bin; do
+          for file in playlibre_web{,_webgpu}{,_threads}{.js,_bg.wasm} NotoSans{SC,JP,KR}-Regular.otf emoji.bin; do
             for end in "" .gz .zst; do
               [[ -s "web-player/$file$end" ]] || { echo "::error::Missing $file$end"; exit 1; }
             done

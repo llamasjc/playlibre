@@ -12,7 +12,8 @@ use wasm_bindgen_futures::JsFuture;
 thread_local! {
     static HUB: RefCell<String> = const { RefCell::new(String::new()) };
     static FETCHING: Cell<usize> = const { Cell::new(0) };
-    static FONT: Cell<u8> = const { Cell::new(0) };
+    static FONTS: Cell<bool> = const { Cell::new(false) };
+    static FONT_ARRIVED: Cell<bool> = const { Cell::new(false) };
     static EMOJI: Cell<bool> = const { Cell::new(false) };
     static TOLD: Cell<bool> = const { Cell::new(false) };
     static AHEAD: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
@@ -42,24 +43,19 @@ pub fn emoji() {
     });
 }
 
-pub fn chinese_font() -> bool {
-    match FONT.get() {
-        0 => {
-            FONT.set(1);
-            wasm_bindgen_futures::spawn_local(async {
-                if let Some(bytes) = get(&format!("/player/NotoSansSC-Regular.otf?v={}", version())).await {
-                    crate::theme::add_chinese(bytes);
-                    FONT.set(2);
+pub fn cjk_fonts() -> bool {
+    if !FONTS.replace(true) {
+        for (name, file) in [("noto-sc", "NotoSansSC"), ("noto-jp", "NotoSansJP"), ("noto-kr", "NotoSansKR")]
+        {
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Some(bytes) = get(&format!("/player/{file}-Regular.otf?v={}", version())).await {
+                    crate::theme::add_cjk(name, bytes);
+                    FONT_ARRIVED.set(true);
                 }
             });
-            false
         }
-        2 => {
-            FONT.set(3);
-            true
-        }
-        _ => false,
     }
+    FONT_ARRIVED.replace(false)
 }
 
 /// Fetches the Hub's files from `hub` from now on.

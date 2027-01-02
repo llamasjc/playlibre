@@ -303,7 +303,7 @@ pub fn play_ui(
     }
     if engine.session.is_some() && !web.loading.active() {
         crate::assets::emoji();
-        if crate::assets::chinese_font() {
+        if crate::assets::cjk_fonts() {
             crate::theme::reload_fonts(&ctx);
         }
     }

@@ -123,8 +123,8 @@ fn fonts_for(language: crate::i18n::Language) -> FontDefinitions {
     add("noto-kr", include_bytes!("../assets/fonts/NotoSansKR-Regular.otf"));
     add("dejavu-symbols", include_bytes!("../assets/fonts/DejaVuSans-Symbols.ttf"));
     #[cfg(target_arch = "wasm32")]
-    if let Some(data) = LATE_SC.get() {
-        fonts.font_data.insert("noto-sc".to_owned(), data.clone());
+    for (name, data) in LATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+        fonts.font_data.insert((*name).to_owned(), data.clone());
     }
     let japanese = language == crate::i18n::Language::Japanese;
     let cjk_fonts: Vec<String> =
@@ -235,11 +235,13 @@ fn symbol_font() -> Option<std::sync::Arc<FontData>> {
 }
 
 #[cfg(target_arch = "wasm32")]
-static LATE_SC: std::sync::OnceLock<std::sync::Arc<FontData>> = std::sync::OnceLock::new();
+static LATE: std::sync::Mutex<Vec<(&'static str, std::sync::Arc<FontData>)>> =
+    std::sync::Mutex::new(Vec::new());
 
 #[cfg(target_arch = "wasm32")]
-pub fn add_chinese(bytes: Vec<u8>) {
-    let _ = LATE_SC.set(std::sync::Arc::new(FontData::from_owned(bytes).tweak(sharp())));
+pub fn add_cjk(name: &'static str, bytes: Vec<u8>) {
+    let data = std::sync::Arc::new(FontData::from_owned(bytes).tweak(sharp()));
+    LATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((name, data));
 }
 
 const INSTALLED: &str = "playlibre theme installed";

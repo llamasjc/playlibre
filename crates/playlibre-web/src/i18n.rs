@@ -5,6 +5,7 @@
 pub enum Language {
     English,
     Chinese,
+    Japanese,
 }
 
 pub fn current() -> Language {
