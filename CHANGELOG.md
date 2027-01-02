@@ -8,50 +8,446 @@ its [GitHub release](https://github.com/llamasjc/playlibre/releases) page.
 - **Private servers:** invite anyone with a link. The owner copies the
   invite link from the game's page, turns it off or makes a new one,
   removes invited players, and chooses whether friends can join too.
+
+## 0.1.139 (2027-01-02)
+
+- **Play in browser:** holds 60fps by timing the graphics card, lowering
+  resolution in small steps. Cheaper shadows, sky and water, lighter FXAA
+  instead of MSAA, compressed textures, and far parts fade between detail
+  levels.
+- **Frame rate:** merged blocks hide sides covered by their neighbours, and
+  hats and eyes fade off far characters in the browser and on phones.
+
+## 0.1.138 (2027-01-01)
+
+- **Play in browser:** no longer stuck at 15fps, runs at the screen's rate,
+  and suggests Auto when graphics are set too high.
+- **Frame rate:** highlight outlines are cheaper.
+
+## 0.1.137 (2026-12-31)
+
+- **Multiplayer:** the joining world and big step batches are sent as
+  bytes, so joins are faster.
+
+## 0.1.136 (2026-12-31)
+
+- **Play in browser:** the player and Hub files are kept between visits,
+  game files download in parallel, and shaders for glass, neon and
+  see-through parts are built while loading.
+- **Hub:** updates wait while people are playing, up to 6 hours, and names
+  can be held.
+- **Frame rate:** GUI is laid out again only for what changed size, and
+  lamps, bloom, sun rays, clouds, humanoids, tweens and shape casts are
+  cheaper.
+
+## 0.1.135 (2026-12-30)
+
+- **Phones and browser:** less memory, cooler running, cheaper shadows,
+  beams, trails and sound, and ETC2 textures in phone browsers.
+- **Multiplayer:** moves are sent as changes, so they take less data.
+- **Game scripts:** faster event reads, `Connect`, `Wait` and value sets.
+
+## 0.1.134 (2026-12-30)
+
+- **Phones:** games get the phone layout with touch controls from the
+  start, the touch stick keeps to its corner, and PlayLibre can turn
+  upright on phones and iPads.
+- **Memory:** unused pictures, models and sounds are let go, more so when a
+  phone runs low.
+- **Computers:** every pixel is drawn and edges are smoothed at every level.
+- **Frame rate:** cheaper characters, terrain, glow, text layout, host steps
+  and script garbage collection.
+
+## 0.1.133 (2026-12-30)
+
+- **Hub:** backups, old game versions and uploads are compressed.
+
+## 0.1.132 (2026-12-30)
+
+- **Play in browser:** frames are timed by when they reach the screen.
+
+## 0.1.131 (2026-12-30)
+
+- **Play in browser:** starts faster, decodes sounds and compiles scripts on
+  workers, and lighting, particles and far detail are cheaper.
+- **Game scripts:** a local script's `Anchored` stays on its own screen when
+  one computer is also the server.
+
+## 0.1.130 (2026-12-29)
+
+- **Frame rate:** scripts and physics reuse more between frames.
+- **Fixes:** the server and browser builds work again.
+
+## 0.1.129 (2026-12-29)
+
+- **Frame rate:** the game's GUI is drawn in fewer batches.
+
+## 0.1.128 (2026-12-29)
+
+- **Loading:** phones use every core to prepare pictures, and Actors are
+  set up while a join waits on the host.
+
+## 0.1.127 (2026-12-29)
+
+- **Phones:** fewer lights, voices and particles, smaller meshes, pictures
+  streamed by screen size, and moves sent as binary.
+- **Physics:** resting piles stay asleep unless what they rest on changes.
+- **Android:** draw data stays on the processor on older Adreno chips.
+
+## 0.1.126 (2026-12-29)
+
+- **Android:** quality steps down as the phone gets hot, pipelines are
+  built off the render thread, and draw lists use more cores.
+- **Game scripts:** `Random.new`, `Parent` and property reads are faster.
+- **Fixes:** a crash at start.
+
+## 0.1.125 (2026-12-29)
+
+- **Phones:** shorter shadows, cheaper upscaling and sky, and depth kept in
+  tile memory.
+
+## 0.1.124 (2026-12-29)
+
+- **Phones:** far and unseen characters, animations and particles update
+  less often.
+
+## 0.1.123 (2026-12-29)
+
+- **Phones:** ASTC textures, frames locked to the screen's refresh, and the
+  3D view sharpens over a few frames.
+
+## 0.1.122 (2026-12-29)
+
+- **Frame rate:** far anchored parts are drawn as one rough mesh per area,
+  and wedges hide what is behind them.
+- **Phones:** cheaper lighting and a shorter view distance.
+
+## 0.1.121 (2026-12-29)
+
+- **Android:** draws with Vulkan whenever the phone supports it, and long
+  Actor jobs use every core.
+
+## 0.1.120 (2026-12-29)
+
+- **Play in browser:** faster WebGL frames.
+
+## 0.1.119 (2026-12-29)
+
+- **Play in browser:** resolution follows frame time, frames are paced at
+  60, and the faster web player is picked.
+- **Android:** stays on Vulkan when the phone has a driver.
+- **Game scripts:** anchored parts moved by local scripts keep the server's
+  position.
+
+## 0.1.118 (2026-12-29)
+
+- **Phones:** the 3D view scales with frame time, steps down when warm, and
+  slow phones run at 30fps. Shaders and packed pictures are kept on disk,
+  and the picture budget follows the phone's memory.
+- **Trackpads:** pinch to zoom and two-finger swipe to turn the camera.
+- **Play in browser:** pauses when the mouse is let go, and joins while
+  pipelines are still building.
+- **Data stores:** saves finish when players leave or the server closes.
+- **Fixes:** the app restarts when the graphics card is lost.
+
+## 0.1.117 (2026-12-29)
+
 - **Physics:** characters meet cylinders as their real round shape.
-- **Android:** the app installs over older copies again. Phones with a copy
-  from before 0.1.39 said the package appears to be invalid, because newer
-  releases had a lower version code.
-- **Game scripts:** UIDragDetectors drag GUI objects (lines, planes,
-  rotation, limits, bounding areas, constraint and drag style functions),
-  and so does the older `Draggable`.
-- **Game scripts:** the mouse's and touches' positions line up with GUI
-  positions. `Mouse.Y`, `InputObject.Position`, `WorldToScreenPoint` and
-  `ScreenPointToRay` were off by the top bar's height, and so was which
-  GUI object a finger's `InputBegan` and `TouchTap` went to.
+- **Pathfinding:** paths steer around other characters.
+- **Android:** highlights no longer crash Adreno phones, and heavy games
+  step on their own thread.
+- **Phones:** sun rays and depth of field are off below level 8.
+- **Mouse:** the pointer shows while turning with the right button.
+
+## 0.1.116 (2026-12-28)
+
+- **Android:** fixes a crash at start on some phones.
+
+## 0.1.115 (2026-12-28)
+
+- **Android:** MSAA is off.
+
+## 0.1.114 (2026-12-28)
+
+- **Android:** the camera cut-out setting is kept after switching apps.
+
+## 0.1.113 (2026-12-28)
+
+- **Android:** another fix for highlights crashing Adreno phones.
+
+## 0.1.112 (2026-12-28)
+
+- **Android:** another fix for highlights crashing Adreno phones.
+
+## 0.1.111 (2026-12-28)
+
+- **Android:** works around an Adreno shader compiler crash with
+  highlights.
+
+## 0.1.110 (2026-12-28)
+
+- **Android:** falls back to OpenGL ES after a Vulkan crash.
+- **Crash reports** name the pipeline being built and the release version.
+
+## 0.1.109 (2026-12-27)
+
+- **VSync** stays off on computers until it is turned on.
+- **Mouse:** the cursor stays still while the right button turns the
+  camera.
+
+## 0.1.108 (2026-12-27)
+
+- **Android:** the shader cache is saved on the render thread.
+
+## 0.1.107 (2026-12-27)
+
+- **Android:** the game draws under the camera cut-out in landscape.
+
+## 0.1.106 (2026-12-27)
+
+- **Crash reports** unwind the whole crashed thread.
+
+## 0.1.105 (2026-12-27)
+
+- **Android:** pipelines are never built on background threads.
+- **Crash reports** include the version.
+
+## 0.1.104 (2026-12-27)
+
+- **Phones:** the game menu keeps off the screen's edges.
+
+## 0.1.103 (2026-12-27)
+
+- **Android:** pipelines are built one at a time on Adreno.
+
+## 0.1.102 (2026-12-27)
+
+- **Play in browser:** lights no longer blink in busy scenes.
+
+## 0.1.101 (2026-12-27)
+
+- **Android:** fixes a crash after changing graphics settings.
+
+## 0.1.100 (2026-12-26)
+
+- **Movement** uses each frame's own time, so it is smoother.
+- **Avatar pictures** show heads and faces.
+- **Fixes:** parts server scripts put in the camera are no longer drawn.
+
+## 0.1.99 (2026-12-26)
+
+- **Mouse:** right button camera turning keeps going once the cursor locks.
+
+## 0.1.98 (2026-12-26)
+
+- **Android:** pipelines are built on the render thread with OpenGL ES.
+
+## 0.1.97 (2026-12-26)
+
+- **Crash reports** read the registers on Android.
+
+## 0.1.96 (2026-12-26)
+
+- **Crash reports** include the fault address and a backtrace.
+
+## 0.1.95 (2026-12-26)
+
+- **Accounts:** one account can play from two devices.
+
+## 0.1.94 (2026-12-26)
+
+- **Settings:** a volume slider.
+- **Mouse:** the right button turns the camera, and the wheel works in the
+  browser.
+- **Accounts:** two-step setup shows a QR code and clear steps.
+- **Loading:** the loading screen and world no longer flicker when a game
+  starts, and 4:3 screens fit.
+- **Fixes:** top crashes from the stats page.
+
+## 0.1.93 (2026-12-25)
+
+- **Vehicles** and loose parts move on the player's own computer, and
+  joined players ride moving platforms and conveyors.
+- **Sound** is mixed in the engine, so changing a playing sound doesn't
+  restart it, and joined players hear sound groups.
+- **Game scripts:** GUI grids, tables, flex rows, automatic sizes and text
+  match the docs, and new objects start with their documented values.
+- **Servers** no longer pile up effects, sounds and dead characters.
+- **Private servers** show only to players who may join them.
+- **Friends** see the game someone plays in the browser.
+- **Look:** brushed Metal, and the sun leans by latitude.
+
+## 0.1.92 (2026-12-25)
+
+- **Game scripts:** UIDragDetectors and `Draggable` drag GUI objects, and
+  mouse and touch positions line up with GUI positions.
 - **Game scripts:** `Activated`, `MouseEnter` and `MouseLeave` pass their
-  arguments, `...Content` properties work on more classes, `Stats` counts
-  instances and frame time, `ConfigService` exists, and more new
-  instances start with the documented values.
-- **Multiplayer:** a weak Wi-Fi or phone connection no longer leaves
-  players looking at an empty blue sky. A join whose key exchange took
-  more than 10 seconds was taken for "a different version of PlayLibre"
-  and never tried again; joins now wait up to 30 seconds, and running out
-  of time is treated as the network, so the game tries again.
-- **Multiplayer:** when the connection drops, the world stays on screen
-  while the game reconnects by itself (it keeps trying until the player
-  leaves), and the new world takes its place only once it has fully
-  arrived. Games joined with a code can now reconnect at all: the code's
-  connection used to serve one connection only.
-- **Multiplayer:** a card over the game says when the player's connection
-  is weak or has dropped, and to check their Wi-Fi or mobile data, with
-  Reconnect and Leave buttons. It used to show only in the pause menu's
-  Settings. The loading screen says the same and stays up while the
-  connection comes back, instead of leaving to an empty world.
-- **Multiplayer:** big games no longer load forever on a slow connection.
-  A message over 1 MB that arrived in pieces was never read to its end.
-- **Multiplayer:** what a player's action changes on the server is heard by
-  the game's scripts even while other characters move, so a mined boulder
-  shrinks with every hit.
-- **Multiplayer:** a seat or kart is free again when the player in it
-  leaves the game.
-- **Multiplayer:** welds, seats and values that point at something which
-  arrives later, or goes and comes back, find it on joined computers.
-- **Memory:** things a script takes out of the game (`Parent = nil`) and
-  forgets are freed. They used to stay for as long as the game ran.
-- **Command line:** `playlibre test <game> --players <n>` lets a crowd of
-  pretend players join over bad networks and compares their worlds with
-  the host's.
+  arguments, `Stats` counts instances and frame time, and `ConfigService`
+  exists.
+- **Auto graphics** gets the next level's shaders ready before switching,
+  and lowers resolution in the browser.
+- **Fixes:** raised arms on standing players.
+
+## 0.1.91 (2026-12-24)
+
+- **Android:** the app installs over older copies again.
+
+## 0.1.90 (2026-12-24)
+
+- **Multiplayer:** players own their character, walking is steadier, and
+  the character stays put after reconnecting.
+- **Camera** eases between steps at low frame rates.
+
+## 0.1.89 (2026-12-24)
+
+- **Friends:** see friends' games and join them from their page.
+- **Big maps:** far parts and unused models are let go, and the texture
+  budget follows the graphics card.
+- **Input lag** is lower with VSync.
+- **Pathfinding** is straighter and faster.
+- **Loading:** the loading screen stays up until shaders are built.
+
+## 0.1.88 (2026-12-24)
+
+- **Multiplayer:** when the connection drops, the world stays on screen and
+  the game reconnects by itself. A card says when the connection is weak,
+  with Reconnect and Leave buttons. Big games no longer load forever on
+  slow connections, and seats are freed when players leave.
+- **Memory:** things a script removes and forgets are freed.
+- **Command line:** `playlibre test <game> --players <n>` tests a game with
+  a crowd of pretend players over bad networks.
+- **Physics** matches the docs on steep slopes, `HipHeight` and bounce.
+- **Look:** truer colours, softer shadows, and the old avatar faces are
+  back.
+- **Website:** typed text is kept and sign out is clean.
+- **Fixes:** joined players no longer get doubled GUI, and crashes with huge
+  parts and on tiling window managers.
+
+## 0.1.87 (2026-12-24)
+
+- **Frame rate:** drawing keeps going during slow steps on 2-core
+  computers.
+
+## 0.1.86 (2026-12-24)
+
+- **Physics:** fixes masses, conveyors, friction, jump heights and touches.
+- **Game scripts:** marketplace, avatar editor, friends and body mover
+  calls, and plainer error messages.
+- **Input:** clicks show a frame sooner and quick key taps are kept.
+- **Frame rate:** heavy games step on their own thread, and frames no
+  longer pile up on slow graphics cards.
+
+## 0.1.84 (2026-12-24)
+
+- **Input lag:** your own character is sharper and answers sooner.
+
+## 0.1.83 (2026-12-24)
+
+- **Sound:** seeking, looping events, Doppler and reverb.
+- **Animation:** easing, weight fades and reverse play.
+- **GUI:** sliced and tiled images, font weights and line height.
+- **Effects:** particle, beam and trail curves and emitter shapes.
+- **Terrain:** smooth and flatten brushes.
+- **Look:** light shadows and surface lights.
+- **Slow graphics cards** draw fewer pixels with Auto graphics.
+
+## 0.1.82 (2026-12-24)
+
+- **Play in browser:** gets back into the game when graphics reset, and
+  retries failed downloads.
+- **Avatars:** the plain face is back.
+
+## 0.1.81 (2026-12-24)
+
+- **Avatars:** rounder, with faces.
+- **Look:** smoother sky, deeper clouds, rippled water, surface relief and
+  sharper textures.
+- **Fixes:** joins stuck loading on slow connections, the browser player
+  hanging at the start, and crashes from broken meshes and deep `Clone`.
+
+## 0.1.80 (2026-12-24)
+
+- **Editor:** fixes lost work, undo, shortcuts and moving models.
+- **Fixes:** a browser crash with highlights and an Android freeze.
+
+## 0.1.79 (2026-12-23)
+
+- **Frame rate:** big gains across lights, shadows, terrain, physics,
+  scripts, particles and crowds. Frames are drawn between game steps, and
+  heavy games step on their own thread.
+- **Look:** material textures are laid by the stud on every side.
+
+## 0.1.78 (2026-12-23)
+
+- **Auto graphics** no longer lowers resolution on computers, and close
+  clothes and decals load at full size.
+
+## 0.1.77 (2026-12-23)
+
+- **Fixes:** blank games on Windows, and messages to new Actors.
+
+## 0.1.76 (2026-12-23)
+
+- **Frame rate:** bloom is drawn in the tone mapping pass and more is kept
+  between frames.
+
+## 0.1.75 (2026-12-23)
+
+- **Fixes:** the browser player closing at the start.
+
+## 0.1.74 (2026-12-23)
+
+- **Frame rate:** cheaper sun, sky, water, beams, name labels and crowds,
+  and pictures load off the main thread.
+
+## 0.1.73 (2026-12-23)
+
+- **Game scripts:** PreSimulation-style events, and searching the whole map
+  is cheaper.
+
+## 0.1.72 (2026-12-23)
+
+- **Fixes:** the browser and 32-bit Android builds.
+
+## 0.1.71 (2026-12-23)
+
+- **Frame rate:** less work finding what is in view.
+
+## 0.1.69 (2026-12-23)
+
+- **Frame rate:** faster scripts, raycasts, moving parts and garbage
+  collection, and drawing runs on its own thread.
+- **Auto graphics** follows VSync and starts low on weak cards.
+
+## 0.1.68 (2026-12-22)
+
+- **Frame rate:** replays record with less work.
+
+## 0.1.67 (2026-12-22)
+
+- **Command line:** `playlibre bench` measures a game's frame rate.
+- **Frame rate:** cheaper drawing and hidden part checks.
+
+## 0.1.66 (2026-12-22)
+
+- **Frame rate:** cheaper physics, corner shading, billboards and 3D icons.
+
+## 0.1.65 (2026-12-22)
+
+- **Frame rate:** GUI layout is kept when parts change elsewhere.
+
+## 0.1.64 (2026-12-22)
+
+- **Fixes:** build fixes.
+
+## 0.1.63 (2026-12-21)
+
+- **VSync** setting, and frame stats split work from waiting.
+- **Frame rate:** cheaper highlights and occlusion culling.
+
+## 0.1.62 (2026-12-21)
+
+- **Frame rate:** faster raycast and overlap filters.
 
 ## 0.1.61 (2026-12-21)
 
