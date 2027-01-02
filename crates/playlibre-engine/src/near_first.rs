@@ -43,8 +43,12 @@ fn key(d: f32) -> u32 {
     d.max(0.0).to_bits()
 }
 
-fn step(d: f32) -> u32 {
-    (d.max(0.0).sqrt() * 2.0) as u32
+fn band(d: f32) -> u8 {
+    match d {
+        d if d < 16.0 => 0,
+        d if d < 64.0 => 1,
+        _ => 2,
+    }
 }
 
 fn order<P: BinnedPhaseItem>(
@@ -76,7 +80,7 @@ fn order<P: BinnedPhaseItem>(
         }
         phase.batchable_meshes.sort_by_cached_key(|(set, bin_key), bin| {
             let near = bin.entities().keys().next().map_or(f32::MAX, far);
-            (step(near), set.clone(), bin_key.clone())
+            (band(near), set.clone(), bin_key.clone())
         });
     }
 }
